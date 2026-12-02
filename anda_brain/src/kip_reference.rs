@@ -54,6 +54,11 @@ static DOCUMENTS: LazyLock<Vec<Document>> = LazyLock::new(|| {
         ),
         doc!("recall", "brain/KIPRecall.md", anda_kip::KIP_RECALL_CARD),
         doc!(
+            "vocabulary-basic",
+            "brain/KIPVocabulary-basic.md",
+            anda_kip::KIP_BASIC_VOCABULARY_CARD
+        ),
+        doc!(
             "vocabulary",
             "brain/KIPVocabulary.md",
             anda_kip::KIP_VOCABULARY_CARD

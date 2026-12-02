@@ -1078,6 +1078,92 @@ async fn forget_completes_only_after_every_surface_and_blocks_re_ingestion() {
 }
 
 #[tokio::test]
+async fn entity_briefing_reads_both_directions_and_unresolved_sources_without_a_model() {
+    let f = fixture("entity_briefing").await;
+    let seed = r#"MUTATE {
+        CREATE CONCEPT ?ada { TYPE "Person" NAME "Ada" }
+        CREATE CONCEPT ?bob { TYPE "Person" NAME "Bob" }
+        CREATE CONCEPT ?cy { TYPE "Person" NAME "Cy" }
+        CREATE EVIDENCE ?e { SET FIELDS {evidence_class:"document", payload:"Ada testimony"} }
+        CREATE EVIDENCE ?unresolved { SET FIELDS {evidence_class:"document", payload:"Ada notebook"} }
+        ASSERT (?ada, "prefers", ?bob) { by:?ada, mode:"stated", evidence:?e, at:"2026-09-01T00:00:00.000Z" }
+        ASSERT (?cy, "prefers", ?ada) { by:?cy, mode:"stated", evidence:?e, at:"2026-09-02T00:00:00.000Z" }
+    }"#;
+    let seeded =
+        anda_kip::execute_request(f.space.memory.nexus().as_ref(), &crate::kip::request(seed))
+            .await;
+    assert!(crate::kip::succeeded(&seeded), "{seeded:?}");
+    let handles = &crate::kip::ok_result(&seeded).unwrap()["handles"];
+    let before = f.space.memory_seq().await.unwrap();
+    let response = f
+        .space
+        .memory_request(
+            NS,
+            false,
+            request(
+                "recall",
+                None,
+                None,
+                json!({"target_ref":handles["ada"],"mode":"action"}),
+            ),
+        )
+        .await;
+    let b = briefing(&response);
+    let facts: Vec<_> = b
+        .items
+        .iter()
+        .filter(|i| i.role == wire::ItemRole::Fact)
+        .collect();
+    assert_eq!(facts.len(), 2, "{b:?}");
+    assert!(facts[0].text.contains("Cy · prefers · Ada"), "{facts:?}");
+    assert!(facts[1].text.contains("Ada · prefers · Bob"));
+    assert!(
+        facts
+            .iter()
+            .all(|i| i.epistemic_status == wire::EpistemicStatus::Accepted
+                && i.evidence_refs == [handles["e"].as_str().unwrap()])
+    );
+    assert!(b.items.iter().any(|i| {
+        i.role == wire::ItemRole::Source
+            && i.evidence_refs
+                .contains(&handles["unresolved"].as_str().unwrap().to_owned())
+            && !i.action_eligible
+    }));
+    assert!(b.coverage.complete);
+    assert_eq!(f.space.memory_seq().await.unwrap(), before);
+    let changed = anda_kip::execute_request(
+        f.space.memory.nexus().as_ref(),
+        &crate::kip::request_with(
+            r#"UPDATE :id SET FIELDS {name:"Renamed"}"#,
+            crate::kip::param("id", handles["bob"].clone()),
+        ),
+    )
+    .await;
+    assert!(crate::kip::succeeded(&changed), "{changed:?}");
+    let historical = f
+        .space
+        .memory_request(
+            NS,
+            false,
+            request(
+                "recall",
+                None,
+                None,
+                json!({"target_ref":handles["ada"],"time":{"as_of_seq":before}}),
+            ),
+        )
+        .await;
+    let b = briefing(&historical);
+    assert!(
+        b.items
+            .iter()
+            .any(|i| i.text.contains("Ada · prefers · Bob"))
+    );
+    assert_eq!(b.coverage.channels.evidence, ChannelState::Incomplete);
+    assert!(!b.coverage.action_eligible);
+}
+
+#[tokio::test]
 async fn recall_surfaces_scoped_constraints_within_budget_and_expands_its_basis() {
     let f = fixture("mi_recall").await;
     f.script.write(

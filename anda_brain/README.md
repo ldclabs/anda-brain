@@ -14,9 +14,11 @@ language over REST or MCP; they never write KIP.
 | [SEMANTIC_WATCH_RUNTIME.md](SEMANTIC_WATCH_RUNTIME.md), [LEARNING_RUNTIME.md](LEARNING_RUNTIME.md), [UTILITY_RUNTIME.md](UTILITY_RUNTIME.md), [TRUST_RUNTIME.md](TRUST_RUNTIME.md) | Optional runtimes (each with a `_cn.md` edition) |
 | [../CHANGELOG.md](../CHANGELOG.md) | Release notes and known limits |
 
-This checkout tracks KIP `f63848e` and `kip://profiles/cognitive-memory@2.0.0`
-(content digest `sha256:6639aa46…`). It uses AndaDB 0.14, KIP and Cognitive
-Nexus 0.15, and `anda_engine` 0.18. `Cargo.lock` records the resolved versions.
+This checkout tracks KIP `70ba8f8` and `kip://profiles/cognitive-memory@2.0.0`
+(content digest `sha256:d9ac14b9…`). It uses AndaDB 0.14, KIP and Cognitive
+Nexus 0.16, and `anda_engine` 0.19. `Cargo.lock` records the resolved versions.
+
+For a known Concept, send `input: {"target_ref":"C-1","mode":"answer"}` with no query. The host reads incoming and outgoing claims in one bounded plan, with final belief and visible Evidence. It honors `scope`, `time`, and `after` without a planning model call.
 
 ## Contents
 
@@ -843,7 +845,7 @@ HTTP or MCP endpoint for prompts and no process-global override.
 Each `assets/Brain{Formation,Recall,Maintenance}.md` has two halves. Everything above
 `# A.` is the KIP 2.0 reference policy vendored from `anda_kip`; `# A.` and below is
 this deployment's contract. The system prompt of every model call assembles the full
-`anda_kip` syntax, the standard vocabulary card, the Cognitive Memory Profile, the role cards and
+`anda_kip` syntax, the `memory_basic` vocabulary card, the Cognitive Memory Profile, the role cards and
 the compiled policy. For a budgeted pass that can only select IDs, the built-in
 prose-answer section A is replaced with packet selection instructions. A custom
 section A is included verbatim. Every pass counts its complete request against

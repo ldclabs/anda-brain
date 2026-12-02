@@ -4,6 +4,37 @@ All notable changes to the Anda Brain project.
 
 ## [Unreleased]
 
+## [0.13.8] — 2026-12-02
+
+The Rust service, Go CLI and integration skill share version 0.13.8. The
+Cloudflare Worker package is 0.1.4.
+
+### Memory Interface
+
+- In `answer` or `action` mode, pass a known Concept ID as `target_ref` and omit
+  `query` to get a briefing without a planning model call. Rust and Worker
+  return incoming and outgoing claims with their final belief and visible
+  evidence. Keyword matches from unattached evidence are marked as sources.
+- Entity briefings honor scope, historical snapshots and `after` receipts.
+  A pending receipt keeps the briefing ineligible for action. Previously
+  returned basis and item references still expand at their retained snapshot.
+- The deterministic conformance runner now exercises `KIP2-MIF-021` through
+  the Brain HTTP interface, checking model calls, cognitive writes and
+  existence-neutral handling of hidden targets.
+
+### Dependencies and references
+
+- Synced KIP 2.0 at `70ba8f8`. Both hosts load the `memory_basic` vocabulary
+  card by default. `kip_reference` serves the basic card as `vocabulary-basic`
+  and the full card as `vocabulary`.
+- The Rust service uses `anda_engine` 0.19.0, `anda_kip` 0.16.0 and
+  `anda_cognitive_nexus` 0.16.0. The Worker uses `@ldclabs/kip-do` 0.15.0
+  with `@ldclabs/kip-lang` 2.5.0. Worker tests now run on Vitest 5 with
+  `@cloudflare/vitest-plugin`.
+- During a new KIP 1.x import, the Rust Nexus links imported claims to their
+  source snapshot. With the memory profile active, a generic preference option
+  produces an Insight with a migration warning. Its legacy edge remains available.
+
 ## [0.13.7] — 2026-11-19
 
 The Rust service, Go CLI and integration skill share version 0.13.7. The

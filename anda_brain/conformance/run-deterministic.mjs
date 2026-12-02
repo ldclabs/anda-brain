@@ -14,6 +14,7 @@ const { runMemoryVectors } = await import(pathToFileURL(path.join(kip, 'conforma
 const selected = [
   ['interface', 'KIP2-MIF-002'],
   ['interface', 'KIP2-MIF-005'],
+  ['interface', 'KIP2-MIF-021'],
   ['reliability', 'KIP2-REL-013']
 ]
 const vectors = []

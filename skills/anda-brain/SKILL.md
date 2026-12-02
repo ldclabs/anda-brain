@@ -7,7 +7,7 @@ description: |
   asks to use Anda Brain. Observer ingestion, runtime installation and trust
   governance require separate trusted-host authority.
 metadata:
-  version: 0.13.7
+  version: 0.13.8
   url: https://github.com/ldclabs/anda-brain/blob/main/skills/anda-brain/SKILL.md
   keywords:
     - long-term memory
@@ -23,8 +23,8 @@ metadata:
 
 # 🧠 Anda Brain
 
-This skill targets the Rust **Anda Brain** service with KIP 2.0 (`f63848e`),
-`cognitive-memory@2.0.0`, Nexus 0.14 and KIP 0.14. The Cloudflare Worker uses a
+This skill targets the Rust **Anda Brain** service with KIP 2.0 (`70ba8f8`),
+`cognitive-memory@2.0.0`, Nexus 0.16 and KIP 0.16. The Cloudflare Worker uses a
 separate engine and does not acquire these Rust runtime capabilities automatically.
 Check the deployed service and its configuration before choosing an optional path.
 
@@ -593,6 +593,8 @@ not "no"), `coverage` names seven channels and any `pending_receipts`, and
 `action_eligible` says whether memory is sufficient — never whether you may act.
 Required constraints (and open commitments) always come back. Expand an item or the
 whole result with `{"target_ref": "<basis_ref or item ref>", "detail": "evidence"}`.
+
+For a known Concept, send `input: {"target_ref":"C-1","mode":"answer"}` with no query. The host reads incoming and outgoing claims in one bounded plan, with final belief and visible Evidence. It honors `scope`, `time`, and `after` without a planning model call.
 Poll `{"mode": "attention", "attention_cursor": "<last cursor>"}` to receive due
 Commitments and fired Watches; keep the returned cursor. An item grants nothing.
 

@@ -203,14 +203,27 @@ async fn a_kip_1x_space_migrates_onto_the_vocabulary_this_service_activates() {
     .unwrap();
     assert_eq!(alice.as_array().map(Vec::len), Some(1), "{alice}");
 
-    // The migrated link uses the profile predicate, so BELIEF can see it.
+    // A generic Topic has no concrete preference slot. The legacy edge and its source survive.
     let predicates = read(
         &nexus,
         r#"FIND(?p.predicate_ref) WHERE { ?p (?s, ?pred, ?o) }"#,
     )
     .await
     .unwrap();
-    assert_eq!(predicates, serde_json::json!([profile!("prefers")]));
+    assert_eq!(
+        predicates,
+        serde_json::json!(["kip://legacy/nexus@1.1.0/legacy_prefers"])
+    );
+    let warnings = read(
+        &nexus,
+        r#"FIND(?i.attributes.migration_warning) WHERE { ?i CONCEPT {type:"Insight"} }"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        warnings,
+        serde_json::json!(["Unclassified legacy preference option"])
+    );
 
     // A type the profile does not declare keeps its legacy symbol: this
     // deployment's `Topic` means what this deployment meant by it, and nothing

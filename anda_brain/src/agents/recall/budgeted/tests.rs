@@ -1310,7 +1310,7 @@ async fn discovered_concepts_deliver_their_claims_and_final_beliefs_without_mode
             anda_kip::KIP_SYNTAX,
             anda_kip::COGNITIVE_MEMORY_PROFILE,
             anda_kip::KIP_RECALL_CARD,
-            anda_kip::KIP_VOCABULARY_CARD,
+            anda_kip::KIP_BASIC_VOCABULARY_CARD,
         ] {
             assert_eq!(selection.instructions.matches(reference).count(), 1);
         }

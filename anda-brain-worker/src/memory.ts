@@ -25,7 +25,7 @@ import {
 } from './memory-wire.js'
 import type { IntakeRecord, MemoryIntent, PassTrace } from './memory-ledger.js'
 import type { BrainRpc, Env } from './types.js'
-import type { JsonMap, KipResult } from '@ldclabs/kip-do'
+import { tryParseElementId, type JsonMap, type KipResult } from '@ldclabs/kip-do'
 
 /**
  * This Worker has one API key, so every caller is one namespace: handles are
@@ -121,12 +121,15 @@ async function recall(env: Env, brain: BrainRpc, _spaceId: string, request: Memo
   }
   const maxTokens = request.budget?.max_output_tokens ?? DEFAULT_OUTPUT_TOKENS
   const deadline = Date.now() + (request.budget?.deadline_ms ?? DEFAULT_DEADLINE_MS)
-  if (input.target_ref !== undefined) {
+  const mode = input.mode ?? 'answer'
+  const entity = input.target_ref !== undefined && input.query === undefined &&
+    (mode === 'answer' || mode === 'action') && tryParseElementId(input.target_ref)?.kind === 'Concept'
+    ? input.target_ref : undefined
+  if (input.target_ref !== undefined && entity === undefined) {
     // An expansion has its own budget (MI §6).
     return briefingResponse(request, await brain.memoryExpand(NAMESPACE, input.target_ref, input.detail === 'evidence'),
       request.budget?.max_output_tokens ?? 65_536, [])
   }
-  const mode = input.mode ?? 'answer'
   const after = await brain.memoryBarrier(NAMESPACE, input.after ?? [])
   const asOf = input.time?.as_of_seq
   if (asOf !== undefined && after.some(p => (p.available_seq ?? -1) > asOf)) {
@@ -167,7 +170,7 @@ async function recall(env: Env, brain: BrainRpc, _spaceId: string, request: Memo
     }
   }
   const delivered = await brain.memoryDeliver(NAMESPACE, request.scope, cited, {
-    mode, ...(input.time?.valid_at ? { valid_at: input.time.valid_at } : {}), ...(asOf === undefined ? {} : { as_of_seq: asOf }),
+    mode, entity, ...(input.time?.valid_at ? { valid_at: input.time.valid_at } : {}), ...(asOf === undefined ? {} : { as_of_seq: asOf }),
     ...(input.query ? { query: input.query } : {}), after, uncertainties, evidence_complete: evidenceComplete,
     ...(summary ? { summary } : {}), max_tokens: maxTokens, warnings,
     ...(attention ? { attention: attention.items, attention_cursor: attention.cursor } : {}),

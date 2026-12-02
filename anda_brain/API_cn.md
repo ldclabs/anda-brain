@@ -2,7 +2,7 @@
 
 **[English](API.md) | [中文](API_cn.md)**
 
-本文档规定 Rust `anda_brain` 服务的 HTTP 与 MCP 接口（对齐 KIP `f63848e` /
+本文档规定 Rust `anda_brain` 服务的 HTTP 与 MCP 接口（对齐 KIP `70ba8f8` /
 `kip://profiles/cognitive-memory@2.0.0`）。总览、配置与部署见[技术参考](README.md)；
 面向智能体的用法见 [SKILL.md](SKILL.md)；运行时接入与恢复见 [RUNTIME_cn.md](RUNTIME_cn.md)。
 Cloudflare Worker 是另一套能力更少的实现，见[其 README](../anda-brain-worker/README.md)
@@ -216,6 +216,7 @@ Formation 按 Space 队列顺序处理，前驱失败的后继直接失败，绝
 **recall**（`{query?, target_ref?, mode?, goal?, context?, after?, detail?, time?, attention_cursor?}`）
 返回 `Briefing`：
 
+- 已知 Concept ID 时，传入 `input: {"target_ref":"C-1","mode":"answer"}` 并省略 `query`。服务直接读取双向主张、最终信念和可见 Evidence，遵循 `scope`、`time` 和 `after`，无需调用规划模型。 `action` 使用同一计划。仅匹配来源文本的条目标记为 `source`。隐藏或未知的目标统一返回 `NotFoundOrNotVisible`；历史搜索索引不可用时，证据覆盖标为不完整。
 - `after` 中的回执必须属于调用方（否则 `NotFoundOrNotVisible`）；宿主逐个等待到 `deadline_ms`。
   未完成的列在 `coverage.pending_receipts`，响应为 `pending` 且 `action_eligible: false`；失败的
   写进 `uncertainties`。固定的 `time.as_of_seq` 早于某个 `after` 回执的 `available_seq` 时返回

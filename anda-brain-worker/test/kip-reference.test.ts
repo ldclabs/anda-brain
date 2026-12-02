@@ -23,7 +23,8 @@ describe('embedded KIP references', () => {
     expect(readReference({ document: 'vocabulary', section: null, offset: 0 })).toMatchObject({
       crate_version: REFERENCE_VERSION, source: 'brain/KIPVocabulary.md',
     })
-    expect(REFERENCE_DOCUMENTS).toHaveLength(25)
+    expect(REFERENCE_DOCUMENTS).toHaveLength(26)
+    expect(REFERENCE_DOCUMENTS.some(doc => doc.id === 'vocabulary-basic')).toBe(true)
     for (const doc of REFERENCE_DOCUMENTS) {
       let offset: number | null = 0
       let text = ''

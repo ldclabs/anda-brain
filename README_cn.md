@@ -16,9 +16,11 @@ Anda Brain 是一个自托管的 LLM 智能体记忆服务。智能体把观察�
 - **Recall（记忆召回）**：用记忆回答自然语言问题。
 - **Maintenance（记忆维护）**：在空闲时整合、复核并退役记忆。
 
-当前源码对齐 KIP `f63848e` 与 Cognitive Memory Profile
-`kip://profiles/cognitive-memory@2.0.0`，内容摘要为 `sha256:6639aa46…`。
+当前源码对齐 KIP `70ba8f8` 与 Cognitive Memory Profile
+`kip://profiles/cognitive-memory@2.0.0`，内容摘要为 `sha256:d9ac14b9…`。
 已发布版本见[变更记录](./CHANGELOG.md)。
+
+已知 Concept ID 时，传入 `input: {"target_ref":"C-1","mode":"answer"}` 并省略 `query`。服务直接读取双向主张、最终信念和可见 Evidence，遵循 `scope`、`time` 和 `after`，无需调用规划模型。
 
 ---
 

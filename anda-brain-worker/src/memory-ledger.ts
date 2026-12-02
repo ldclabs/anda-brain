@@ -669,11 +669,13 @@ export class MemoryLedger {
    */
   private collect(
     scope: ResolvedScope, cited: string[], options: {
-      mode: string; valid_at?: string; as_of_seq?: number; query?: string
+      mode: string; entity?: string; valid_at?: string; as_of_seq?: number; query?: string
       uncertainties: string[]; evidence_complete: boolean; summary?: string
     },
   ): Collected {
-    const candidates: Candidate[] = []
+    const entity = options.entity === undefined ? null
+      : this.entityItems(options.entity, scope, options.as_of_seq!, options.valid_at)
+    const candidates: Candidate[] = entity?.items ?? []
     let dropped = false
     for (const id of cited) {
       const candidate = this.citedItem(id, scope, options.valid_at, options.as_of_seq)
@@ -698,7 +700,7 @@ export class MemoryLedger {
     search('experiences', 'Experience', ' FILTER(IN(?c.attributes.outcome_status, ["success", "partial", "unknown"]))')
     search('skills', 'Skill', '')
     plans.dependencies = { exact: true, complete: true, truncation: null }
-    plans.evidence = { exact: false, complete: options.evidence_complete, truncation: options.evidence_complete ? null : 'unsupported' }
+    plans.evidence = entity?.plan ?? { exact: false, complete: options.evidence_complete, truncation: options.evidence_complete ? null : 'unsupported' }
     const unverified: string[] = []
     for (const candidate of [...candidates]) {
       // Already read by the item or its channel; the row memo answers it.
@@ -726,7 +728,7 @@ export class MemoryLedger {
     candidates.splice(MAX_ITEMS)
     const summary = options.summary && !dropped ? options.summary
       : candidates.length ? candidates.slice(0, 12).map(c => `- ${c.item.text}`).join('\n') : 'No recorded memory bears on this in scope.'
-    return { candidates, plans, dropped, unverified, uncertainties, summary }
+    return { candidates, plans, dropped, unverified, uncertainties, summary, basis: entity?.basis }
   }
 
   /** The briefing for a candidate set under one basis. */
@@ -752,7 +754,7 @@ export class MemoryLedger {
    */
   deliver(
     namespace: string, scopeInput: Scope | undefined, cited: string[], options: {
-      mode: string; valid_at?: string; as_of_seq?: number; query?: string; after: Progress[]
+      mode: string; entity?: string; valid_at?: string; as_of_seq?: number; query?: string; after: Progress[]
       uncertainties: string[]; evidence_complete: boolean; summary?: string; max_tokens: number
       attention?: AttentionItem[]; attention_cursor?: string; warnings: string[]
     },
@@ -764,7 +766,7 @@ export class MemoryLedger {
       ? { candidates: [], plans: Object.fromEntries(CHANNELS.map(name => [name, { exact: true, complete: true, truncation: null }])),
           dropped: false, unverified: [], uncertainties: options.uncertainties,
           summary: `${options.attention?.length ?? 0} attention item(s) raised since the cursor. An item is a prompt to think, never permission to act.` }
-      : this.collect(scope, cited, options)
+      : this.collect(scope, cited, options.entity ? { ...options, as_of_seq: snapshot } : options)
     if (collected.dropped) options.warnings.push('the recall pass read unavailable, invalidated or out-of-scope memory; its summary was replaced with verified items')
     const basis = `basis-${hexId([crypto.randomUUID()])}`
     const optional = collected.candidates.filter(candidate => !candidate.required).length
@@ -804,13 +806,13 @@ export class MemoryLedger {
         if (attempt.fits) { low = middle; best = attempt } else high = middle
       }
     }
-    this.retain(namespace, scope, best.briefing, best.candidates, best.plans, snapshot)
+    this.retain(namespace, scope, best.briefing, best.candidates, best.plans, snapshot, collected.basis, options.entity)
     return best.briefing
   }
 
   /** Retains a delivered briefing's basis and records `retrieved` exposure. */
-  private retain(namespace: string, scope: ResolvedScope, briefing: Briefing, candidates: Candidate[], plans: Record<string, Plan>, snapshot: number): void {
-    const basisRow = this.basis(candidates, scope, snapshot)
+  private retain(namespace: string, scope: ResolvedScope, briefing: Briefing, candidates: Candidate[], plans: Record<string, Plan>, snapshot: number, entityBasis?: JsonMap, entity?: string): void {
+    const basisRow = entityBasis ?? this.basis(candidates, scope, snapshot)
     const authorizationView = isJsonMap(basisRow) && typeof basisRow.authorization_view === 'string' ? basisRow.authorization_view : 'kip:system'
     const channelStates: JsonMap = {}, planValues: JsonMap = {}
     for (const name of CHANNELS) {
@@ -818,7 +820,8 @@ export class MemoryLedger {
       const state = (briefing.coverage.channels as unknown as Record<string, ChannelState>)[name]
       channelStates[name] = { completed: state !== 'incomplete', truncated: plan.truncation !== null }
       planValues[name] = {
-        selector: { artifact_ref: `anda-brain:recall-plan/${name}`, content_digest: jsonDigest({ channel: name, exact: plan.exact }) },
+        selector: { artifact_ref: `anda-brain:recall-plan/${name}`, content_digest: jsonDigest({ channel: name, exact: plan.exact,
+          ...(name === 'evidence' && entity ? { entity, claim_limit: CHANNEL_LIMIT, source_limit: SEARCH_LIMIT } : {}) }) },
         scope: { task_ref: scope.task, context_refs: scope.contexts },
         method: plan.exact ? 'exact' : 'approximate', snapshot_seq: snapshot, index_seq: snapshot, covered_through_seq: snapshot,
         authorization_view: authorizationView, complete: plan.complete, truncation_reason: plan.truncation,
@@ -911,11 +914,12 @@ export class MemoryLedger {
   }
 
   /** An endpoint as a reader sees it: a Concept's name, else the literal. */
-  private label(endpoint: Json | undefined): string {
-    const id = isJsonMap(endpoint) && typeof endpoint.id === 'string' ? tryParseElementId(endpoint.id) : null
-    const row = id ? this.nexus.store.load(id) : null
-    if (row?.kind === 'Concept') return row.row.name.slice(0, 512)
-    return JSON.stringify(endpoint ?? null).slice(0, 512)
+  private label(endpoint: Json | undefined, scope: ResolvedScope, asOf?: number): string {
+    if (isJsonMap(endpoint) && typeof endpoint.id === 'string') {
+      const row = this.row(endpoint.id, asOf)
+      return row && admits(scope, ...conceptScope(row)) && typeof row.name === 'string' ? row.name : endpoint.id
+    }
+    return typeof endpoint === 'string' ? endpoint : JSON.stringify(endpoint ?? null)
   }
 
   private belief(proposition: string, scope: ResolvedScope, validAt?: string, asOf?: number): JsonMap | null {
@@ -945,6 +949,79 @@ export class MemoryLedger {
     } catch { return null }
   }
 
+  /** MI §4: the target and every result are read through the session at one snapshot. */
+  private entityItems(target: string, scope: ResolvedScope, snapshot: number, validAt?: string) {
+    const [entity] = this.query(`FIND(?c) WHERE { ?c CONCEPT {id: :id} } AS OF SEQ ${snapshot} LIMIT 1`, { id: target })
+    if (!isJsonMap(entity) || !isJsonMap(entity._system) || entity._system.state !== 'active' ||
+        !admits(scope, ...conceptScope(entity))) throw new MemoryError('NotFoundOrNotVisible', 'entity not found')
+    const params: JsonMap = { entity: { id: target }, contexts: scope.contexts }
+    if (validAt) params.valid_at = validAt
+    const rows = this.query(`FIND(?p, ?b, ?a) WHERE {
+      ?p (:entity, ?predicate, ?object) UNION { ?p (?subject, ?predicate, :entity) }
+      OPTIONAL { ?a ASSERTION {proposition: ?p} } ?b BELIEF (?p)
+    } AS OF SEQ ${snapshot}${validAt ? ' FOR TIME :valid_at' : ''}
+    WITH EPISTEMIC {policy: "kip:memory-default", purpose: "memory_recall", risk: "low", context_refs: :contexts, explanation: "ledger"}
+    ORDER BY ?a.asserted_at DESC, ?p.id ASC, ?a.id ASC LIMIT ${CHANNEL_LIMIT + 1}`, params)
+    const items: Candidate[] = []
+    const seen = new Set<string>()
+    const cited = new Set<string>()
+    let truncated = rows.length > CHANNEL_LIMIT
+    let basis: JsonMap | undefined
+    for (const row of rows.slice(0, CHANNEL_LIMIT)) {
+      if (!Array.isArray(row)) continue
+      const [p, belief, assertion] = row
+      if (!isJsonMap(p) || !isJsonMap(belief) || typeof p.id !== 'string' || seen.has(p.id)) continue
+      if (isJsonMap(assertion)) {
+        const contexts = (Array.isArray(assertion.context_refs) ? assertion.context_refs : [])
+          .flatMap(ref => typeof ref === 'string' ? [ref] : isJsonMap(ref) && typeof ref.id === 'string' ? [ref.id] : [])
+        if (!admits(scope, null, contexts)) continue
+      }
+      seen.add(p.id)
+      if (isJsonMap(belief.basis)) basis ??= belief.basis
+      const refs = new Set<string>()
+      const pins: Candidate['pins'] = [[p.id, isJsonMap(p._system) ? Number(p._system.version) : 0]]
+      for (const side of [belief.support, belief.opposition]) {
+        if (!isJsonMap(side) || !Array.isArray(side.root_groups)) continue
+        for (const group of side.root_groups) {
+          if (!isJsonMap(group) || !Array.isArray(group.evidence)) continue
+          for (const entry of group.evidence) {
+            const id = isJsonMap(entry) ? entry.id : entry
+            if (typeof id !== 'string' || refs.has(id)) continue
+            const evidence = this.row(id, snapshot)
+            if (evidence?.kind !== 'evidence' || !isJsonMap(evidence._system) || evidence._system.state !== 'active' ||
+                !admits(scope, ...conceptScope(evidence))) continue
+            if (refs.size >= 32) { truncated = true; break }
+            refs.add(id)
+            cited.add(id)
+            pins.push([id, Number(evidence._system.version)])
+          }
+        }
+      }
+      items.push({ item: { ref: '', text: `${this.label(p.subject, scope, snapshot)} · ${localName(String(p.predicate_ref))} · ${this.label(p.object, scope, snapshot)}`.slice(0, 4096),
+        role: 'fact', epistemic_status: statusOf(belief.status), evidence_refs: [...refs].sort(), action_eligible: false }, pins, required: false })
+    }
+    const name = typeof entity.name === 'string' ? entity.name.trim() : ''
+    let failed = false
+    if (name && this.seq() !== snapshot) {
+      failed = true
+    } else if (name) {
+      try {
+        const hits = this.query(`FIND(?e) WHERE { ?e SEARCH EVIDENCE :name LIMIT ${SEARCH_LIMIT + 1} }`, { name })
+        truncated ||= hits.length > SEARCH_LIMIT
+        for (const hit of hits.slice(0, SEARCH_LIMIT)) {
+          if (!isJsonMap(hit) || typeof hit.id !== 'string' || cited.has(hit.id) ||
+              (isJsonMap(hit.lifecycle) && hit.lifecycle.status === 'corrected')) continue
+          this.remember(hit, snapshot)
+          const item = this.citedItem(hit.id, scope, validAt, snapshot)
+          if (item && typeof item === 'object') items.push(item)
+        }
+      } catch { failed = true }
+    }
+    const plan: Plan = { exact: !name, complete: !failed && !truncated,
+      truncation: failed ? 'unsupported' : truncated ? 'page_limit' : null }
+    return { items, plan, basis }
+  }
+
   private citedItem(id: string, scope: ResolvedScope, validAt?: string, asOf?: number): Candidate | 'out_of_scope' | 'unavailable' | null {
     const parsed = tryParseElementId(id)
     if (!parsed) return null
@@ -963,7 +1040,7 @@ export class MemoryLedger {
       if (!proposition) return null
       const belief = this.belief(proposition, scope, validAt, asOf)
       const prop = this.row(proposition, asOf)
-      const text = prop ? `${this.label(prop.subject)} · ${localName(String(prop.predicate_ref ?? '?'))} · ${this.label(prop.object)}` : proposition
+      const text = prop ? `${this.label(prop.subject, scope, asOf)} · ${localName(String(prop.predicate_ref ?? '?'))} · ${this.label(prop.object, scope, asOf)}` : proposition
       const evidence = (Array.isArray(row.evidence) ? row.evidence : Array.isArray(row.evidence_refs) ? row.evidence_refs : [])
         .flatMap(ref => typeof ref === 'string' ? [ref] : isJsonMap(ref) && typeof ref.id === 'string' ? [ref.id] : []).slice(0, 32)
       return { item: { ref: '', text: text.slice(0, 4096), role: 'fact', epistemic_status: statusOf(belief?.status), evidence_refs: evidence, action_eligible: false },
@@ -979,7 +1056,7 @@ export class MemoryLedger {
         .flatMap(ref => typeof ref === 'string' ? [ref] : isJsonMap(ref) && typeof ref.id === 'string' ? [ref.id] : [])))
       if (!inScope) return 'out_of_scope'
       const belief = this.belief(id, scope, validAt, asOf)
-      return { item: { ref: '', text: `${this.label(row.subject)} · ${localName(String(row.predicate_ref ?? '?'))} · ${this.label(row.object)}`.slice(0, 4096),
+      return { item: { ref: '', text: `${this.label(row.subject, scope, asOf)} · ${localName(String(row.predicate_ref ?? '?'))} · ${this.label(row.object, scope, asOf)}`.slice(0, 4096),
         role: 'fact', epistemic_status: statusOf(belief?.status), evidence_refs: [], action_eligible: false }, pins: [[id, version]], required: false }
     }
     if (parsed.kind === 'Concept') {
@@ -1042,6 +1119,7 @@ export interface Candidate { item: MemoryItem; pins: [string, number][]; require
 export interface Plan { exact: boolean; complete: boolean; truncation: string | null }
 /** What a recall pass rests on before the output budget is applied. */
 interface Collected {
+  basis?: JsonMap
   candidates: Candidate[]; plans: Record<string, Plan>; dropped: boolean
   unverified: string[]; uncertainties: string[]; summary: string
 }

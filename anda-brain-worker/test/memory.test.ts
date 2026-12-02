@@ -212,6 +212,42 @@ describe('Memory Interface', () => {
     expect(restage.status).toBe(404)
   })
 
+  it('returns both directions, final belief and visible evidence without an AI call', async () => {
+    let calls = 0
+    const runtime = testEnv({ async run() { calls++; throw new Error('unexpected AI call') } })
+    const space = uniqueSpace('entity-briefing')
+    const stub = runtime.BRAIN.getByName(space) as unknown as {
+      executeAdminKipBatch(ops: {command: string}[]): Promise<{status: string; extensions: {'kip-do/outcome': {handles: Record<string, string>}}}[]>
+    }
+    const seed = await stub.executeAdminKipBatch([{ command: `MUTATE {
+      CREATE CONCEPT ?ada { TYPE "Person" NAME "Ada" }
+      CREATE CONCEPT ?bob { TYPE "Person" NAME "Bob" }
+      CREATE CONCEPT ?cy { TYPE "Person" NAME "Cy" }
+      CREATE EVIDENCE ?e { SET FIELDS {evidence_class:"document", payload:"Ada testimony"} }
+      CREATE EVIDENCE ?source { SET FIELDS {evidence_class:"document", payload:"Ada notebook"} }
+      ASSERT (?ada,"prefers",?bob) {by:?ada, mode:"stated", evidence:?e, at:"2026-09-01T00:00:00.000Z"}
+      ASSERT (?cy,"prefers",?ada) {by:?cy, mode:"stated", evidence:?e, at:"2026-09-02T00:00:00.000Z"}
+    }` }])
+    expect(seed[0]?.status).toBe('succeeded')
+    const handles = seed[0]!.extensions['kip-do/outcome'].handles
+    const response = await memory(runtime, space, { operation: 'recall', input: { target_ref: handles.ada, mode: 'action' } })
+    expect(response.status, JSON.stringify(response.error)).toBe('succeeded')
+    const facts = response.result.items.filter((item: any) => item.role === 'fact')
+    expect(facts.map((f: any) => f.text)).toEqual(['Cy · prefers · Ada', 'Ada · prefers · Bob'])
+    expect(facts.every((f: any) => f.epistemic_status === 'accepted' && f.evidence_refs.includes(handles.e))).toBe(true)
+    expect(response.result.items).toContainEqual(expect.objectContaining({ role: 'source', epistemic_status: 'not_applicable', action_eligible: false, evidence_refs: [handles.source] }))
+    const primer = await call(runtime, space, 'execute_kip_readonly', { command: 'DESCRIBE PRIMER' })
+    const asOf = primer.result[0].result.space.seq
+    await stub.executeAdminKipBatch([{ command: `UPDATE "${handles.bob}" SET FIELDS {name:"Renamed"}` }])
+    const historical = await memory(runtime, space, { operation: 'recall', input: { target_ref: handles.ada, time: { as_of_seq: asOf } } })
+    expect(historical.result.items.some((item: any) => item.text === 'Ada · prefers · Bob')).toBe(true)
+    expect(historical.result.coverage.channels.evidence).toBe('incomplete')
+    expect(historical.result.coverage.action_eligible).toBe(false)
+    const missing = await memory(runtime, space, { operation: 'recall', input: { target_ref: 'C-999999' } })
+    expect(missing.error.code).toBe('NotFoundOrNotVisible')
+    expect(calls).toBe(0)
+  })
+
   it('surfaces a scoped constraint within budget and expands its basis', async () => {
     const constraint = `MUTATE {
       CREATE CONCEPT ?rule {

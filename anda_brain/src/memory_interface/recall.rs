@@ -14,6 +14,8 @@
 //! `basis_ref`, so `detail: "evidence"` reads what produced the result and
 //! never a newer version. Recall writes no memory: returned items go to the
 //! exposure log only (Spec §66.8), which is not cognition.
+mod entity;
+
 use super::*;
 use crate::{
     kip,
@@ -236,14 +238,28 @@ impl Space {
         row
     }
 
-    async fn endpoint_text(&self, cache: &ReadCache, value: &Json, as_of: Option<u64>) -> String {
-        if let Some(id) = reference_id(value)
-            && let Some(row) = self.cached_row(cache, id, as_of).await
-            && let Some(name) = row["name"].as_str()
-        {
-            return name.to_string();
+    async fn endpoint_text(
+        &self,
+        cache: &ReadCache,
+        value: &Json,
+        scope: &ResolvedScope,
+        as_of: Option<u64>,
+    ) -> String {
+        if let Some(id) = value.get("id").and_then(Json::as_str) {
+            if let Some(row) = self.cached_row(cache, id, as_of).await {
+                let (task, contexts) = concept_scope(&row);
+                if scope.admits(task.as_deref(), &contexts)
+                    && let Some(name) = row["name"].as_str()
+                {
+                    return name.to_string();
+                }
+            }
+            return id.to_owned();
         }
-        value.to_string()
+        value
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| value.to_string())
     }
 
     /// [`Self::belief`] through one briefing's [`ReadCache`]: its scope and
@@ -309,7 +325,17 @@ impl Space {
         let max_tokens = budget.max_output_tokens.unwrap_or(DEFAULT_OUTPUT_TOKENS);
         let started = tokio::time::Instant::now();
         let until = started + Duration::from_millis(deadline_ms);
-        if let Some(target) = &input.target_ref {
+        let mode = input.mode();
+        let entity = input.target_ref.as_deref().filter(|target| {
+            input.query.is_none()
+                && matches!(mode, RecallMode::Answer | RecallMode::Action)
+                && target
+                    .parse::<ElementId>()
+                    .is_ok_and(|id| id.kind == anda_kip::ElementKind::Concept)
+        });
+        if let Some(target) = &input.target_ref
+            && entity.is_none()
+        {
             let briefing = crate::boxed(self.expand(
                 namespace,
                 target,
@@ -386,8 +412,6 @@ impl Space {
                 p.receipt_ref
             ));
         }
-        let mode = input.mode();
-
         if mode == RecallMode::Attention {
             let page =
                 crate::boxed(self.scoped_attention(&scope, input.attention_cursor.clone())).await?;
@@ -437,7 +461,16 @@ impl Space {
         let mut evidence_plan = Plan::approximate(true);
         let mut summary = String::new();
         let mut dropped = false;
-        if let Some(query) = input.query.as_deref().filter(|q| !q.trim().is_empty()) {
+        if let Some(target) = entity {
+            (candidates, evidence_plan) = crate::boxed(self.entity_items(
+                &cache,
+                target,
+                &scope,
+                valid_at.as_deref(),
+                snapshot_seq,
+            ))
+            .await?;
+        } else if let Some(query) = input.query.as_deref().filter(|q| !q.trim().is_empty()) {
             let remaining = until.saturating_duration_since(tokio::time::Instant::now());
             let prompt = recall_prompt(query, mode, &scope, valid_at.as_deref(), as_of, &input);
             let pass = tokio::time::timeout(
@@ -764,6 +797,7 @@ impl Space {
             &briefing.coverage,
             &pins,
             &plans,
+            entity,
         ))
         .await?;
         briefing.basis_ref = basis_ref;
@@ -811,9 +845,9 @@ impl Space {
                     .await
                     .ok()?;
                 let (actor, subject, object) = tokio::join!(
-                    self.endpoint_text(cache, &row["asserted_by"], as_of),
-                    self.endpoint_text(cache, &prop["subject"], as_of),
-                    self.endpoint_text(cache, &prop["object"], as_of),
+                    self.endpoint_text(cache, &row["asserted_by"], scope, as_of),
+                    self.endpoint_text(cache, &prop["subject"], scope, as_of),
+                    self.endpoint_text(cache, &prop["object"], scope, as_of),
                 );
                 let predicate = prop["predicate_ref"].as_str().map(local).unwrap_or("?");
                 Some(Some(Candidate {
@@ -1159,6 +1193,7 @@ impl Space {
             coverage,
             items,
             &plans,
+            None,
         )
         .await
     }
@@ -1174,6 +1209,7 @@ impl Space {
         coverage: &Coverage,
         items: &[(String, Vec<(String, u64)>)],
         plans: &[(&'static str, Plan)],
+        entity: Option<&str>,
     ) -> Result<String, KipError> {
         let authorization_view = basis["authorization_view"]
             .as_str()
@@ -1192,9 +1228,15 @@ impl Space {
                 (*name).into(),
                 json!({"completed": state != ChannelState::Incomplete, "truncated": plan.truncation.is_some()}),
             );
-            let selector = anda_cognitive_nexus::content_digest(
-                &json!({"channel": name, "exact": plan.exact}),
-            )?;
+            let mut selector = json!({"channel": name, "exact": plan.exact});
+            if *name == "evidence"
+                && let Some(target) = entity
+            {
+                selector["entity"] = json!(target);
+                selector["claim_limit"] = json!(CHANNEL_LIMIT);
+                selector["source_limit"] = json!(SEARCH_LIMIT);
+            }
+            let selector = anda_cognitive_nexus::content_digest(&selector)?;
             plan_values.insert(
                 (*name).into(),
                 json!({

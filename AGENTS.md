@@ -30,17 +30,17 @@ The service stores memory in an AndaDB-backed Cognitive Nexus and uses KIP 2.0
 (Knowledge Interaction Protocol) internally. Business agents should not need to
 write KIP directly.
 
-The service tracks KIP `f63848e` and `kip://profiles/cognitive-memory@2.0.0`
-(content digest `sha256:6639aa46…`; the draft rewrote 2.0.0 in place, so only the
-digest names a revision). It uses AndaDB 0.14, KIP and Cognitive Nexus 0.15,
-`anda_core` 0.17.3 and `anda_engine` 0.18 from crates.io. The engine's
+The service tracks KIP `70ba8f8` and `kip://profiles/cognitive-memory@2.0.0`
+(content digest `sha256:d9ac14b9…`; the draft rewrote 2.0.0 in place, so only the
+digest names a revision). It uses AndaDB 0.14, KIP and Cognitive Nexus 0.16,
+`anda_core` 0.17.4 and `anda_engine` 0.19 from crates.io. The engine's
 `tool_call` returns the tool output and `handoff` queues its own continuation
 prompt. The reference supplement is generated from the locked `anda_kip`.
 `scripts/sync-kip-reference.mjs` checks the source against `Cargo.lock`.
 
 `tiktoken-rs` is held to 0.12.x. The Recall
 tokenizer identity `o200k_base@tiktoken-rs-0.12` names that line, and `…-0.12.0`
-stays accepted. The Worker uses `@ldclabs/kip-do` 0.14 from npm. The commented
+stays accepted. The Worker uses `@ldclabs/kip-do` 0.15 from npm. The commented
 `[patch.crates-io]` block in `Cargo.toml` is for developing against sibling
 `anda-db` / `anda` checkouts: enable the shared DB/KIP stack together and verify one
 type identity with Cargo metadata.
@@ -62,7 +62,7 @@ library. Keep normal restart, eviction and unresolved-write recovery fully teste
 - `anda_brain/assets/`: agent prompts. The KIP syntax card
   and the Cognitive Memory Profile are **not** copied here — `anda_kip` ships
   them with the protocol, and `agents::prompts::system_prompt()` includes the full
-  syntax, standard vocabulary card, role cards and Profile in every model call, including budgeted Recall.
+  syntax, basic vocabulary card, role cards and Profile in every model call, including budgeted Recall.
 - `anda_brain/src/kip_reference.rs` and `assets/kip-reference/`: bounded reference
   discovery and the generated specification/schema supplement. Its manifest pins
   the published KIP source; do not hand-edit generated reference material.

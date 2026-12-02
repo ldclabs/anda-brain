@@ -216,13 +216,23 @@ async fn resume_after_load_before_completion_marker() {
         .open_collection("kip_legacy_v1".into(), async |_| Ok(()))
         .await
         .unwrap();
-    let frozen: Value = staging.get_extension_as("migration_plan_v1").unwrap();
+    // The frozen vocabulary also contains a CBOR map keyed by numeric legacy row IDs.
+    #[derive(serde::Deserialize)]
+    struct Frozen {
+        package: Value,
+        vocabulary: FrozenVocabulary,
+    }
+    #[derive(serde::Deserialize)]
+    struct FrozenVocabulary {
+        adopted_types: std::collections::BTreeMap<String, String>,
+    }
+    let frozen: Frozen = staging.get_extension_as("migration_plan_v1").unwrap();
     assert_eq!(
-        frozen["package"]["manifest"]["package_ref"],
+        frozen.package["manifest"]["package_ref"],
         "kip://legacy/nexus@1.1.0"
     );
     assert_eq!(
-        frozen["vocabulary"]["adopted_types"]["Topic"],
+        frozen.vocabulary.adopted_types["Topic"],
         "kip://legacy/nexus@1.1.0/Topic"
     );
     for id in staging.ids() {
@@ -331,8 +341,16 @@ async fn published_v011_object_store_upgrades_and_reopens() {
         json!(["Verify changes before deploying"]));
     assert_eq!(read(&nexus, r#"FIND(?c.facets["MnemonicState"].memory_strength, ?c.retention.retention_class) WHERE { ?c CONCEPT {type: "Preference", key: "fixture_pinned"} }"#).await,
         json!([[0.8,"pinned"]]));
+    let native = read(&nexus, r#"FIND(?p.id) WHERE { ?s CONCEPT {type:"Person", key:"fixture_alice"} ?o CONCEPT {type:"Preference"} ?p (?s, "prefers", ?o) }"#).await;
+    assert_eq!(native, json!([]));
+    let insights = read(&nexus, r#"FIND(?i.attributes.summary) WHERE { ?i CONCEPT {type:"Insight"} FILTER(?i.attributes.migration_warning == "Unclassified legacy preference option") }"#).await;
+    // The older preference expired and was retracted in the published fixture.
+    assert_eq!(
+        insights,
+        json!(["fixture_alice preferred fixture_light (KIP 1.x)."])
+    );
     for (key, expected) in [("fixture_dark", false), ("fixture_light", true)] {
-        let belief = read(&nexus, &format!(r#"FIND(?b.status) WHERE {{ ?s CONCEPT {{type: "Person", key: "fixture_alice"}} ?o CONCEPT {{type: "Preference", key: "{key}"}} ?p PROPOSITION (?s, "prefers", ?o) ?b BELIEF (?p) }}"#)).await;
+        let belief = read(&nexus, &format!(r#"FIND(?b.status) WHERE {{ ?s CONCEPT {{type: "Person", key: "fixture_alice"}} ?o CONCEPT {{type: "Preference", key: "{key}"}} ?p PROPOSITION (?s, "kip://legacy/nexus@1.1.0/legacy_prefers", ?o) ?b BELIEF (?p) }}"#)).await;
         assert_eq!(belief[0] == "accepted", expected, "{key}: {belief}");
     }
     let counts = (

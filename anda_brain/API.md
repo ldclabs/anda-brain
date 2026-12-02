@@ -3,7 +3,7 @@
 **[English](API.md) | [中文](API_cn.md)**
 
 This document specifies the HTTP and MCP interfaces of the Rust `anda_brain` service
-(KIP `f63848e` / `kip://profiles/cognitive-memory@2.0.0`). For an overview,
+(KIP `70ba8f8` / `kip://profiles/cognitive-memory@2.0.0`). For an overview,
 configuration and deployment, see the [technical reference](README.md); for
 agent-facing usage, [SKILL.md](SKILL.md); for runtime setup and recovery,
 [RUNTIME.md](RUNTIME.md). The Cloudflare Worker is a separate implementation with a
@@ -253,6 +253,7 @@ technical element-purge endpoint without a plan.
 **recall** (`{query?, target_ref?, mode?, goal?, context?, after?, detail?, time?,
 attention_cursor?}`) returns a `Briefing`:
 
+- For a known Concept, send `input: {"target_ref":"C-1","mode":"answer"}` with no query. The host reads incoming and outgoing claims in one bounded plan, with final belief and visible Evidence. It honors `scope`, `time`, and `after` without a planning model call. The same plan serves `action`. Unattached keyword hits are source items. A hidden or unknown target yields `NotFoundOrNotVisible`. An unavailable historical search index makes evidence coverage incomplete.
 - `after` receipts must be the caller's (else `NotFoundOrNotVisible`); the host
   waits for each until `deadline_ms`. Unfinished ones are listed in
   `coverage.pending_receipts` and make the response `pending` with

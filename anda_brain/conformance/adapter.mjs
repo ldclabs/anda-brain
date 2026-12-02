@@ -1,15 +1,15 @@
 // KIP conformance harness adapter for the Anda Brain Memory Interface binding.
 //
 // An engine adapter: every exercise drives a real `anda_brain` process over its
-// HTTP binding (`POST /v1/{space_id}/memory` and the receipt/source helpers).
+// HTTP binding (the Memory Interface, receipt/source helpers and read-only KIP).
 // Each fixture gets a fresh process and database, so a scenario can restart the
 // host. The process talks to a controlled model served here: every completion
-// answers "done" (Formation completes and forms nothing), and a completion whose
+// answers "done" except for an explicitly seeded Formation tool call. A completion whose
 // prompt carries a hold marker waits until the scenario releases it. No model
 // provider is contacted and nothing is billed.
 //
 // Implemented: the scenarios whose observations do not depend on what a model
-// extracts — KIP2-MIF-002, KIP2-MIF-005 and KIP2-REL-013. Every other scenario
+// extracts — KIP2-MIF-002, KIP2-MIF-005, KIP2-MIF-021 and KIP2-REL-013. Other scenarios
 // needs a live model provider and is refused as not run; see README.md.
 //
 //   ANDA_BRAIN_BIN=/abs/path/target/debug/anda_brain node run-deterministic.mjs
@@ -36,11 +36,13 @@ function freePort() {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
-/** An OpenAI-compatible chat completion endpoint that always answers "done". */
+/** A controlled completion endpoint with optional fixture writes and hold markers. */
 class ControlledModel {
   constructor() {
     this.held = new Map()
     this.calls = 0
+    this.recallCalls = 0
+    this.formation = new Map()
   }
 
   async start() {
@@ -49,8 +51,21 @@ class ControlledModel {
       req.on('data', (chunk) => (body += chunk))
       req.on('end', async () => {
         this.calls += 1
+        const input = JSON.parse(body)
+        // Formation can continue in parallel with a receipt-barrier read. Count
+        // actual Recall completions at the provider, including answer-only passes.
+        const system = input.messages.filter(m => ['system', 'developer'].includes(m.role))
+        if (JSON.stringify(system).includes('# KIP 2.0 Brain — Memory Recall')) this.recallCalls++
         for (const [marker, gate] of this.held) {
-          if (body.includes(marker)) await gate.promise
+          if (body.includes(marker)) { gate.entered(); await gate.promise }
+        }
+        let choice = { index: 0, message: { role: 'assistant', content: 'done' }, finish_reason: 'stop' }
+        for (const [marker, command] of this.formation) {
+          if (!body.includes(marker) || !input.tools?.some(t => t.function?.name === 'execute_kip')) continue
+          this.formation.delete(marker)
+          choice = { index: 0, finish_reason: 'tool_calls', message: { role: 'assistant', content: null,
+            tool_calls: [{ id: `fixture-${this.calls}`, type: 'function', function: { name: 'execute_kip', arguments: JSON.stringify({ command }) } }] } }
+          break
         }
         res.setHeader('content-type', 'application/json')
         res.end(
@@ -59,9 +74,7 @@ class ControlledModel {
             object: 'chat.completion',
             created: Math.floor(Date.now() / 1000),
             model: 'controlled',
-            choices: [
-              { index: 0, message: { role: 'assistant', content: 'done' }, finish_reason: 'stop' }
-            ],
+            choices: [choice],
             usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 }
           })
         )
@@ -75,7 +88,10 @@ class ControlledModel {
   hold(marker) {
     let release
     const promise = new Promise((resolve) => (release = resolve))
-    this.held.set(marker, { promise, release })
+    let entered
+    const waiting = new Promise(resolve => { entered = resolve })
+    this.held.set(marker, { promise, release, entered })
+    return waiting
   }
 
   release(marker) {
@@ -302,6 +318,76 @@ const scenarios = {
         formation_count: info.result.conversations
       }
     }
+  },
+
+  // Seed explicit known claims through the ordinary Formation tool. Only recall
+  // is under measurement; the model counter covers every call during each read.
+  async 'KIP2-MIF-021'(brain, model, raw) {
+    const scope = { task_ref: 'mif-021-task' }
+    model.formation.set('ENTITY-SEED-021', `MUTATE {
+      CREATE CONCEPT ?ada {TYPE "Person" NAME "Ada"}
+      CREATE CONCEPT ?bob {TYPE "Person" NAME "Bob"}
+      CREATE CONCEPT ?cy {TYPE "Person" NAME "Cy"}
+      CREATE CONCEPT ?private {TYPE "Insight" NAME "Private note" SET ATTRIBUTES {summary:"Scoped"} SET FACET "MemoryScope" {task_ref: :scope_task, context_refs: :contexts}}
+      ASSERT (?ada, "prefers", ?bob) {by: ?ada, mode:"stated", context: :contexts, evidence: :msg1, at:"2026-09-01T00:00:00.000Z"}
+      ASSERT (?cy, "prefers", ?ada) {by: ?cy, mode:"stated", context: :contexts, evidence: :msg1, at:"2026-09-01T00:00:00.000Z"}
+    }`)
+    const source = await brain.stage(SPACE, 'ENTITY-SEED-021: Ada prefers Bob. Cy prefers Ada.', 'entity-seed', raw)
+    const seed = await brain.memory(SPACE, { operation: 'observe', scope, idempotency_key: 'entity-seed', input: { source_ref: source.source_ref } }, raw)
+    await brain.waitProcessed(SPACE, seed.receipt.receipt_ref, raw)
+    async function read(command, parameters = {}) {
+      const response = await brain.call('POST', `/v1/${SPACE}/execute_kip_readonly`, { command, parameters })
+      raw.push({ command, parameters, response })
+      if (response.status !== 'succeeded') throw new Error(`fixture read failed: ${JSON.stringify(response)}`)
+      return response.results[0].result
+    }
+    async function concept(name) {
+      const ids = await read('FIND(?c.id) WHERE { ?c CONCEPT {name: :name} }', { name })
+      if (ids.length !== 1) throw new Error(`expected one seeded ${name}, got ${JSON.stringify(ids)}`)
+      return ids[0]
+    }
+    const ada = await concept('Ada')
+    const hidden = await concept('Private note')
+    // Positive control: the same counter must see a real free-form Recall.
+    const control = model.recallCalls
+    await brain.memory(SPACE, { operation: 'recall', scope, input: { query: 'Which preferences were recorded?' } }, raw)
+    if (model.recallCalls <= control) throw new Error('Recall model-call counter did not observe its positive control')
+    let writes = 0
+    const callsBefore = model.recallCalls
+    async function recall(target, opts = {}, scoped = true) {
+      const seq = (await read('DESCRIBE PRIMER')).space.seq
+      const response = await brain.memory(SPACE, { operation: 'recall', ...(scoped ? { scope } : {}),
+        budget: {deadline_ms: 300, max_output_tokens: 4096}, input: {target_ref: target, ...opts} }, raw)
+      writes += (await read('DESCRIBE PRIMER')).space.seq - seq
+      return response
+    }
+    const ready = await recall(ada, { after: [seed.receipt.receipt_ref] })
+    const facts = ready.result.items.filter(item => item.role === 'fact')
+    const knownEvidence = await read('FIND(?e.id) WHERE { ?e EVIDENCE {} }')
+    const denied = await recall(hidden, {}, false)
+    const absent = await recall('C-999999', {}, false)
+    const marker = 'HOLD-MIF-021'
+    const entered = model.hold(marker)
+    const delayed = await brain.stage(SPACE, marker, 'entity-pending', raw)
+    const intake = await brain.memory(SPACE, { operation: 'observe', idempotency_key: 'entity-pending', input: {source_ref: delayed.source_ref} }, raw)
+    const receipt = intake.receipt.receipt_ref
+    let pending
+    try {
+      await Promise.race([entered, sleep(10000).then(() => { throw new Error('held Formation never entered its model call') })])
+      pending = await recall(ada, { mode: 'action', after: [receipt] })
+    } finally { model.release(marker) }
+    await brain.waitProcessed(SPACE, receipt, raw)
+    const settled = await recall(ada, { mode: 'action', after: [receipt] })
+    return { observed: {
+      planner_llm_calls: model.recallCalls - callsBefore,
+      includes_outgoing_and_incoming: facts.some(f => f.text.includes('Ada · prefers · Bob')) && facts.some(f => f.text.includes('Cy · prefers · Ada')),
+      claims_have_final_belief_and_visible_evidence_refs: facts.length === 2 && facts.every(f =>
+        f.epistemic_status === 'accepted' && f.evidence_refs.length && f.evidence_refs.every(id => knownEvidence.includes(id))),
+      pending_receipt_blocks_complete_briefing: ready.result.coverage.complete && pending.status === 'pending' &&
+        pending.result.coverage.pending_receipts.includes(receipt) && !pending.result.coverage.complete && !pending.result.coverage.action_eligible &&
+        pending.result.items.every(item => !item.action_eligible) && settled.result.coverage.complete,
+      hidden_target_existence_neutral: errorCode(denied) === 'NotFoundOrNotVisible' && JSON.stringify(denied.error) === JSON.stringify(absent.error),
+    }, state: { recall_writes: writes } }
   },
 
   // Session barrier retention.
