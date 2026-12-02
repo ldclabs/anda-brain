@@ -10,7 +10,7 @@ impl Space {
         scope: &ResolvedScope,
         valid_at: Option<&str>,
         snapshot: u64,
-    ) -> Result<(Vec<Candidate>, Plan), KipError> {
+    ) -> Result<(Vec<Candidate>, Plan, Json), KipError> {
         let as_of = Some(snapshot);
         let entity = self
             .rows(kip::request_with(
@@ -26,46 +26,60 @@ impl Space {
             })
             .ok_or_else(|| KipError::not_found_or_not_visible("entity not found"))?;
         let mut params = kip::param("entity", json!({"id": target}));
-        params.insert("contexts".into(), json!(scope.contexts));
+        // An as-yet unused scope handle has no Concept to pass to BELIEF.
+        let contexts: Vec<_> = scope
+            .contexts
+            .iter()
+            .filter(|id| !id.starts_with("unbound:"))
+            .collect();
+        params.insert("contexts".into(), json!(contexts));
         let time = if let Some(at) = valid_at {
             params.insert("valid_at".into(), json!(at));
             " FOR TIME :valid_at"
         } else {
             ""
         };
+        let projection = format!(
+            r#"AS OF SEQ {snapshot}{time}
+            WITH EPISTEMIC {{policy: "kip:memory-default", purpose: "memory_recall", risk: "low", context_refs: :contexts, explanation: "ledger"}}"#
+        );
+        // Rank distinct Propositions by their newest in-scope recording. Keep
+        // an unasserted tuple with its insufficient belief.
         let query = format!(
-            r#"FIND(?p, ?b, ?a) WHERE {{
+            r#"FIND(?p, ?b, MAX(?a.asserted_at), ?p.id) WHERE {{
             ?p (:entity, ?predicate, ?object) UNION {{ ?p (?subject, ?predicate, :entity) }}
-            OPTIONAL {{ ?a ASSERTION {{proposition: ?p}} }} ?b BELIEF (?p)
-        }} AS OF SEQ {snapshot}{time}
-        WITH EPISTEMIC {{policy: "kip:memory-default", purpose: "memory_recall", risk: "low", context_refs: :contexts, explanation: "ledger"}}
-        ORDER BY ?a.asserted_at DESC, ?p.id ASC, ?a.id ASC LIMIT {}"#,
+            OPTIONAL {{ ?a ASSERTION {{proposition: ?p}} }}
+            FILTER(IS_NULL(?a._system.recording_validity.status) || ?a._system.recording_validity.status != "invalidated")
+            NOT {{ FILTER(IS_NOT_NULL(?a)) ?edge STRUCTURAL (?a, "context", ?ctx) FILTER(!IN(?edge.target.id, :contexts)) }}
+            ?b BELIEF (?p)
+        }} {projection} ORDER BY MAX(?a.asserted_at) DESC, ?p.id ASC LIMIT {}"#,
             CHANNEL_LIMIT + 1
         );
-        let claims = self.rows(kip::request_with(query, params)).await?;
+        let claims = self.rows(kip::request_with(query, params.clone())).await?;
+        let basis = match claims.first() {
+            Some(row) => row[1]["basis"].clone(),
+            // Even an empty briefing can be expanded at its actual policy, scope and time.
+            None => {
+                let query = format!(
+                    r#"FIND(?b.basis) WHERE {{ ?b BELIEF (:entity, "same_as", :entity) }} {projection}"#
+                );
+                self.rows(kip::request_with(query, params))
+                    .await?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| KipError::internal_error("missing entity projection basis"))?
+            }
+        };
         let mut truncated = claims.len() > CHANNEL_LIMIT;
         let mut items = Vec::new();
-        let mut propositions = BTreeSet::new();
         let mut cited = BTreeSet::new();
         for parts in claims.into_iter().take(CHANNEL_LIMIT) {
-            let (p, belief, assertion) = (&parts[0], &parts[1], &parts[2]);
+            let (p, belief) = (&parts[0], &parts[1]);
             let Some(id) = p["id"].as_str() else { continue };
-            if assertion.is_object() {
-                let contexts = assertion["context_refs"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(reference_id)
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>();
-                if !scope.admits(None, &contexts) {
-                    continue;
-                }
-            }
-            if !propositions.insert(id.to_string()) {
-                continue;
-            }
-            cache.beliefs.lock().insert(id.to_string(), belief.clone());
+            cache
+                .rows
+                .lock()
+                .insert((id.to_owned(), as_of), Some(p.clone()));
             let mut refs = BTreeSet::new();
             let mut pins = vec![(id.to_string(), version_of(p))];
             for side in ["support", "opposition"] {
@@ -152,7 +166,7 @@ impl Space {
             }
             plan.exact = false;
         }
-        Ok((items, plan))
+        Ok((items, plan, basis))
     }
     // SEARCH uses the live index. Accept its hits only at the briefing's pinned sequence.
     async fn entity_source_hits(&self, name: &str, snapshot: u64) -> Result<Vec<Json>, KipError> {

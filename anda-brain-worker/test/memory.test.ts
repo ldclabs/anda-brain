@@ -179,6 +179,8 @@ describe('Memory Interface', () => {
     const [after] = await claims(runtime, space, 'vegetarian')
     expect(after!._system.recording_validity.status).toBe('invalidated')
     expect(after!.lifecycle.status).toBe('active')
+    const entity = await memory(runtime, space, { operation: 'recall', input: { target_ref: after!.asserted_by.id } })
+    expect(entity.result.items.some((item: any) => item.role === 'fact' && item.text.includes('vegetarian'))).toBe(false)
   })
 
   it('keeps feedback as attributed Evidence, not a grade', async () => {
@@ -219,6 +221,7 @@ describe('Memory Interface', () => {
     const stub = runtime.BRAIN.getByName(space) as unknown as {
       executeAdminKipBatch(ops: {command: string}[]): Promise<{status: string; extensions: {'kip-do/outcome': {handles: Record<string, string>}}}[]>
     }
+    const confirmation = 'ASSERT (?cy,"prefers",?ada) {by:?cy, mode:"stated", evidence:?e, at:"2026-09-02T00:00:00.000Z"}'
     const seed = await stub.executeAdminKipBatch([{ command: `MUTATE {
       CREATE CONCEPT ?ada { TYPE "Person" NAME "Ada" }
       CREATE CONCEPT ?bob { TYPE "Person" NAME "Bob" }
@@ -226,15 +229,23 @@ describe('Memory Interface', () => {
       CREATE EVIDENCE ?e { SET FIELDS {evidence_class:"document", payload:"Ada testimony"} }
       CREATE EVIDENCE ?source { SET FIELDS {evidence_class:"document", payload:"Ada notebook"} }
       ASSERT (?ada,"prefers",?bob) {by:?ada, mode:"stated", evidence:?e, at:"2026-09-01T00:00:00.000Z"}
-      ASSERT (?cy,"prefers",?ada) {by:?cy, mode:"stated", evidence:?e, at:"2026-09-02T00:00:00.000Z"}
+      ASSERT (?bob,"prefers",?ada) {by:?bob, mode:"stated", context:[?cy], evidence:?e}
+      ASSERT (?ada,"same_as",?cy) {by:?ada, mode:"stated", stance:"reject", evidence:?e, at:"2026-08-01T00:00:00.000Z"}
+      ENSURE PROPOSITION (?bob,"same_as",?ada)
+      ${Array(32).fill(confirmation).join('\n')}
     }` }])
     expect(seed[0]?.status).toBe('succeeded')
     const handles = seed[0]!.extensions['kip-do/outcome'].handles
-    const response = await memory(runtime, space, { operation: 'recall', input: { target_ref: handles.ada, mode: 'action' } })
+    const response = await memory(runtime, space, { operation: 'recall', scope: { task_ref: 'new-task' }, input: { target_ref: handles.ada, mode: 'action' } })
     expect(response.status, JSON.stringify(response.error)).toBe('succeeded')
     const facts = response.result.items.filter((item: any) => item.role === 'fact')
-    expect(facts.map((f: any) => f.text)).toEqual(['Cy · prefers · Ada', 'Ada · prefers · Bob'])
-    expect(facts.every((f: any) => f.epistemic_status === 'accepted' && f.evidence_refs.includes(handles.e))).toBe(true)
+    expect(facts.map((f: any) => f.text)).toEqual(['Cy · prefers · Ada', 'Ada · prefers · Bob', 'Ada · same_as · Cy', 'Bob · same_as · Ada'])
+    expect(facts.map((f: any) => f.epistemic_status)).toEqual(['accepted', 'accepted', 'rejected', 'insufficient'])
+    expect(facts.slice(0, 3).every((f: any) => f.evidence_refs.includes(handles.e))).toBe(true)
+    expect(response.result.summary).toContain('[rejected] Ada · same_as · Cy')
+    expect(response.result.summary).toContain('[insufficient] Bob · same_as · Ada')
+    expect(response.result.coverage.channels.evidence).toBe('complete')
+    expect(response.result.coverage.action_eligible).toBe(false)
     expect(response.result.items).toContainEqual(expect.objectContaining({ role: 'source', epistemic_status: 'not_applicable', action_eligible: false, evidence_refs: [handles.source] }))
     const primer = await call(runtime, space, 'execute_kip_readonly', { command: 'DESCRIBE PRIMER' })
     const asOf = primer.result[0].result.space.seq
@@ -246,6 +257,29 @@ describe('Memory Interface', () => {
     const missing = await memory(runtime, space, { operation: 'recall', input: { target_ref: 'C-999999' } })
     expect(missing.error.code).toBe('NotFoundOrNotVisible')
     expect(calls).toBe(0)
+  })
+
+  it('retains the basis and fits optional sources when the entity has no claims', async () => {
+    const runtime = testEnv(new FakeAi([])), space = uniqueSpace('entity-basis')
+    const created = await call(runtime, space, 'execute_kip', { command: 'CREATE CONCEPT ?eve { TYPE "Person" NAME "Eve" }' })
+    const outcome = created.result[0].extensions['kip-do/outcome']
+    const target = outcome.handles.eve
+    const validAt = '2026-09-01T00:00:00.000Z'
+    const empty = await memory(runtime, space, { operation: 'recall', input: { target_ref: target, time: { valid_at: validAt } } })
+    expect(empty.result.items).toEqual([])
+    const expanded = await memory(runtime, space, { operation: 'recall', input: { target_ref: empty.result.basis_ref, detail: 'evidence' } })
+    expect(expanded.result.details.basis).toMatchObject({ policy: { id: 'kip:memory-default+custom' }, snapshot_seq: outcome.space_seq, valid_at: validAt })
+
+    const source = await call(runtime, space, 'execute_kip', {
+      command: 'CREATE EVIDENCE ?e { SET FIELDS {evidence_class:"document", payload: :payload} }',
+      parameters: { payload: 'Eve' + ' x'.repeat(1900) },
+    })
+    expect(source.result[0].status).toBe('succeeded')
+    const trimmed = await memory(runtime, space, { operation: 'recall', budget: { max_output_tokens: 700 }, input: { target_ref: target } })
+    expect(trimmed.status).toBe('partial')
+    expect(trimmed.result.items).toEqual([])
+    expect(trimmed.result.coverage.channels.evidence).toBe('incomplete')
+    expect(trimmed.result.summary).toContain('budget')
   })
 
   it('surfaces a scoped constraint within budget and expands its basis', async () => {

@@ -890,6 +890,19 @@ async fn revise_writes_each_history_and_repairs_a_misrecording() {
     );
     // No actor withdrawal was forged: the lifecycle is untouched.
     assert_eq!(rows[0]["lifecycle"]["status"], "active");
+    let entity = request(
+        "recall",
+        None,
+        None,
+        json!({"target_ref": rows[0]["asserted_by"]["id"]}),
+    );
+    let recalled = f.space.memory_request(NS, false, entity).await;
+    assert!(
+        !briefing(&recalled)
+            .items
+            .iter()
+            .any(|i| i.role == wire::ItemRole::Fact && i.text.contains("vegetarian"))
+    );
     f.script.read(&format!(
         "FIND(?a) WHERE {{ ?a ASSERTION {{id: \"{wrong}\"}} }} LIMIT 1"
     ));
@@ -1087,8 +1100,13 @@ async fn entity_briefing_reads_both_directions_and_unresolved_sources_without_a_
         CREATE EVIDENCE ?e { SET FIELDS {evidence_class:"document", payload:"Ada testimony"} }
         CREATE EVIDENCE ?unresolved { SET FIELDS {evidence_class:"document", payload:"Ada notebook"} }
         ASSERT (?ada, "prefers", ?bob) { by:?ada, mode:"stated", evidence:?e, at:"2026-09-01T00:00:00.000Z" }
-        ASSERT (?cy, "prefers", ?ada) { by:?cy, mode:"stated", evidence:?e, at:"2026-09-02T00:00:00.000Z" }
-    }"#;
+        ASSERT (?bob, "prefers", ?ada) { by:?bob, mode:"stated", context:[?cy], evidence:?e }
+        ASSERT (?ada, "same_as", ?cy) { by:?ada, mode:"stated", stance:"reject", evidence:?e, at:"2026-08-01T00:00:00.000Z" }
+        ENSURE PROPOSITION (?bob, "same_as", ?ada)
+    "#;
+    // Repeated confirmations of one Proposition must occupy just one place on the page.
+    let confirmation = r#"ASSERT (?cy, "prefers", ?ada) { by:?cy, mode:"stated", evidence:?e, at:"2026-09-02T00:00:00.000Z" }"#;
+    let seed = format!("{seed}{}\n}}", [confirmation; 32].join("\n"));
     let seeded =
         anda_kip::execute_request(f.space.memory.nexus().as_ref(), &crate::kip::request(seed))
             .await;
@@ -1103,7 +1121,7 @@ async fn entity_briefing_reads_both_directions_and_unresolved_sources_without_a_
             request(
                 "recall",
                 None,
-                None,
+                Some(json!({"task_ref": "new-task"})),
                 json!({"target_ref":handles["ada"],"mode":"action"}),
             ),
         )
@@ -1114,14 +1132,29 @@ async fn entity_briefing_reads_both_directions_and_unresolved_sources_without_a_
         .iter()
         .filter(|i| i.role == wire::ItemRole::Fact)
         .collect();
-    assert_eq!(facts.len(), 2, "{b:?}");
+    assert_eq!(facts.len(), 4, "{b:?}");
     assert!(facts[0].text.contains("Cy · prefers · Ada"), "{facts:?}");
     assert!(facts[1].text.contains("Ada · prefers · Bob"));
     assert!(
-        facts
+        facts[..2]
             .iter()
             .all(|i| i.epistemic_status == wire::EpistemicStatus::Accepted
                 && i.evidence_refs == [handles["e"].as_str().unwrap()])
+    );
+    assert_eq!(facts[2].epistemic_status, wire::EpistemicStatus::Rejected);
+    assert_eq!(
+        facts[3].epistemic_status,
+        wire::EpistemicStatus::Insufficient
+    );
+    assert!(
+        b.summary.contains("[rejected] Ada · same_as · Cy"),
+        "{}",
+        b.summary
+    );
+    assert!(
+        b.summary.contains("[insufficient] Bob · same_as · Ada"),
+        "{}",
+        b.summary
     );
     assert!(b.items.iter().any(|i| {
         i.role == wire::ItemRole::Source
@@ -1130,6 +1163,7 @@ async fn entity_briefing_reads_both_directions_and_unresolved_sources_without_a_
             && !i.action_eligible
     }));
     assert!(b.coverage.complete);
+    assert!(!b.coverage.action_eligible);
     assert_eq!(f.space.memory_seq().await.unwrap(), before);
     let changed = anda_kip::execute_request(
         f.space.memory.nexus().as_ref(),
@@ -1161,6 +1195,58 @@ async fn entity_briefing_reads_both_directions_and_unresolved_sources_without_a_
     );
     assert_eq!(b.coverage.channels.evidence, ChannelState::Incomplete);
     assert!(!b.coverage.action_eligible);
+}
+
+#[tokio::test]
+async fn entity_briefing_without_claims_retains_its_basis_and_fits_the_source_budget() {
+    let f = fixture("entity_basis").await;
+    let nexus = f.space.memory.nexus();
+    let created = anda_kip::execute_request(
+        nexus.as_ref(),
+        &crate::kip::request(r#"CREATE CONCEPT ?eve { TYPE "Person" NAME "Eve" }"#),
+    )
+    .await;
+    let eve = &crate::kip::ok_result(&created).unwrap()["handles"]["eve"];
+    let snapshot = f.space.memory_seq().await.unwrap();
+    let at = "2026-09-01T00:00:00.000Z";
+    let empty = request(
+        "recall",
+        None,
+        None,
+        json!({"target_ref": eve, "time": {"valid_at": at}}),
+    );
+    let empty = briefing(&f.space.memory_request(NS, false, empty).await);
+    assert!(empty.items.is_empty());
+    let retained = request(
+        "recall",
+        None,
+        None,
+        json!({"target_ref": empty.basis_ref, "detail": "evidence"}),
+    );
+    let expanded = briefing(&f.space.memory_request(NS, false, retained).await);
+    let basis = expanded.details.unwrap().basis;
+    assert_eq!(basis["policy"]["id"], "kip:memory-default+custom");
+    assert_eq!(basis["snapshot_seq"], snapshot);
+    assert_eq!(basis["valid_at"], at);
+
+    let source = crate::kip::request_with(
+        r#"CREATE EVIDENCE ?e { SET FIELDS {evidence_class:"document", payload: :payload} }"#,
+        crate::kip::param("payload", format!("Eve{}", " x".repeat(1900))),
+    );
+    assert!(crate::kip::succeeded(
+        &anda_kip::execute_request(nexus.as_ref(), &source).await
+    ));
+    let mut small = request("recall", None, None, json!({"target_ref": eve}));
+    small.budget = Some(wire::Budget {
+        max_output_tokens: Some(700),
+        ..Default::default()
+    });
+    let trimmed = f.space.memory_request(NS, false, small).await;
+    assert_eq!(trimmed.status, Status::Partial, "{trimmed:?}");
+    let b = briefing(&trimmed);
+    assert!(b.items.is_empty());
+    assert_eq!(b.coverage.channels.evidence, ChannelState::Incomplete);
+    assert!(b.summary.contains("budget"));
 }
 
 #[tokio::test]

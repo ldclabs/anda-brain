@@ -4,6 +4,13 @@ All notable changes to the Anda Brain project.
 
 ## [Unreleased]
 
+- Entity briefings on Rust and Worker page distinct Propositions by their newest
+  in-scope Assertion. A new task can recall general memory on its first read.
+  Compact summaries label the belief status of the facts that fit the budget.
+  Insufficient belief keeps an action briefing ineligible, and even an empty
+  entity briefing retains its projection basis for expansion.
+- The Worker's Node.js version requirement now matches Vitest 5.
+
 ## [0.13.8] — 2026-12-02
 
 The Rust service, Go CLI and integration skill share version 0.13.8. The

@@ -459,10 +459,12 @@ impl Space {
         let mut candidates: Vec<Candidate> = Vec::new();
         let mut warnings = Vec::new();
         let mut evidence_plan = Plan::approximate(true);
+        let mut entity_basis = None;
         let mut summary = String::new();
         let mut dropped = false;
         if let Some(target) = entity {
-            (candidates, evidence_plan) = crate::boxed(self.entity_items(
+            let basis;
+            (candidates, evidence_plan, basis) = crate::boxed(self.entity_items(
                 &cache,
                 target,
                 &scope,
@@ -470,6 +472,7 @@ impl Space {
                 snapshot_seq,
             ))
             .await?;
+            entity_basis = Some(basis);
         } else if let Some(query) = input.query.as_deref().filter(|q| !q.trim().is_empty()) {
             let remaining = until.saturating_duration_since(tokio::time::Instant::now());
             let prompt = recall_prompt(query, mode, &scope, valid_at.as_deref(), as_of, &input);
@@ -653,7 +656,9 @@ impl Space {
             for candidate in &candidates {
                 if matches!(
                     candidate.item.epistemic_status,
-                    EpistemicStatus::Contested | EpistemicStatus::Uncertain
+                    EpistemicStatus::Contested
+                        | EpistemicStatus::Uncertain
+                        | EpistemicStatus::Insufficient
                 ) && matches!(candidate.item.role, ItemRole::Fact | ItemRole::Constraint)
                 {
                     unverified.push(format!(
@@ -694,28 +699,42 @@ impl Space {
         // Budget: required items stay; optional ones go lowest-value first.
         candidates.sort_by_key(|c| (!c.required, role_rank(c.item.role)));
         candidates.truncate(MAX_ITEMS);
-        let basis =
-            crate::boxed(self.basis_for(&cache, &candidates, &scope, valid_at.as_deref(), as_of))
-                .await;
-        let summary_fallback = || {
-            let mut lines: Vec<String> = candidates
+        let basis = match entity_basis {
+            Some(basis) => basis,
+            None => {
+                crate::boxed(self.basis_for(
+                    &cache,
+                    &candidates,
+                    &scope,
+                    valid_at.as_deref(),
+                    as_of,
+                ))
+                .await
+            }
+        };
+        let summary_for = |kept: usize| {
+            if !summary.trim().is_empty() {
+                return truncate(&summary, 4096);
+            }
+            if kept == 0 && !candidates.is_empty() {
+                return "Memory items did not fit the output budget.".to_string();
+            }
+            let lines: Vec<String> = candidates[..kept]
                 .iter()
                 .take(12)
-                .map(|c| format!("- {}", c.item.text))
+                .map(|c| {
+                    if c.item.role == ItemRole::Fact {
+                        format!("- [{}] {}", c.item.epistemic_status.as_str(), c.item.text)
+                    } else {
+                        format!("- {}", c.item.text)
+                    }
+                })
                 .collect();
-            if lines.is_empty() {
-                lines.push("No recorded memory bears on this in scope.".into());
-            }
-            lines.join("\n")
+            nonblank(
+                lines.join("\n"),
+                "No recorded memory bears on this in scope.",
+            )
         };
-        let summary = nonblank(
-            if summary.trim().is_empty() {
-                summary_fallback()
-            } else {
-                summary
-            },
-            "No recorded memory bears on this in scope.",
-        );
         let basis_id = format!("basis-{}", hex_id());
         // Required items sort first, so a briefing keeps a prefix of the
         // candidates; every optional item past it marks its channel truncated
@@ -754,7 +773,7 @@ impl Space {
                 })
                 .collect();
             let briefing = Briefing {
-                summary: summary.clone(),
+                summary: summary_for(kept),
                 items,
                 uncertainties: dedup(uncertainties.clone()),
                 basis_ref: basis_id.clone(),

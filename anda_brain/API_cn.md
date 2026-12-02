@@ -233,8 +233,8 @@ Formation 按 Space 队列顺序处理，前驱失败的后继直接失败，绝
   `experiences`、`skills` 为针对问题的有界检索（近似，按其声明的计划完成）；`dependencies`
   检查返回条目自身的 `_system.dependency_validity`；`evidence` 即 Recall 这一轮。过程候选标为
   `standing: "unproven"`（或 `revoked`），不授予任何权限。
-- `action_eligible` 要求覆盖完整、屏障满足且没有未核实前提（`action` 模式下 contested 或
-  uncertain 的事实即是未核实前提）；它描述记忆是否充分，绝不代表许可。
+- `action_eligible` 要求覆盖完整、屏障满足且前提已核实。在 `action` 模式下，事实或约束的
+  状态为 `contested`、`uncertain` 或 `insufficient` 时，仍有前提待核实。执行权限另行检查。
 - `budget.max_output_tokens` 按声明的 tokenizer 限制序列化后的简报（含元数据）。先丢弃可选条目
   （其通道变为 `incomplete`）；必需条目放不下时返回 `ResultLimitExceeded`。其他 tokenizer 返回
   `UnsupportedCapability`。

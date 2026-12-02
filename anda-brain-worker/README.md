@@ -40,9 +40,9 @@ Brain API 保持可用。两个适配器现在还在 `memory_basic` 级别提供
 - 元素 id 形如 `C-7`、`P-11`、`A-3`、`E-2`、`X-1`。
 - **Schema 是受保护的控制状态。** 新词汇是 Space 草稿词汇（KIP §20.16）：Formation 用 `DEFINE` 起草，宿主校验、限量并排队审阅，只有所有者能晋升，见下文。
 
-## 依赖：kip-do 0.14
+## Worker 开发依赖
 
-`@ldclabs/kip-do` 0.14 来自 npm，安装、测试和部署不需要同级检出：
+Worker 从 npm 安装 `@ldclabs/kip-do` 0.15。CI 使用 Node.js 24 运行以下命令。
 
 ```bash
 pnpm install --frozen-lockfile

@@ -277,9 +277,10 @@ attention_cursor?}`) returns a `Briefing`:
   declared plan); `dependencies` checks the returned items' own
   `_system.dependency_validity`; `evidence` is the Recall pass. Procedures are
   labeled `standing: "unproven"` (or `revoked`) and grant nothing.
-- `action_eligible` needs complete coverage, satisfied barriers and no unverified
-  precondition (in `action` mode a contested or uncertain fact is one); it
-  describes memory sufficiency, never permission.
+- `action_eligible` requires complete coverage, satisfied barriers and verified
+  preconditions. In `action` mode a fact or constraint with status `contested`,
+  `uncertain` or `insufficient` leaves a precondition unverified. Execution
+  permission is checked separately.
 - `budget.max_output_tokens` bounds the serialized briefing under the advertised
   tokenizer, metadata included. Optional items are dropped first (their channel
   becomes `incomplete`); when the required ones do not fit the result is
