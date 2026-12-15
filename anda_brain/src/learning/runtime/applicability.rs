@@ -302,7 +302,12 @@ impl LearningRuntime {
                 let mut prepared = this.prepare_enrollment(&reg, &job_id, plan, basis_proposition).await?;
                 this.bind_enrollment_origin(&reg, &job_id, &mut prepared, origin).await?;
                 if schedule.next_job_id.is_none() || replace_failed {
-                    source.value.review.as_mut().unwrap().next_job_id = Some(job_id.clone());
+                    source
+                        .value
+                        .review
+                        .as_mut()
+                        .ok_or("source review schedule missing")?
+                        .next_job_id = Some(job_id.clone());
                     this.journal
                         .save(&Self::key(&source_job_id)?, &source)
                         .await?;

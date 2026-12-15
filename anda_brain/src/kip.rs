@@ -291,16 +291,22 @@ fn count_changes(response: &Response, matches: impl Fn(&Json) -> bool) -> u64 {
 /// boundary.
 pub async fn execute_readonly_request(executor: &impl Executor, request: &Request) -> Response {
     match request.parse_operations() {
-        Ok(commands) => {
-            if commands.iter().any(|command| command.is_mutation()) {
-                return Response::from(KipError::readonly_violation(
-                    "this endpoint executes KQL and META only; KML mutations must go through the \
-                     state-capable path",
-                ))
-                .with_request_id(request.request_id.clone());
-            }
-        }
-        Err(err) => return Response::from(err).with_request_id(request.request_id.clone()),
+        Ok(commands) => execute_readonly_commands(executor, request, &commands).await,
+        Err(err) => Response::from(err).with_request_id(request.request_id.clone()),
+    }
+}
+
+pub(crate) async fn execute_readonly_commands(
+    executor: &impl Executor,
+    request: &Request,
+    commands: &[Command],
+) -> Response {
+    if commands.iter().any(|command| command.is_mutation()) {
+        return Response::from(KipError::readonly_violation(
+            "this endpoint executes KQL and META only; KML mutations must go through the \
+             state-capable path",
+        ))
+        .with_request_id(request.request_id.clone());
     }
 
     execute_request(executor, request).await
@@ -433,9 +439,32 @@ pub fn observation_ingest(
 /// Evidence rather than mint a copy each (Spec §71.1); [`observation_ingest`]
 /// always sets it. A model may neither replace the ingest
 /// block nor shadow a captured source handle at either parameter level.
+#[cfg(test)]
 pub fn attach_observation(
     request: &mut Request,
     observation: &IngestContext,
+) -> Result<(), String> {
+    let opens_write = request.operations.iter().any(|operation| {
+        operation
+            .parse()
+            .is_ok_and(|command| command.opens_write_transaction())
+    });
+    attach_observation_inner(request, observation, opens_write)
+}
+
+pub(crate) fn attach_observation_for(
+    request: &mut Request,
+    commands: &[Command],
+    observation: &IngestContext,
+) -> Result<(), String> {
+    let opens_write = commands.iter().any(Command::opens_write_transaction);
+    attach_observation_inner(request, observation, opens_write)
+}
+
+fn attach_observation_inner(
+    request: &mut Request,
+    observation: &IngestContext,
+    opens_write: bool,
 ) -> Result<(), String> {
     if request.ingest.is_some() {
         return Err("formation ingest is supplied by the host".into());
@@ -456,11 +485,7 @@ pub fn attach_observation(
     {
         return Err("captured observation bindings cannot be replaced".into());
     }
-    if request.operations.iter().any(|operation| {
-        operation
-            .parse()
-            .is_ok_and(|command| command.opens_write_transaction())
-    }) {
+    if opens_write {
         request.ingest = Some(observation.clone());
     }
     Ok(())
@@ -481,12 +506,31 @@ pub const HOST_NOW: &str = "now";
 /// writes. The pin is host-owned: a request binding its own is refused rather
 /// than overridden, so what a base is pinned to is never a model's choice. A
 /// model-bound `now` is its own business and is left as written.
+#[cfg(test)]
 pub fn attach_host_bindings(request: &mut Request, now_ms: u64) -> Result<(), String> {
-    if !request.operations.iter().any(|operation| {
+    let opens_write = request.operations.iter().any(|operation| {
         operation
             .parse()
             .is_ok_and(|command| command.opens_write_transaction())
-    }) {
+    });
+    attach_host_bindings_inner(request, opens_write, now_ms)
+}
+
+pub(crate) fn attach_host_bindings_for(
+    request: &mut Request,
+    commands: &[Command],
+    now_ms: u64,
+) -> Result<(), String> {
+    let opens_write = commands.iter().any(Command::opens_write_transaction);
+    attach_host_bindings_inner(request, opens_write, now_ms)
+}
+
+fn attach_host_bindings_inner(
+    request: &mut Request,
+    opens_write: bool,
+    now_ms: u64,
+) -> Result<(), String> {
+    if !opens_write {
         return Ok(());
     }
     let binds = |parameters: Option<&Map<String, Json>>, name: &str| {
@@ -515,15 +559,12 @@ pub fn attach_host_bindings(request: &mut Request, now_ms: u64) -> Result<(), St
 /// MemoryScope and, for a misrecording, the original source) into a request
 /// that writes. Host-owned like the strength pin: a request binding one of
 /// these names itself is refused rather than overridden.
-pub fn attach_intent_bindings(
+pub(crate) fn attach_intent_bindings_for(
     request: &mut Request,
+    commands: &[Command],
     bindings: Map<String, Json>,
 ) -> Result<(), String> {
-    if !request.operations.iter().any(|operation| {
-        operation
-            .parse()
-            .is_ok_and(|command| command.opens_write_transaction())
-    }) {
+    if !commands.iter().any(Command::opens_write_transaction) {
         return Ok(());
     }
     let binds = |parameters: Option<&Map<String, Json>>| {
@@ -697,12 +738,15 @@ fn undated_citation(command: &Command, captured: &[&str]) -> Option<String> {
 ///
 /// Like [`execute_readonly_request`], the decision is on what each command
 /// parses to, never on a label the caller attached to it.
-pub async fn execute_cognition_request(executor: &impl Executor, request: &Request) -> Response {
-    let commands = match request.parse_operations() {
-        Ok(commands) => commands,
-        Err(err) => return Response::from(err).with_request_id(request.request_id.clone()),
-    };
-    if let Some(refusal) = define_batch_refusal(&commands) {
+pub(crate) async fn execute_cognition_commands(
+    executor: &impl Executor,
+    request: &Request,
+    commands: &[Command],
+) -> Response {
+    if let Err(err) = request.validate() {
+        return Response::from(err).with_request_id(request.request_id.clone());
+    }
+    if let Some(refusal) = define_batch_refusal(commands) {
         return Response::from(KipError::not_authorized(refusal))
             .with_request_id(request.request_id.clone());
     }
@@ -1065,11 +1109,23 @@ fn transition_state_of<'a>(
 /// Matches `assertMaintenanceOperations` in the Worker's `src/kip.ts`. The two
 /// deployments run different engines and the same policy, and a verb one of
 /// them refuses is not a verb the other may quietly keep.
+#[cfg(test)]
 pub async fn execute_maintenance_request(executor: &impl Executor, request: &Request) -> Response {
     let commands = match request.parse_operations() {
         Ok(commands) => commands,
         Err(err) => return Response::from(err).with_request_id(request.request_id.clone()),
     };
+    execute_maintenance_commands(executor, request, &commands).await
+}
+
+pub(crate) async fn execute_maintenance_commands(
+    executor: &impl Executor,
+    request: &Request,
+    commands: &[Command],
+) -> Response {
+    if let Err(err) = request.validate() {
+        return Response::from(err).with_request_id(request.request_id.clone());
+    }
     for (index, command) in commands.iter().enumerate() {
         let parameters = operation_parameters(request, index);
         if let Some(refusal) = unsupported_cognitive_write(command, parameters.as_ref()) {

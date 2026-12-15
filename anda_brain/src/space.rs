@@ -623,6 +623,13 @@ pub struct Space {
     /// Serializes token minting so the name-uniqueness and count-cap checks
     /// in `add_space_token` cannot race two concurrent mints.
     token_lock: tokio::sync::Mutex<()>,
+    /// In-memory accumulator for SpaceToken `(usage_delta, last_used_ms)` so
+    /// hot read auth does not acquire DB extension write locks or re-serialize
+    /// CBOR on every request; flushed into DB extensions on `flush` / `close`.
+    token_usage: parking_lot::Mutex<std::collections::HashMap<String, (u64, u64)>>,
+    /// Broadcasts completion of formation/maintenance passes to wake waiters
+    /// (`wait_for_processing`, `wait_settled`) without tight sleep polling.
+    pub(crate) processing_notify: Arc<tokio::sync::Notify>,
     /// Independent judge model for eval runs (plan M9); unset means judge
     /// completions share the space's default model (documented caveat).
     judge_model: std::sync::RwLock<Option<Arc<Model>>>,
@@ -1099,19 +1106,27 @@ impl Space {
             });
         }
         let (answer, meta) = assess::split_recall_meta(&output.content);
-        let memories = match output.conversation {
-            Some(id) => match self.recall.conversations.get_conversation(id).await {
-                Ok(conversation) => {
-                    let messages: Vec<Message> = conversation
-                        .messages
-                        .into_iter()
-                        .filter_map(|message| serde_json::from_value::<Message>(message).ok())
-                        .collect();
-                    assess::extract_memory_citations(&assess::RecallTrace::from_messages(&messages))
-                }
-                Err(_) => Vec::new(),
-            },
-            None => Vec::new(),
+        let memories = if !output.chat_history.is_empty() {
+            assess::extract_memory_citations(&assess::RecallTrace::from_messages(
+                &output.chat_history,
+            ))
+        } else {
+            match output.conversation {
+                Some(id) => match self.recall.conversations.get_conversation(id).await {
+                    Ok(conversation) => {
+                        let messages: Vec<Message> = conversation
+                            .messages
+                            .into_iter()
+                            .filter_map(|message| serde_json::from_value::<Message>(message).ok())
+                            .collect();
+                        assess::extract_memory_citations(&assess::RecallTrace::from_messages(
+                            &messages,
+                        ))
+                    }
+                    Err(_) => Vec::new(),
+                },
+                None => Vec::new(),
+            }
         };
         let meta = meta.unwrap_or_default();
         self.record_uncertainty(output.failed_reason.is_some(), meta.uncertainty);
@@ -1913,7 +1928,7 @@ impl Space {
             .try_collect()
             .await?;
         let cursor = if rt.len() >= limit {
-            BTree::to_cursor(&rt.first().unwrap()._id)
+            rt.first().and_then(|conv| BTree::to_cursor(&conv._id))
         } else {
             None
         };
@@ -1921,6 +1936,7 @@ impl Space {
     }
 
     async fn flush(&self) -> Result<(), BoxError> {
+        self.flush_token_usage();
         self.db.flush().await?;
         Ok(())
     }

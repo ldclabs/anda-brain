@@ -459,17 +459,31 @@ impl LearningRuntime {
                 this.journal.save(&Self::key(id)?, &state).await?;
                 state = this.load_job(&reg, id).await?;
             }
-            let signal = state.value.safety.as_ref().unwrap();
+            let signal = state
+                .value
+                .safety
+                .as_ref()
+                .ok_or("pending safety signal missing")?;
             if signal.evidence_ref.is_none() {
                 let receipt = if let Some(found) = native.recover_safety_signal(&signal.input, &auth).await? { found }
                     else { native.record_safety_signal(&signal.input, &auth).await? };
-                state.value.safety.as_mut().unwrap().evidence_ref = Some(receipt.evidence_ref);
+                state
+                    .value
+                    .safety
+                    .as_mut()
+                    .ok_or("pending safety signal missing")?
+                    .evidence_ref = Some(receipt.evidence_ref);
                 if let Some(review) = &mut state.value.review { review.suspended = Some(ReviewReason::SafetySignal); }
                 this.journal.save(&Self::key(id)?, &state).await?;
             }
             for _ in 0..3 {
                 let mut current = this.load_job(&reg, id).await?;
-                if current.value.safety.as_ref().unwrap().evaluation_ref.is_some() {
+                if current
+                    .value
+                    .safety
+                    .as_ref()
+                    .is_some_and(|s| s.evaluation_ref.is_some())
+                {
                     this.safety_barriers.write().remove(&digest);
                     return Ok(current.value.report());
                 }
@@ -488,7 +502,12 @@ impl LearningRuntime {
                         continue;
                     }
                 } else {
-                    let signal_ref = current.value.safety.as_ref().unwrap().evidence_ref.as_deref().ok_or("native safety evidence missing")?;
+                    let signal_ref = current
+                        .value
+                        .safety
+                        .as_ref()
+                        .and_then(|s| s.evidence_ref.as_deref())
+                        .ok_or("native safety evidence missing")?;
                     let intent = native.prepare_safety_revocation(signal_ref, &Self::native_key(&reg.instance, id, &format!("safety-verdict:{}", current.value.verdict_generation))?).await?;
                     current.value.verdict_pending = Some(PendingVerdict { purpose: VerdictPurpose::Safety, intent });
                     this.journal.save(&Self::key(id)?, &current).await?;
@@ -496,7 +515,11 @@ impl LearningRuntime {
                 this.resume_verdict(&reg, id).await?;
             }
             let result = this.load_job(&reg, id).await?.value;
-            if result.safety.as_ref().unwrap().evaluation_ref.is_some() {
+            if result
+                .safety
+                .as_ref()
+                .is_some_and(|s| s.evaluation_ref.is_some())
+            {
                 this.safety_barriers.write().remove(&digest);
                 Ok(result.report())
             }

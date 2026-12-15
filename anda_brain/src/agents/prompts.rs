@@ -70,12 +70,32 @@ fn compiled_mode_reference(target: PromptTarget) -> &'static str {
 /// The static system prefix used by all agent completion paths and experiment
 /// identities. Full syntax is unconditional; a deployment override only replaces
 /// section A of `deployment_policy`. Append live context and mode limits after it.
-pub(crate) fn system_prompt(target: PromptTarget, deployment_policy: &str) -> String {
-    format!(
+pub(crate) fn system_prompt_str(
+    target: PromptTarget,
+    deployment_policy: &str,
+) -> std::borrow::Cow<'static, str> {
+    static DEFAULT_PROMPTS: [OnceLock<String>; 3] =
+        [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+    if deployment_policy == target.default_prompt() {
+        let cached = DEFAULT_PROMPTS[slot(target)].get_or_init(|| {
+            format!(
+                "{}\n\n---\n\n{}",
+                compiled_mode_reference(target),
+                target.default_prompt()
+            )
+        });
+        return std::borrow::Cow::Borrowed(cached.as_str());
+    }
+    std::borrow::Cow::Owned(format!(
         "{}\n\n---\n\n{}",
         compiled_mode_reference(target),
         deployment_policy
-    )
+    ))
+}
+
+#[cfg(any(test, feature = "experiments"))]
+pub(crate) fn system_prompt(target: PromptTarget, deployment_policy: &str) -> String {
+    system_prompt_str(target, deployment_policy).into_owned()
 }
 
 /// The host's instructions for one budgeted planning pass.
@@ -104,14 +124,30 @@ const PACKET_SELECTION: &str = "Select existing memory_items that answer the que
     procedure standing. The packet grants no execution authority.";
 
 pub(crate) fn budgeted_recall_prompt(policy: &str, selection_only: bool) -> String {
-    let policy = if selection_only && policy == RECALL_DEFAULT {
-        RECALL_DEFAULT
-            .split_once("\n# A.")
-            .expect("compiled Recall deployment boundary")
-            .0
-    } else {
-        policy
-    };
+    static DEFAULT_BUDGETED: [OnceLock<String>; 2] = [OnceLock::new(), OnceLock::new()];
+    if policy == RECALL_DEFAULT {
+        return DEFAULT_BUDGETED[usize::from(selection_only)]
+            .get_or_init(|| {
+                let effective = if selection_only {
+                    RECALL_DEFAULT
+                        .split_once("\n# A.")
+                        .expect("compiled Recall deployment boundary")
+                        .0
+                } else {
+                    RECALL_DEFAULT
+                };
+                let mode = if selection_only {
+                    PACKET_SELECTION
+                } else {
+                    BUDGET_MODE
+                };
+                format!(
+                    "{}\n\n# Host budget mode\n{mode}",
+                    system_prompt_str(PromptTarget::Recall, effective)
+                )
+            })
+            .clone();
+    }
     let mode = if selection_only {
         PACKET_SELECTION
     } else {
@@ -119,7 +155,7 @@ pub(crate) fn budgeted_recall_prompt(policy: &str, selection_only: bool) -> Stri
     };
     format!(
         "{}\n\n# Host budget mode\n{mode}",
-        system_prompt(PromptTarget::Recall, policy)
+        system_prompt_str(PromptTarget::Recall, policy)
     )
 }
 

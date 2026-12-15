@@ -95,6 +95,9 @@ impl Space {
     ) -> Result<ProcessingWait, BoxError> {
         let start = tokio::time::Instant::now();
         loop {
+            // Register the notification listener before checking state so a
+            // completion racing this check never loses its wakeup.
+            let notified = self.processing_notify.notified();
             let report = self.processing_report(kind, id).await?;
             if report.is_terminal() {
                 return Ok(ProcessingWait {
@@ -102,14 +105,14 @@ impl Space {
                     report,
                 });
             }
-            if start.elapsed() >= wait {
+            let remaining = wait.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
                 return Ok(ProcessingWait {
                     timed_out: true,
                     report,
                 });
             }
-            tokio::time::sleep(Duration::from_millis(10).min(wait.saturating_sub(start.elapsed())))
-                .await;
+            let _ = tokio::time::timeout(Duration::from_millis(200).min(remaining), notified).await;
         }
     }
 }

@@ -96,12 +96,11 @@ impl MemoryIntent {
         parameters
     }
 
-    /// Why this pass may not write `request`, if it may not: scoped intake
+    /// Why this pass may not write `commands`, if it may not: scoped intake
     /// must write every claim in its context set, and only a correction may
     /// move another claim's lifecycle.
-    pub(crate) fn refusal(&self, request: &anda_kip::Request) -> Option<String> {
-        let commands = request.parse_operations().ok()?;
-        for command in &commands {
+    pub(crate) fn refusal_for(&self, commands: &[Command]) -> Option<String> {
+        for command in commands {
             let Command::Kml(statement) = command else {
                 continue;
             };
@@ -259,8 +258,8 @@ impl TraceData {
         }
     }
 
-    /// Folds one successful write response into the trace.
-    pub fn record(&mut self, request: &anda_kip::Request, response: &anda_kip::Response) {
+    /// Folds one successful write response into the trace, reusing already-parsed commands.
+    pub fn record_with(&mut self, commands: &[Command], response: &anda_kip::Response) {
         let mut committed = false;
         let receipts = response
             .receipt
@@ -312,17 +311,15 @@ impl TraceData {
                 }
             }
         }
-        if let Ok(commands) = request.parse_operations() {
-            for command in commands {
-                if let Command::Kml(statement) = command {
-                    self.revisions += statement
-                        .clauses
-                        .iter()
-                        .filter(|clause| {
-                            matches!(clause, MutationClause::Transition(t) if !transition_is_activity(t))
-                        })
-                        .count() as u64;
-                }
+        for command in commands {
+            if let Command::Kml(statement) = command {
+                self.revisions += statement
+                    .clauses
+                    .iter()
+                    .filter(|clause| {
+                        matches!(clause, MutationClause::Transition(t) if !transition_is_activity(t))
+                    })
+                    .count() as u64;
             }
         }
     }
@@ -578,7 +575,11 @@ impl Space {
                 let record = self
                     .settle_record(&receipt_ref, progress, None, vec![])
                     .await?;
-                Ok((record.terminal.clone().unwrap(), record))
+                let terminal = record
+                    .terminal
+                    .clone()
+                    .ok_or_else(|| KipError::internal_error("settled record missing terminal"))?;
+                Ok((terminal, record))
             }
             // A failed pass is retried when the Formation queue resumes, so
             // it is not terminal: it stays recorded, with its reason.
@@ -821,11 +822,16 @@ impl Space {
     ) -> Result<(wire::Progress, IntakeRecord), KipError> {
         let until = tokio::time::Instant::now() + Duration::from_millis(deadline_ms);
         loop {
+            let notified = self.processing_notify.notified();
             let (progress, record) = self.settled(record).await?;
-            if progress.phase != wire::Phase::Recorded || tokio::time::Instant::now() >= until {
+            if progress.phase != wire::Phase::Recorded {
                 return Ok((progress, record));
             }
-            tokio::time::sleep(POLL.min(until - tokio::time::Instant::now())).await;
+            let remaining = until.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Ok((progress, record));
+            }
+            let _ = tokio::time::timeout(POLL.min(remaining), notified).await;
         }
     }
 

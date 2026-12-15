@@ -122,7 +122,9 @@ impl Material {
             .map(|(i, _)| i)
             .collect();
         order.sort_by_key(|&i| std::cmp::Reverse((self.items[i].priority, i)));
-        let fit = budget::longest_fitting(0, order.len(), |kept| -> Result<_, BoxError> {
+        let (prefix, suffix, base_tokens) = normalized_request_template(request)?;
+
+        let build_prompt = |kept: usize| -> (String, String) {
             let mut coverage = self.coverage.clone();
             let mut hidden = vec![false; self.items.len()];
             for &i in &order[..order.len() - kept] {
@@ -135,17 +137,63 @@ impl Material {
                 .zip(hidden)
                 .filter_map(|(item, hidden)| (!hidden).then_some(item))
                 .collect();
-            request.prompt = json!({"query": query, "context": context, "memory_items": items,
+            let prompt = json!({"query": query, "context": context, "memory_items": items,
                 "observations": observations, "coverage": with_unchecked(coverage)})
             .to_string();
-            let encoded = normalized_request(request)?;
-            if encoded.len() > 4 * MAX_BYTES {
+            let prompt_json = serde_json::to_string(&prompt).unwrap_or_default();
+            (prompt, prompt_json)
+        };
+
+        let eval_exact = |kept: usize| -> Result<Option<(usize, String)>, BoxError> {
+            let (prompt, prompt_json) = build_prompt(kept);
+            let total_len = prefix.len() + prompt_json.len() + suffix.len();
+            if total_len > 4 * MAX_BYTES {
                 return Ok(None);
             }
+            let mut encoded = String::with_capacity(total_len);
+            encoded.push_str(&prefix);
+            encoded.push_str(&prompt_json);
+            encoded.push_str(&suffix);
             let tokens = budget::count(&encoded)?;
-            Ok((tokens <= room).then(|| (tokens, std::mem::take(&mut request.prompt))))
+            Ok((tokens <= room).then_some((tokens, prompt)))
+        };
+
+        // Fast binary search: count only the small dynamic `prompt` slice
+        // against the cached static `(prefix, suffix)` token count. Because
+        // BPE concatenation across two boundaries can only merge tokens
+        // (`exact <= base_tokens + prompt_tokens` and `exact >= est - 2`),
+        // any candidate passing `eval_fast` is guaranteed to fit, and we
+        // verify the exact boundary with `eval_exact` below.
+        let approx = budget::longest_fitting(0, order.len(), |kept| -> Result<_, BoxError> {
+            let (_prompt, prompt_json) = build_prompt(kept);
+            let total_len = prefix.len() + prompt_json.len() + suffix.len();
+            if total_len > 4 * MAX_BYTES {
+                return Ok(None);
+            }
+            let est = base_tokens.saturating_add(budget::count(&prompt_json)?);
+            Ok((est <= room).then_some(()))
         })?;
-        let Some((kept, (tokens, prompt))) = fit else {
+
+        let mut best = match approx {
+            Some((kept, ())) => eval_exact(kept)?.map(|exact| (kept, exact)),
+            None => eval_exact(0)?.map(|exact| (0, exact)),
+        };
+
+        // Probe upward while boundary BPE merges allow additional items to fit
+        // within the exact token limit, matching full-request binary search.
+        if let Some((mut kept, mut exact)) = best.take() {
+            while kept < order.len() {
+                if let Some(next_exact) = eval_exact(kept + 1)? {
+                    kept += 1;
+                    exact = next_exact;
+                } else {
+                    break;
+                }
+            }
+            best = Some((kept, exact));
+        }
+
+        let Some((kept, (tokens, prompt))) = best else {
             return Ok(None);
         };
         request.prompt = prompt;
@@ -1009,15 +1057,13 @@ impl RecallAgent {
             .on_conversation_end(Self::NAME, conversation)
             .await;
         if let Some(receipts) = &self.receipts {
-            let reference = receipts
+            receipts
                 .issue_packet(
                     format!("conversation:{}", conversation._id),
                     packet.content.clone(),
                     limits.clone(),
+                    Some(conversation._id),
                 )
-                .await?;
-            receipts
-                .bind_conversation(conversation._id, reference)
                 .await?;
         }
         // This whitelist is the delivery seam, including direct agent calls.
@@ -1132,9 +1178,62 @@ fn contains_program(value: &Json) -> bool {
     false
 }
 
+/// Pre-serializes the invariant prefix and suffix of [`normalized_request`]
+/// (around the JSON-encoded `prompt` value) and returns their cached BPE token
+/// count. The byte concatenation `prefix + serde_json::to_string(&prompt) +
+/// suffix` is byte-identical to `normalized_request(request)`.
+fn normalized_request_template(
+    request: &CompletionRequest,
+) -> Result<(String, String, usize), BoxError> {
+    if !request.chat_history.is_empty()
+        || !request.raw_history.is_empty()
+        || !request.documents.is_empty()
+        || !request.content.is_empty()
+        || request.output_schema.is_some()
+    {
+        return Err("budgeted Recall does not accept additional request material".into());
+    }
+    let prefix = format!(
+        "{{\"format\":\"anda-brain-recall-input/1\",\"instructions\":{},\"prompt\":",
+        serde_json::to_string(&request.instructions)?,
+    );
+    let suffix = format!(
+        ",\"tools\":{},\"max_output_tokens\":{},\"tool_choice_required\":{},\"effort\":{}}}",
+        serde_json::to_string(&json!(request.tools))?,
+        serde_json::to_string(&request.max_output_tokens)?,
+        serde_json::to_string(&request.tool_choice_required)?,
+        serde_json::to_string(&json!(request.effort))?,
+    );
+    let base_tokens = cached_template_tokens(&prefix, &suffix)?;
+    Ok((prefix, suffix, base_tokens))
+}
+
+fn cached_template_tokens(prefix: &str, suffix: &str) -> Result<usize, BoxError> {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<parking_lot::Mutex<Vec<(String, String, usize)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| parking_lot::Mutex::new(Vec::new()));
+    if let Some((_, _, tokens)) = cache
+        .lock()
+        .iter()
+        .find(|(p, s, _)| p == prefix && s == suffix)
+    {
+        return Ok(*tokens);
+    }
+    let tokens = budget::count(prefix)?.saturating_add(budget::count(suffix)?);
+    let mut entries = cache.lock();
+    if !entries.iter().any(|(p, s, _)| p == prefix && s == suffix) {
+        if entries.len() >= 16 {
+            entries.remove(0);
+        }
+        entries.push((prefix.to_string(), suffix.to_string(), tokens));
+    }
+    Ok(tokens)
+}
+
 /// Exact versioned serialization of every data-bearing field used by this
 /// fresh-request mode. Provider-specific message templates/billing are not
 /// inferred from it. Hidden history/documents cannot bypass this contract.
+#[cfg(test)]
 fn normalized_request(request: &CompletionRequest) -> Result<String, BoxError> {
     if !request.chat_history.is_empty()
         || !request.raw_history.is_empty()

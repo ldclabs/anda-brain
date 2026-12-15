@@ -100,6 +100,7 @@ pub struct FormationAgent {
     max_input_tokens: usize,
     clock: Arc<crate::runtime::BusinessClock>,
     tasks: crate::runtime::RuntimeTasks,
+    primer_cache: Arc<super::PrimerCache>,
 }
 
 impl FormationAgent {
@@ -122,6 +123,7 @@ impl FormationAgent {
             prompt: super::prompts::active_prompt(super::prompts::PromptTarget::Formation),
             clock: Arc::new(crate::runtime::BusinessClock::default()),
             tasks: crate::runtime::RuntimeTasks::default(),
+            primer_cache: Arc::new(super::PrimerCache::default()),
             max_input_tokens,
             memory,
             conversations,
@@ -144,6 +146,11 @@ impl FormationAgent {
 
     pub(crate) fn with_tasks(mut self, tasks: crate::runtime::RuntimeTasks) -> Self {
         self.tasks = tasks;
+        self
+    }
+
+    pub(crate) fn with_primer_cache(mut self, cache: Arc<super::PrimerCache>) -> Self {
+        self.primer_cache = cache;
         self
     }
 
@@ -366,7 +373,7 @@ impl FormationAgent {
                 .on_conversation_end(Self::NAME, &conversation)
                 .await;
             if conversation.status == ConversationStatus::Failed {
-                tokio::time::sleep(std::time::Duration::from_secs(60)).await; // 避免快速失败循环
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await; // 避免快速失败循环，同时不长时间阻塞队列
                 // 重试一次
                 self.process_one(&ctx, &mut conversation).await;
                 // Counted before the hook, so a conversation given up on
@@ -666,7 +673,12 @@ impl FormationAgent {
                     None => None,
                 }
             },
-            async { self.memory.describe_primer().await.unwrap_or_default() },
+            async {
+                self.primer_cache
+                    .get_or_refresh(&self.memory)
+                    .await
+                    .unwrap_or_default()
+            },
         );
 
         // The observation this pass was called on, for the runtime to mint as
@@ -736,7 +748,10 @@ impl FormationAgent {
             CompletionRequest {
                 instructions: format!(
                     "{}\n\n---\n\n# `DESCRIBE PRIMER` Result:\n{}\n\n---\n\n# Counterparty Profile:\n{}\n\n# Captured Evidence:\n{}\n\n# Memory Interface Intent:\n{}\n\n# Current Datetime: {}",
-                    super::prompts::system_prompt(super::prompts::PromptTarget::Formation, &self.prompt),
+                    super::prompts::system_prompt_str(
+                        super::prompts::PromptTarget::Formation,
+                        &self.prompt,
+                    ),
                     primer,
                     serde_json::to_string(&counterparty_info).unwrap_or_default(),
                     captured,

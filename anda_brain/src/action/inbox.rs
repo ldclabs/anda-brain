@@ -106,15 +106,15 @@ impl ActionRuntime {
                 status.decision_ref = Some(reference.clone());
                 decision = Some(d.clone());
             }
-            if p.request.as_ref().is_some_and(|r| {
-                row["facets"][format!("{PROFILE}AttemptRecord")]["attempt_id"] == r.attempt_id
-            }) {
+            if let Some(req) = &p.request
+                && row["facets"][format!("{PROFILE}AttemptRecord")]["attempt_id"] == req.attempt_id
+            {
                 let pin = serde_json::from_value(
                     row["facets"][format!("{PROFILE}AttemptRecord")]["selection_policy"].clone(),
                 )
                 .map_err(|e| RuntimeError::Storage(e.into()))?;
                 let material = session.read_artifact(DEFAULT_SPACE, &pin).await?;
-                if material["request"] != serde_json::json!(p.request.as_ref().unwrap()) {
+                if material["request"] != serde_json::json!(req) {
                     return Err(RuntimeError::NotFound);
                 }
                 status.attempt_ref = Some(reference);

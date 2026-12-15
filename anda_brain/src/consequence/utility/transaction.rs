@@ -146,10 +146,13 @@ impl UtilityRuntime {
             let version = row["_system"]["version"]
                 .as_u64()
                 .ok_or("utility target version missing")?;
+            let new_value = receipt
+                .new_value
+                .ok_or("applied utility receipt missing new_value")?;
             format!(
                 "UPDATE {} SET FACET \"MnemonicState\" {{utility:{}}} EXPECT VERSION {version}",
                 kip::string_literal(&receipt.target),
-                serde_json::to_string(&receipt.new_value.unwrap())?
+                serde_json::to_string(&new_value)?
             )
         } else {
             String::new()

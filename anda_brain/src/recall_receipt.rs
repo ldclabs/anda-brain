@@ -45,7 +45,17 @@ pub struct RecallReceipts {
     directory: Arc<crate::attention::Directory>,
     pub(crate) scope: RuntimeScope,
     tasks: crate::runtime::DurableTasks,
+    /// In-memory cache for recent conversation -> receipt lookups so
+    /// `query_structured` avoids an immediate object-store GET after issuing
+    /// the receipt.
+    conversation_cache: parking_lot::Mutex<BTreeMap<u64, RecallReceiptRef>>,
+    /// Only persist `legacy_trace_only` receipts when a Space has runtime or
+    /// action bindings installed; otherwise ordinary free-form Recalls would
+    /// accumulate unreferenced JSON files in object storage forever.
+    legacy_enabled: bool,
 }
+
+const CONVERSATION_CACHE_MAX: usize = 1024;
 pub(crate) fn semantic_digest(row: &Json) -> Result<String, BoxError> {
     let mut row = row.clone();
     if let Some(map) = row.as_object_mut() {
@@ -82,6 +92,7 @@ impl RecallReceipts {
         id: &str,
         db: &AndaDB,
         directory: Arc<crate::attention::Directory>,
+        legacy_enabled: bool,
     ) -> Result<Arc<Self>, BoxError> {
         let instance =
             if let Some(instance) = db.get_extension_as::<String>("recall_receipt_instance") {
@@ -99,7 +110,16 @@ impl RecallReceipts {
                 space_instance: instance,
             },
             tasks: Default::default(),
+            conversation_cache: parking_lot::Mutex::new(BTreeMap::new()),
+            legacy_enabled,
         }))
+    }
+    fn cache_conversation(&self, id: u64, reference: RecallReceiptRef) {
+        let mut cache = self.conversation_cache.lock();
+        if cache.len() >= CONVERSATION_CACHE_MAX && !cache.contains_key(&id) {
+            cache.pop_first();
+        }
+        cache.insert(id, reference);
     }
     fn key(&self, id: &str) -> Result<String, BoxError> {
         crate::runtime_api::key(&self.scope, "recall-receipts", id)
@@ -123,7 +143,10 @@ impl RecallReceipts {
         Ok(receipt)
     }
     pub async fn for_conversation(&self, id: u64) -> Result<Option<RecallReceiptRef>, BoxError> {
-        Ok(self
+        if let Some(cached) = self.conversation_cache.lock().get(&id).cloned() {
+            return Ok(Some(cached));
+        }
+        let loaded = self
             .directory
             .read::<RecallReceiptRef>(&crate::runtime_api::key(
                 &self.scope,
@@ -131,7 +154,11 @@ impl RecallReceipts {
                 &id.to_string(),
             )?)
             .await?
-            .map(|r| r.value))
+            .map(|r| r.value);
+        if let Some(ref reference) = loaded {
+            self.cache_conversation(id, reference.clone());
+        }
+        Ok(loaded)
     }
     pub(crate) fn is_busy(&self) -> bool {
         self.tasks.is_busy()
@@ -145,6 +172,7 @@ impl RecallReceipts {
         delivery_key: String,
         content: String,
         budget: crate::recall_budget::RecallBudget,
+        conversation: Option<u64>,
     ) -> Result<RecallReceiptRef, BoxError> {
         let packet = serde_json::from_str::<crate::recall_budget::MemoryPacket>(&content).ok();
         let mut receipt = RecallReceipt {
@@ -178,14 +206,17 @@ impl RecallReceipts {
         } else {
             receipt.delivery = "insufficient".into();
         }
-        self.persist(receipt, None).await
+        self.persist(receipt, conversation).await
     }
     pub(crate) async fn issue_legacy(
         self: &Arc<Self>,
         conversation: u64,
         content: String,
         messages: &[Json],
-    ) -> Result<RecallReceiptRef, BoxError> {
+    ) -> Result<Option<RecallReceiptRef>, BoxError> {
+        if !self.legacy_enabled {
+            return Ok(None);
+        }
         let messages: Vec<Message> = messages
             .iter()
             .filter_map(|m| Message::deserialize(m).ok())
@@ -214,30 +245,7 @@ impl RecallReceipts {
                 collect_material(&output, &mut receipt);
             }
         }
-        self.persist(receipt, Some(conversation)).await
-    }
-    pub(crate) async fn bind_conversation(
-        self: &Arc<Self>,
-        id: u64,
-        reference: RecallReceiptRef,
-    ) -> Result<(), BoxError> {
-        let this = self.clone();
-        self.tasks
-            .run(async move {
-                this.read(&reference).await?;
-                this.directory
-                    .put(
-                        &crate::runtime_api::key(
-                            &this.scope,
-                            "recall-conversations",
-                            &id.to_string(),
-                        )?,
-                        &reference,
-                        PutMode::Create,
-                    )
-                    .await
-            })
-            .await
+        self.persist(receipt, Some(conversation)).await.map(Some)
     }
     async fn persist(
         self: &Arc<Self>,
@@ -286,6 +294,7 @@ impl RecallReceipts {
                             PutMode::Create,
                         )
                         .await?;
+                    this.cache_conversation(id, reference.clone());
                 }
                 Ok(reference)
             })

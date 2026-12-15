@@ -478,7 +478,7 @@ impl Space {
             let prompt = recall_prompt(query, mode, &scope, valid_at.as_deref(), as_of, &input);
             let pass = tokio::time::timeout(
                 remaining,
-                crate::boxed(self.query_structured(
+                crate::boxed(self.query(
                     crate::agents::SELF_USER_ID,
                     StringOr::Value(BrainRecallInput {
                         query: prompt,
@@ -492,8 +492,19 @@ impl Space {
                 Ok(Ok(output)) if output.failed_reason.is_none() => {
                     // The public memory citations intentionally omit Evidence;
                     // scope and summary checks must inspect the full read trace.
+                    // Reuse `output.chat_history` directly when intact (no
+                    // compaction dropped earlier turns), avoiding a redundant
+                    // DB fetch + JSON deserialization of the conversation.
                     let mut reads = std::collections::BTreeMap::new();
-                    if let Some(id) = output.conversation {
+                    let intact_history = output
+                        .chat_history
+                        .first()
+                        .is_some_and(|first| first.role == "user");
+                    let trace = if intact_history {
+                        Some(crate::assess::RecallTrace::from_messages(
+                            &output.chat_history,
+                        ))
+                    } else if let Some(id) = output.conversation {
                         let conversation = self
                             .recall
                             .conversations
@@ -505,7 +516,11 @@ impl Space {
                             .into_iter()
                             .filter_map(|m| serde_json::from_value(m).ok())
                             .collect::<Vec<anda_core::Message>>();
-                        let trace = crate::assess::RecallTrace::from_messages(&messages);
+                        Some(crate::assess::RecallTrace::from_messages(&messages))
+                    } else {
+                        None
+                    };
+                    if let Some(trace) = trace {
                         for tool in trace.tools.iter().filter(|t| t.is_error != Some(true)) {
                             if let Some(value) = &tool.output {
                                 crate::assess::collect_element_objects(value, &mut |id, row| {
@@ -540,7 +555,7 @@ impl Space {
                         }
                     }
                     if !dropped {
-                        summary = output.answer;
+                        summary = output.content;
                     }
                 }
                 Ok(Ok(output)) => {
@@ -570,13 +585,14 @@ impl Space {
             );
         }
 
-        // Host channels: independent reads, run together.
+        // Host channels: independent reads, run together. For non-empty queries,
+        // `failures` and `experiences` both search `Experience` Concepts so one
+        // search covers both channels and partitions by `outcome_status` locally.
         let query = input.query.clone().unwrap_or_default();
         let (
             (constraint_items, constraints_plan),
             (commitment_items, commitments_plan),
-            (failure_items, failures_plan),
-            (experience_items, experiences_plan),
+            ((failure_items, failures_plan), (experience_items, experiences_plan)),
             (skill_items, skills_plan),
         ) = tokio::join!(
             crate::boxed(self.exact_channel(
@@ -591,22 +607,7 @@ impl Space {
                 &scope,
                 as_of,
             )),
-            crate::boxed(self.search_channel(
-                &cache,
-                &query,
-                "Experience",
-                Some(true),
-                &scope,
-                as_of
-            )),
-            crate::boxed(self.search_channel(
-                &cache,
-                &query,
-                "Experience",
-                Some(false),
-                &scope,
-                as_of
-            )),
+            crate::boxed(self.experience_channels(&cache, &query, &scope, as_of)),
             crate::boxed(self.search_channel(&cache, &query, "Skill", None, &scope, as_of)),
         );
         for channel in [
@@ -1021,6 +1022,85 @@ impl Space {
         (items, Plan::exact(truncated))
     }
 
+    /// Runs `failures` and `experiences` together: when `query` is non-empty,
+    /// one `SEARCH CONCEPT` over `Experience` serves both channels instead of
+    /// searching the same index twice.
+    async fn experience_channels(
+        &self,
+        cache: &ReadCache,
+        query: &str,
+        scope: &ResolvedScope,
+        as_of: Option<u64>,
+    ) -> ((Vec<Candidate>, Plan), (Vec<Candidate>, Plan)) {
+        if query.trim().is_empty() {
+            return tokio::join!(
+                self.search_channel(cache, query, "Experience", Some(true), scope, as_of),
+                self.search_channel(cache, query, "Experience", Some(false), scope, as_of),
+            );
+        }
+        if let Some(seq) = as_of
+            && self.memory_seq().await.ok() != Some(seq)
+        {
+            return (
+                (vec![], Plan::failed("unsupported")),
+                (vec![], Plan::failed("unsupported")),
+            );
+        }
+        let command = format!(
+            "FIND(?c) WHERE {{ ?c SEARCH CONCEPT :query WITH TYPE \"Experience\" LIMIT {} }} LIMIT {}",
+            SEARCH_LIMIT * 4,
+            SEARCH_LIMIT * 4,
+        );
+        let rows = match self
+            .rows(kip::request_with(command, kip::param("query", query)))
+            .await
+        {
+            Ok(rows) => rows,
+            Err(_) => {
+                return (
+                    (vec![], Plan::failed("unsupported")),
+                    (vec![], Plan::failed("unsupported")),
+                );
+            }
+        };
+        let mut failures = Vec::new();
+        let mut experiences = Vec::new();
+        for row in rows {
+            if let Some(id) = row["id"].as_str() {
+                cache
+                    .rows
+                    .lock()
+                    .insert((id.to_string(), as_of), Some(row.clone()));
+            }
+            let status = row["attributes"]["outcome_status"].as_str();
+            let is_failure = matches!(status, Some("failure" | "aborted"));
+            let is_experience = matches!(status, Some("success" | "partial" | "unknown"));
+            if !is_failure && !is_experience {
+                continue;
+            }
+            let (task, contexts) = concept_scope(&row);
+            if !scope.admits(task.as_deref(), &contexts) {
+                continue;
+            }
+            if is_failure && failures.len() < SEARCH_LIMIT {
+                if let Some(candidate) = concept_item(&row, false) {
+                    failures.push(candidate);
+                }
+            } else if is_experience
+                && experiences.len() < SEARCH_LIMIT
+                && let Some(candidate) = concept_item(&row, false)
+            {
+                experiences.push(candidate);
+            }
+        }
+        let plan = if as_of.is_some() && self.memory_seq().await.ok() != as_of {
+            Plan::failed("unsupported")
+        } else {
+            Plan::approximate(true)
+        };
+        ((failures, plan), (experiences, plan))
+    }
+
     /// An approximate channel: a bounded search for the question. A declared
     /// bounded plan may complete; it never claims semantic exhaustiveness.
     async fn search_channel(
@@ -1074,12 +1154,15 @@ impl Space {
         let truncated = query.trim().is_empty() && rows.len() > SEARCH_LIMIT;
         let mut items = Vec::new();
         for row in rows.into_iter().take(SEARCH_LIMIT) {
-            let Some(row) = self
-                .cached_row(cache, row["id"].as_str().unwrap_or(""), as_of)
-                .await
-            else {
-                continue;
-            };
+            // `FIND(?c)` already returned the full Concept row at this
+            // snapshot; populate `cache.rows` directly instead of issuing an
+            // extra single-element `FIND` per hit.
+            if let Some(id) = row["id"].as_str() {
+                cache
+                    .rows
+                    .lock()
+                    .insert((id.to_string(), as_of), Some(row.clone()));
+            }
             let (task, contexts) = concept_scope(&row);
             if !scope.admits(task.as_deref(), &contexts) {
                 continue;

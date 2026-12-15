@@ -377,8 +377,12 @@ impl NativeLearning {
             .ok_or_else(|| invalid("revision identity missing"))?
             .to_string();
         let mut sources = vec![revision_ref.clone(), input.trial_ref.clone()];
-        sources.extend(ledger.attempts.as_object().unwrap().keys().cloned());
-        sources.extend(ledger.outcomes.as_object().unwrap().keys().cloned());
+        if let Some(attempts) = ledger.attempts.as_object() {
+            sources.extend(attempts.keys().cloned());
+        }
+        if let Some(outcomes) = ledger.outcomes.as_object() {
+            sources.extend(outcomes.keys().cloned());
+        }
         let replay = json!({"rule":paired_rule_artifact(),"parameters":input.plan.artifact()?,
             "trial_record":ledger.trial,"attempts":ledger.attempts,"outcomes":ledger.outcomes});
         let evaluation = json!({"trial_ref":input.trial_ref,"revision_refs":[revision_ref],"from_status":from_status,"to_status":to_status,

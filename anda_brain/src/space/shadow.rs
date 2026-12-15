@@ -218,13 +218,13 @@ pub(super) async fn copy_space_objects(
     dst: &Arc<dyn ObjectStore>,
     space_id: &str,
 ) -> Result<u64, BoxError> {
-    use futures::TryStreamExt;
+    use futures::{StreamExt, TryStreamExt};
     use object_store::ObjectStoreExt;
 
     let prefix = object_store::path::Path::from(space_id);
     let learning_prefix = format!("{space_id}/learning/");
     let mut objects = src.list(Some(&prefix));
-    let mut copied = 0u64;
+    let mut locations = Vec::new();
     while let Some(meta) = objects.try_next().await? {
         // Learning journals contain live dispatch identity, not factual memory.
         // The caller also rejects an already configured source; this filter
@@ -233,12 +233,24 @@ pub(super) async fn copy_space_objects(
         if meta.location.as_ref().starts_with(&learning_prefix) {
             continue;
         }
-        let payload = src.get(&meta.location).await?.bytes().await?;
-        dst.put(&meta.location, payload.into()).await?;
-        copied += 1;
+        locations.push(meta.location);
     }
-    if copied == 0 {
+    if locations.is_empty() {
         return Err(format!("space {space_id} has no objects to copy").into());
     }
+    let copied = locations.len() as u64;
+    futures::stream::iter(locations)
+        .map(|location| {
+            let src = src.clone();
+            let dst = dst.clone();
+            async move {
+                let payload = src.get(&location).await?.bytes().await?;
+                dst.put(&location, payload.into()).await?;
+                Ok::<_, BoxError>(())
+            }
+        })
+        .buffer_unordered(16)
+        .try_collect::<Vec<()>>()
+        .await?;
     Ok(copied)
 }

@@ -76,46 +76,46 @@ pub struct WikiService {
 
 impl WikiService {
     pub async fn connect(space_id: String, db: Arc<AndaDB>) -> Result<Self, DBError> {
-        let docs = db
-            .open_or_create_collection(
-                WikiDocRecord::schema()?,
+        let (doc_schema, version_schema, chunk_schema, event_schema) = (
+            WikiDocRecord::schema()?,
+            WikiVersionRecord::schema()?,
+            WikiChunkRecord::schema()?,
+            WikiEventRecord::schema()?,
+        );
+        let (docs, versions, chunks, events) = tokio::try_join!(
+            db.open_or_create_collection(
+                doc_schema,
                 CollectionConfig {
                     name: "wiki_docs".to_string(),
                     description: "Wiki document registry".to_string(),
                 },
                 async |c| init_wiki_docs(c).await,
-            )
-            .await?;
-        let versions = db
-            .open_or_create_collection(
-                WikiVersionRecord::schema()?,
+            ),
+            db.open_or_create_collection(
+                version_schema,
                 CollectionConfig {
                     name: "wiki_versions".to_string(),
                     description: "Immutable wiki version commits".to_string(),
                 },
                 async |c| init_wiki_versions(c).await,
-            )
-            .await?;
-        let chunks = db
-            .open_or_create_collection(
-                WikiChunkRecord::schema()?,
+            ),
+            db.open_or_create_collection(
+                chunk_schema,
                 CollectionConfig {
                     name: "wiki_chunks".to_string(),
                     description: "Wiki retrieval chunks".to_string(),
                 },
                 async |c| init_wiki_chunks(c).await,
-            )
-            .await?;
-        let events = db
-            .open_or_create_collection(
-                WikiEventRecord::schema()?,
+            ),
+            db.open_or_create_collection(
+                event_schema,
                 CollectionConfig {
                     name: "wiki_events".to_string(),
                     description: "Wiki audit events".to_string(),
                 },
                 async |c| init_wiki_events(c).await,
-            )
-            .await?;
+            ),
+        )?;
 
         Ok(Self {
             space_id,

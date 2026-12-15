@@ -52,22 +52,37 @@ impl BusinessClock {
     pub fn bind_read(&self, request: &mut anda_kip::Request) -> Result<(), anda_kip::KipError> {
         #[cfg(feature = "experiments")]
         if self.manual.is_some() {
-            let parsed = request.parse_operations()?;
-            for (operation, mut command) in request.operations.iter_mut().zip(parsed) {
-                if let anda_kip::Command::Kql(query) = &mut command
+            let mut parsed = request.parse_operations()?;
+            self.bind_read_commands(request, &mut parsed);
+        }
+        #[cfg(not(feature = "experiments"))]
+        let _ = request;
+        Ok(())
+    }
+
+    /// Same as [`Self::bind_read`], reusing already-parsed commands to avoid
+    /// reparsing on hot KIP tool paths.
+    pub fn bind_read_commands(
+        &self,
+        request: &mut anda_kip::Request,
+        commands: &mut [anda_kip::Command],
+    ) {
+        #[cfg(feature = "experiments")]
+        if self.manual.is_some() {
+            for (operation, command) in request.operations.iter_mut().zip(commands.iter_mut()) {
+                if let anda_kip::Command::Kql(query) = command
                     && query.for_time.is_none()
                 {
                     query.for_time = Some(anda_kip::Scalar::Literal(anda_kip::KipValue::String(
                         crate::kip::timestamp(self.now_ms()),
                     )));
                     operation.command = None;
-                    operation.ast = Some(command);
+                    operation.ast = Some(command.clone());
                 }
             }
         }
         #[cfg(not(feature = "experiments"))]
-        let _ = request;
-        Ok(())
+        let _ = (request, commands);
     }
 }
 

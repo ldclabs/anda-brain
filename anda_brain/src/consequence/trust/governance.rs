@@ -209,15 +209,14 @@ impl TrustRuntime {
                     .await?;
             }
         }
+        let reviewed = job
+            .reviewed
+            .clone()
+            .ok_or("reviewed trust proposal artifact missing")?;
         let result = self
             .nexus
             .session(auth)
-            .apply_trust_calibration(
-                DEFAULT_SPACE,
-                proposal.expected_version,
-                job.reviewed.clone().unwrap(),
-                &job.id,
-            )
+            .apply_trust_calibration(DEFAULT_SPACE, proposal.expected_version, reviewed, &job.id)
             .await;
         self.nexus.recover().await?;
         if let Some(receipt) = self.recovered(&job, &proposal).await? {

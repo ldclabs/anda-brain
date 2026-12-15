@@ -131,7 +131,15 @@ impl Control {
         Ok(ProcessingEpoch(state.epoch))
     }
     pub fn current_request(&self, request: &anda_kip::Request) -> Result<(), BoxError> {
-        current_request(request, self.state.read().read_floor)
+        let commands = request.parse_operations()?;
+        current_commands(request, &commands, self.state.read().read_floor)
+    }
+    pub fn current_commands(
+        &self,
+        request: &anda_kip::Request,
+        commands: &[anda_kip::Command],
+    ) -> Result<(), BoxError> {
+        current_commands(request, commands, self.state.read().read_floor)
     }
     pub fn available(&self) -> bool {
         self.state.read().pending.is_none()
@@ -219,7 +227,11 @@ impl std::error::Error for SourceAdmissionError {}
 
 /// After a managed memory change, automatic agents may read current active
 /// graph state only. Technical owner audit APIs remain separate from model tools.
-fn current_request(request: &anda_kip::Request, read_floor: u64) -> Result<(), BoxError> {
+fn current_commands(
+    request: &anda_kip::Request,
+    commands: &[anda_kip::Command],
+    read_floor: u64,
+) -> Result<(), BoxError> {
     use anda_kip::{Command, DescribeTarget, MetaCommand, MutationClause, WhereClause};
     fn clauses(rows: &[WhereClause]) -> bool {
         rows.iter().all(|row| match row {
@@ -242,16 +254,12 @@ fn current_request(request: &anda_kip::Request, read_floor: u64) -> Result<(), B
     {
         return Err("historical memory access is disabled after a managed change".into());
     }
-    for (command, operation) in request
-        .parse_operations()?
-        .into_iter()
-        .zip(&request.operations)
-    {
+    for (command, operation) in commands.iter().zip(&request.operations) {
         let current = match command {
             Command::Kql(query) => {
                 query.as_of.is_none()
                     && clauses(&query.where_clauses)
-                    && current_cursor(&query, request, operation, read_floor)?
+                    && current_cursor(query, request, operation, read_floor)?
             }
             Command::Meta(MetaCommand::Search(search)) => search.as_of_seq.is_none(),
             Command::Kml(statement) => statement.clauses.iter().all(|mutation| match mutation {

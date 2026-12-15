@@ -284,8 +284,8 @@ impl ActionRuntime {
                     }
                 }
                 Proposal::Act { .. } if capture.insufficient.is_some() => {
-                    proposal = Proposal::Defer {
-                        reason: capture.insufficient.clone().unwrap(),
+                    if let Some(reason) = capture.insufficient.clone() {
+                        proposal = Proposal::Defer { reason }
                     }
                 }
                 Proposal::Act { .. } if self.bindings.business.is_none() => {

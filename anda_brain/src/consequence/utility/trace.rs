@@ -159,9 +159,12 @@ impl UtilityRuntime {
             reason: None,
         };
         for row in [&evidence, &attempt, &decision] {
+            let row_id = row["id"]
+                .as_str()
+                .ok_or("attributed evidence row missing id")?;
             sample
                 .evidence_digests
-                .insert(row["id"].as_str().unwrap().into(), semantic_digest(row)?);
+                .insert(row_id.into(), semantic_digest(row)?);
         }
         if let Some(correction) = self.correction(outcome).await? {
             sample.reason = Some(format!("outcome_contested:{correction}"));

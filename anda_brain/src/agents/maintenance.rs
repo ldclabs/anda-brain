@@ -63,6 +63,7 @@ pub struct MaintenanceAgent {
     history: Arc<RwLock<VecDeque<Document>>>,
     clock: Arc<crate::runtime::BusinessClock>,
     tasks: crate::runtime::RuntimeTasks,
+    primer_cache: Arc<super::PrimerCache>,
 }
 
 impl MaintenanceAgent {
@@ -85,6 +86,7 @@ impl MaintenanceAgent {
             prompt: super::prompts::active_prompt(super::prompts::PromptTarget::Maintenance),
             clock: Arc::new(crate::runtime::BusinessClock::default()),
             tasks: crate::runtime::RuntimeTasks::default(),
+            primer_cache: Arc::new(super::PrimerCache::default()),
             memory,
             conversations,
             conversations_collection,
@@ -140,6 +142,11 @@ impl MaintenanceAgent {
 
     pub(crate) fn with_tasks(mut self, tasks: crate::runtime::RuntimeTasks) -> Self {
         self.tasks = tasks;
+        self
+    }
+
+    pub(crate) fn with_primer_cache(mut self, cache: Arc<super::PrimerCache>) -> Self {
+        self.primer_cache = cache;
         self
     }
 
@@ -413,7 +420,11 @@ impl MaintenanceAgent {
         };
 
         let now_ms = unix_ms();
-        let primer = self.memory.describe_primer().await.unwrap_or_default();
+        let primer = self
+            .primer_cache
+            .get_or_refresh(&self.memory)
+            .await
+            .unwrap_or_default();
         let chat_history: Vec<Document> = if self
             .product_control
             .as_ref()
@@ -444,7 +455,7 @@ impl MaintenanceAgent {
             CompletionRequest {
                 instructions: format!(
                     "{}\n\n---\n\n# `DESCRIBE PRIMER` Result:\n{}\n\n---\n\n# Current Datetime: {}",
-                    super::prompts::system_prompt(
+                    super::prompts::system_prompt_str(
                         super::prompts::PromptTarget::Maintenance,
                         &self.prompt
                     ),

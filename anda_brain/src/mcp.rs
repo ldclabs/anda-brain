@@ -461,21 +461,31 @@ fn merge_object_variants(map: &mut Map<String, Value>, variants: Vec<Map<String,
 }
 
 impl AndaBrainMcpServer {
+    fn shared_tool_router() -> ToolRouter<Self> {
+        static ROUTER: std::sync::OnceLock<ToolRouter<AndaBrainMcpServer>> =
+            std::sync::OnceLock::new();
+        ROUTER
+            .get_or_init(|| {
+                let mut tool_router = Self::tool_router();
+                #[cfg(feature = "wiki")]
+                tool_router.merge(Self::wiki_tool_router());
+                for route in tool_router.map.values_mut() {
+                    let mut schema = Value::Object((*route.attr.input_schema).clone());
+                    flatten_combinators(&mut schema);
+                    if let Value::Object(schema) = schema {
+                        route.attr.input_schema = Arc::new(schema);
+                    }
+                }
+                tool_router
+            })
+            .clone()
+    }
+
     pub fn new(app: AppState, config: McpServerConfig) -> Self {
-        let mut tool_router = Self::tool_router();
-        #[cfg(feature = "wiki")]
-        tool_router.merge(Self::wiki_tool_router());
-        for route in tool_router.map.values_mut() {
-            let mut schema = Value::Object((*route.attr.input_schema).clone());
-            flatten_combinators(&mut schema);
-            if let Value::Object(schema) = schema {
-                route.attr.input_schema = Arc::new(schema);
-            }
-        }
         Self {
             app,
             config,
-            tool_router,
+            tool_router: Self::shared_tool_router(),
         }
     }
 

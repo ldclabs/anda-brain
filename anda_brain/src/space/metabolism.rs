@@ -216,36 +216,70 @@ impl Space {
     /// The counts feed the schema-sprawl metric and give the Maintenance
     /// prompt's merge guidance real numbers to look at.
     pub(super) async fn audit_schema(&self, now_ms: u64) -> Result<(), BoxError> {
-        let names = self.registered_predicates().await.unwrap_or_default();
+        use anda_cognitive_nexus::nexus::DEFAULT_SPACE;
+        use anda_db::query::{Filter, RangeQuery};
+        use futures::StreamExt;
 
-        // Serial, bounded to 50 predicates: each count is a scan and this
-        // runs while the settlement lock is held, so it must not hammer the
-        // graph with parallel scans.
-        let mut predicates = BTreeMap::new();
-        for name in names.into_iter().take(50) {
-            let count = assess::kip_count(
-                self,
-                &format!(
-                    "FIND(COUNT(?link)) WHERE {{ ?link (?s, {}, ?o) }}",
-                    kip::string_literal(&name)
-                ),
-            )
+        let bindings = self
+            .registered_predicate_bindings()
+            .await
+            .unwrap_or_default();
+        let propositions = self.memory.nexus().store.propositions();
+
+        // Count directly against the `predicate_ref` BTree index instead of
+        // issuing up to 50 serial KQL COUNT scans. Bounded to 50 distinct
+        // predicate names and 8 concurrent index lookups.
+        let mut grouped: Vec<(String, Vec<String>)> = Vec::new();
+        for (name, reference) in bindings {
+            if let Some((_, refs)) = grouped.iter_mut().find(|(n, _)| *n == name) {
+                refs.push(reference);
+            } else if grouped.len() < 50 {
+                grouped.push((name, vec![reference]));
+            }
+        }
+        let counts: Vec<(String, Option<u64>)> = futures::stream::iter(grouped)
+            .map(|(name, refs)| {
+                let propositions = propositions.clone();
+                async move {
+                    let filter = Filter::And(vec![
+                        Box::new(Filter::Field((
+                            "space".to_string(),
+                            RangeQuery::Eq(Fv::Text(DEFAULT_SPACE.to_string())),
+                        ))),
+                        Box::new(Filter::Field((
+                            "state".to_string(),
+                            RangeQuery::Eq(Fv::Text("active".to_string())),
+                        ))),
+                        Box::new(Filter::Field((
+                            "predicate_ref".to_string(),
+                            if refs.len() == 1 {
+                                RangeQuery::Eq(Fv::Text(refs[0].clone()))
+                            } else {
+                                RangeQuery::Include(refs.into_iter().map(Fv::Text).collect())
+                            },
+                        ))),
+                    ]);
+                    match propositions.query_all_ids(filter).await {
+                        Ok(ids) => (name, Some(ids.len() as u64)),
+                        Err(err) => {
+                            log::warn!(
+                                target: "brain",
+                                space_id = self.id;
+                                "schema census count failed for predicate `{name}`: {err:?}; omitted from audit"
+                            );
+                            (name, None)
+                        }
+                    }
+                }
+            })
+            .buffer_unordered(8)
+            .collect()
             .await;
-            // A failed count (typically the engine's full-scan cap on the
-            // busiest predicates) must be *absent*, not zero: reporting the
-            // most-used predicate as having zero links would point the
-            // Phase-6 merge guidance at exactly the wrong target.
-            match count {
-                Some(count) => {
-                    predicates.insert(name, count);
-                }
-                None => {
-                    log::warn!(
-                        target: "brain",
-                        space_id = self.id;
-                        "schema census count failed for predicate `{name}`; omitted from audit"
-                    );
-                }
+
+        let mut predicates = BTreeMap::new();
+        for (name, count) in counts {
+            if let Some(count) = count {
+                predicates.insert(name, count);
             }
         }
         self.db.set_extension_from(
@@ -258,14 +292,9 @@ impl Space {
         Ok(())
     }
 
-    /// The predicates this Space's Schema Environment declares.
-    ///
-    /// KIP 1.x read these off `$PropositionType` Concepts, which an ordinary
-    /// write could mint; 2.0 resolves predicates from immutable Schema Packages
-    /// and answers `LIST PREDICATES` from the active environment. `None` when
-    /// the introspection itself failed — an empty vocabulary and an unreachable
-    /// one are not the same answer.
-    pub(crate) async fn registered_predicates(&self) -> Option<Vec<String>> {
+    /// `(local_name, ref)` pairs for every predicate this Space's active Schema
+    /// Environment declares.
+    async fn registered_predicate_bindings(&self) -> Option<Vec<(String, String)>> {
         let response = self
             .execute_kip_readonly(kip::request("LIST PREDICATES LIMIT 500"))
             .await
@@ -286,15 +315,27 @@ impl Space {
                     entries
                         .iter()
                         .filter_map(|entry| {
-                            entry
-                                .get("local_name")
-                                .and_then(serde_json::Value::as_str)
-                                .map(str::to_string)
+                            let name = entry.get("local_name")?.as_str()?.to_string();
+                            let reference = entry.get("ref")?.as_str()?.to_string();
+                            Some((name, reference))
                         })
                         .collect()
                 })
                 .unwrap_or_default(),
         )
+    }
+
+    /// The predicates this Space's Schema Environment declares.
+    ///
+    /// KIP 1.x read these off `$PropositionType` Concepts, which an ordinary
+    /// write could mint; 2.0 resolves predicates from immutable Schema Packages
+    /// and answers `LIST PREDICATES` from the active environment. `None` when
+    /// the introspection itself failed — an empty vocabulary and an unreachable
+    /// one are not the same answer.
+    pub(crate) async fn registered_predicates(&self) -> Option<Vec<String>> {
+        self.registered_predicate_bindings()
+            .await
+            .map(|bindings| bindings.into_iter().map(|(name, _)| name).collect())
     }
 
     /// Ledger rows corrected after `since_ms` — the scenario-mining signal
@@ -376,6 +417,7 @@ impl Space {
         // The derivation review's input (§57.5): what each revised root fed,
         // walked here so the cycle is handed a list rather than a guess.
         report.revised_roots = settlement::revised_roots(self, &corrections.rows).await;
+        let mut actor_corrections: BTreeMap<String, u64> = BTreeMap::new();
         for row in corrections.rows {
             if !self
                 .ledger
@@ -385,14 +427,20 @@ impl Space {
                 continue;
             }
             report.new_corrections += 1;
-            let Some(actor) = row.actor else { continue };
+            if let Some(actor) = row.actor {
+                *actor_corrections.entry(actor).or_insert(0) += 1;
+            }
+        }
+        if !actor_corrections.is_empty() {
             let _ = self
                 .db
                 .set_extension_from_with("source_reliability".to_string(), |value| {
                     let mut map: BTreeMap<String, SourceReliability> = value.unwrap_or_default();
-                    let entry = map.entry(actor.clone()).or_default();
-                    entry.corrections += 1;
-                    entry.last_corrected_at = now_ms;
+                    for (actor, count) in actor_corrections {
+                        let entry = map.entry(actor).or_default();
+                        entry.corrections = entry.corrections.saturating_add(count);
+                        entry.last_corrected_at = now_ms;
+                    }
                     Some(map)
                 });
         }

@@ -175,6 +175,9 @@ impl BrainHook for Hooks {
             }
             _ => {}
         }
+        if let Some(space) = self.space() {
+            space.processing_notify.notify_waiters();
+        }
     }
 
     async fn try_start_formation(&self) {

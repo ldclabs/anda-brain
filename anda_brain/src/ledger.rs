@@ -16,7 +16,7 @@ use anda_db::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
 };
 
@@ -78,7 +78,12 @@ pub struct MemoryUsage {
 pub struct UsageLedger {
     collection: Arc<Collection>,
     write_lock: tokio::sync::Mutex<()>,
+    /// Bounded entity -> document id cache to skip repeated BTree lookups on
+    /// hot recall writebacks.
+    id_cache: parking_lot::Mutex<HashMap<String, u64>>,
 }
+
+const USAGE_ID_CACHE_MAX: usize = 65_536;
 
 impl UsageLedger {
     pub async fn connect(db: &Arc<AndaDB>) -> Result<Self, DBError> {
@@ -108,10 +113,29 @@ impl UsageLedger {
         Ok(Self {
             collection,
             write_lock: tokio::sync::Mutex::new(()),
+            id_cache: parking_lot::Mutex::new(HashMap::new()),
         })
     }
 
+    fn cache_id(&self, entity: &str, id: u64) {
+        let mut cache = self.id_cache.lock();
+        if cache.len() >= USAGE_ID_CACHE_MAX && !cache.contains_key(entity) {
+            cache.clear();
+        }
+        cache.insert(entity.to_string(), id);
+    }
+
     pub async fn get(&self, entity: &str) -> Result<Option<MemoryUsage>, DBError> {
+        let cached = self.id_cache.lock().get(entity).copied();
+        if let Some(id) = cached {
+            match self.collection.get_as::<MemoryUsage>(id).await {
+                Ok(row) if row.entity == entity => return Ok(Some(row)),
+                Ok(_) | Err(DBError::NotFound { .. }) => {
+                    self.id_cache.lock().remove(entity);
+                }
+                Err(err) => return Err(err),
+            }
+        }
         let rows: Vec<MemoryUsage> = self
             .collection
             .search_as(Query {
@@ -123,7 +147,11 @@ impl UsageLedger {
                 limit: Some(1),
             })
             .await?;
-        Ok(rows.into_iter().next())
+        let row = rows.into_iter().next();
+        if let Some(ref found) = row {
+            self.cache_id(entity, found._id);
+        }
+        Ok(row)
     }
 
     /// Records one completed recall having surfaced `entities`. Returns the
@@ -150,7 +178,8 @@ impl UsageLedger {
                         .await?;
                 }
                 None => {
-                    self.collection
+                    let id = self
+                        .collection
                         .add_from(&MemoryUsage {
                             entity: entity.clone(),
                             recall_count: 1,
@@ -159,6 +188,7 @@ impl UsageLedger {
                             ..Default::default()
                         })
                         .await?;
+                    self.cache_id(entity, id);
                 }
             }
             touched += 1;
@@ -189,7 +219,8 @@ impl UsageLedger {
                 Ok(true)
             }
             None => {
-                self.collection
+                let id = self
+                    .collection
                     .add_from(&MemoryUsage {
                         entity: entity.to_string(),
                         correction_count: 1,
@@ -198,6 +229,7 @@ impl UsageLedger {
                         ..Default::default()
                     })
                     .await?;
+                self.cache_id(entity, id);
                 Ok(true)
             }
         }
@@ -231,7 +263,8 @@ impl UsageLedger {
                         .await?;
                 }
                 None => {
-                    self.collection
+                    let id = self
+                        .collection
                         .add_from(&MemoryUsage {
                             entity: entity.clone(),
                             self_test_count: 1,
@@ -240,6 +273,7 @@ impl UsageLedger {
                             ..Default::default()
                         })
                         .await?;
+                    self.cache_id(entity, id);
                 }
             }
         }
@@ -276,6 +310,7 @@ impl UsageLedger {
         match self.get(entity).await? {
             Some(row) => {
                 self.collection.remove(row._id).await?;
+                self.id_cache.lock().remove(entity);
                 Ok(true)
             }
             None => Ok(false),
@@ -283,199 +318,110 @@ impl UsageLedger {
     }
 }
 
-/// One negative-knowledge entry: a query the graph provably had nothing for.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, AndaDBSchema)]
-pub struct RecallMiss {
-    pub _id: u64,
-    pub query: String,
-    pub created_at: u64,
-}
-
 /// Negative-knowledge cache (plan M5): remembers probe queries that found
 /// nothing, so agents stop paying to hit the same wall. Invalidation is
 /// deliberately coarse — any completed formation clears the whole cache
 /// (new memory could answer any past miss) — with a TTL as backstop.
 ///
+/// Kept purely in memory: a cache miss only costs one probe query, never
+/// correctness, and keeping it off-disk avoids opening/flushing a dedicated
+/// AndaDB collection and O(N) row removals on every formation completion.
+///
 /// Keys are normalized (whitespace-folded, lowercased): the cache exists to
 /// absorb repeats, and users re-ask the same question with different casing
 /// and spacing.
+#[derive(Default)]
 pub struct MissCache {
-    collection: Arc<Collection>,
-    write_lock: tokio::sync::Mutex<()>,
+    entries: parking_lot::Mutex<HashMap<String, u64>>,
 }
 
 /// Backstop TTL for negative-knowledge entries.
 pub const RECALL_MISS_TTL_MS: u64 = 3_600_000;
 
-/// Hard row cap: unauthenticated probes on public spaces must not be able to
-/// grow this collection without bound. At the cap, expired rows are purged;
-/// if the cache is still full the new miss simply is not cached (a full
-/// cache only costs performance, never correctness).
+/// Hard entry cap: unauthenticated probes on public spaces must not be able to
+/// grow this cache without bound. At the cap, expired entries are purged; if
+/// the cache is still full the new miss simply is not cached (a full cache
+/// only costs performance, never correctness).
 const MISS_CACHE_MAX_ROWS: usize = 1024;
 
 /// Queries longer than this are never cached (they are unlikely to repeat
-/// verbatim, and unbounded query text is a disk-write amplifier).
+/// verbatim, and unbounded query text is a memory amplifier).
 const MISS_QUERY_MAX_CHARS: usize = 512;
 
 impl MissCache {
-    pub async fn connect(db: &Arc<AndaDB>) -> Result<Self, DBError> {
-        let collection = db
-            .open_or_create_collection(
-                RecallMiss::schema()?,
-                CollectionConfig {
-                    name: "recall_misses".to_string(),
-                    description: "Negative-knowledge cache (queries with no memory)".to_string(),
-                },
-                async |collection| {
-                    collection.create_btree_index_nx(&["query"]).await?;
-                    Ok(())
-                },
-            )
-            .await?;
-        Ok(Self {
-            collection,
-            write_lock: tokio::sync::Mutex::new(()),
-        })
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Compatibility constructor matching the historical collection-backed API.
+    #[cfg(test)]
+    pub async fn connect(_db: &Arc<AndaDB>) -> Result<Self, DBError> {
+        Ok(Self::new())
     }
 
     /// Cache key: whitespace-folded, lowercased query text.
     fn cache_key(query: &str) -> String {
-        query
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_lowercase()
-    }
-
-    async fn get(&self, key: &str) -> Result<Option<RecallMiss>, DBError> {
-        let rows: Vec<RecallMiss> = self
-            .collection
-            .search_as(Query {
-                search: None,
-                filter: Some(Filter::Field((
-                    "query".to_string(),
-                    RangeQuery::Eq(Fv::Text(key.to_string())),
-                ))),
-                limit: Some(1),
-            })
-            .await?;
-        Ok(rows.into_iter().next())
+        let mut out = String::with_capacity(query.len());
+        for (i, word) in query.split_whitespace().enumerate() {
+            if i > 0 {
+                out.push(' ');
+            }
+            for ch in word.chars() {
+                for lower in ch.to_lowercase() {
+                    out.push(lower);
+                }
+            }
+        }
+        out
     }
 
     /// True when a fresh (unexpired) miss is cached for this query. Expired
-    /// rows are pruned lazily.
+    /// entries are pruned lazily.
     pub async fn is_fresh_miss(&self, query: &str, now_ms: u64) -> Result<bool, DBError> {
-        match self.get(&Self::cache_key(query)).await? {
-            Some(row) if now_ms.saturating_sub(row.created_at) <= RECALL_MISS_TTL_MS => Ok(true),
-            Some(row) => {
-                let _guard = self.write_lock.lock().await;
-                let _ = self.collection.remove(row._id).await;
+        let key = Self::cache_key(query);
+        let mut entries = self.entries.lock();
+        match entries.get(&key).copied() {
+            Some(created_at) if now_ms.saturating_sub(created_at) <= RECALL_MISS_TTL_MS => Ok(true),
+            Some(_) => {
+                entries.remove(&key);
                 Ok(false)
             }
             None => Ok(false),
         }
     }
 
-    /// Records a miss observed at `now_ms`. A cache clear racing an
-    /// in-flight probe may re-cache a query that just-formed memory can now
-    /// answer; that staleness only affects the probe channel and self-heals
-    /// on the next formation clear or the TTL.
+    /// Records a miss observed at `now_ms`. A cache clear racing an in-flight
+    /// probe may re-cache a query that just-formed memory can now answer; that
+    /// staleness only affects the probe channel and self-heals on the next
+    /// formation clear or the TTL.
     pub async fn record_miss(&self, query: &str, now_ms: u64) -> Result<(), DBError> {
         let key = Self::cache_key(query);
         if key.is_empty() || key.chars().count() > MISS_QUERY_MAX_CHARS {
             return Ok(());
         }
-        let _guard = self.write_lock.lock().await;
-        match self.get(&key).await? {
-            Some(row) => {
-                self.collection
-                    .update(
-                        row._id,
-                        BTreeMap::from([("created_at".to_string(), Fv::U64(now_ms))]),
-                    )
-                    .await?;
-            }
-            None => {
-                if self.collection.len() >= MISS_CACHE_MAX_ROWS {
-                    self.purge_expired_locked(now_ms).await?;
-                    if self.collection.len() >= MISS_CACHE_MAX_ROWS {
-                        return Ok(());
-                    }
-                }
-                self.collection
-                    .add_from(&RecallMiss {
-                        query: key,
-                        created_at: now_ms,
-                        ..Default::default()
-                    })
-                    .await?;
+        let mut entries = self.entries.lock();
+        if let Some(created_at) = entries.get_mut(&key) {
+            *created_at = now_ms;
+            return Ok(());
+        }
+        if entries.len() >= MISS_CACHE_MAX_ROWS {
+            entries
+                .retain(|_, created_at| now_ms.saturating_sub(*created_at) <= RECALL_MISS_TTL_MS);
+            if entries.len() >= MISS_CACHE_MAX_ROWS {
+                return Ok(());
             }
         }
+        entries.insert(key, now_ms);
         Ok(())
     }
 
-    /// Removes every expired row. Caller must hold `write_lock`.
-    async fn purge_expired_locked(&self, now_ms: u64) -> Result<(), DBError> {
-        let mut cursor = 0u64;
-        loop {
-            let rows: Vec<RecallMiss> = self
-                .collection
-                .search_as(Query {
-                    search: None,
-                    filter: Some(Filter::Field((
-                        "_id".to_string(),
-                        RangeQuery::Gt(Fv::U64(cursor)),
-                    ))),
-                    limit: Some(100),
-                })
-                .await?;
-            let Some(max_id) = rows.iter().map(|row| row._id).max() else {
-                break;
-            };
-            cursor = cursor.max(max_id);
-            for row in rows {
-                if now_ms.saturating_sub(row.created_at) > RECALL_MISS_TTL_MS {
-                    let _ = self.collection.remove(row._id).await;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Drops every cached miss. Called when formation completes: any new
-    /// memory could answer any past miss, and clearing is cheaper than being
-    /// wrong.
+    /// Drops every cached miss in O(1). Called when formation completes: any
+    /// new memory could answer any past miss, and clearing is cheaper than
+    /// being wrong.
     pub async fn clear(&self) -> Result<u64, DBError> {
-        let _guard = self.write_lock.lock().await;
-        let mut cleared = 0u64;
-        let mut cursor = 0u64;
-        loop {
-            // Filterless queries return nothing in AndaDB; scan by `_id`.
-            // The cursor advances past rows whose remove failed (same shape
-            // as purge_expired_locked), so a persistent storage error cannot
-            // spin this loop forever — clear() runs inline in the
-            // conversation-end hook. Skipped rows expire via the TTL purge.
-            let rows: Vec<RecallMiss> = self
-                .collection
-                .search_as(Query {
-                    search: None,
-                    filter: Some(Filter::Field((
-                        "_id".to_string(),
-                        RangeQuery::Gt(Fv::U64(cursor)),
-                    ))),
-                    limit: Some(100),
-                })
-                .await?;
-            let Some(max_id) = rows.iter().map(|row| row._id).max() else {
-                break;
-            };
-            cursor = cursor.max(max_id);
-            for row in rows {
-                if self.collection.remove(row._id).await.is_ok() {
-                    cleared += 1;
-                }
-            }
-        }
+        let mut entries = self.entries.lock();
+        let cleared = entries.len() as u64;
+        entries.clear();
         Ok(cleared)
     }
 }
@@ -559,6 +505,26 @@ mod tests {
             .unwrap();
         let row = ledger.get("C:7").await.unwrap().unwrap();
         assert_eq!((row.self_test_count, row.last_self_test_at), (2, Some(42)));
+        assert!(ledger.forget_entity("C:7").await.unwrap());
+        assert!(ledger.get("C:7").await.unwrap().is_none());
         db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn miss_cache_normalizes_expires_caps_and_clears_in_memory() {
+        let cache = MissCache::new();
+        cache.record_miss("  Hello   WORLD ", 1_000).await.unwrap();
+        assert!(cache.is_fresh_miss("hello world", 1_000).await.unwrap());
+        assert!(
+            !cache
+                .is_fresh_miss("hello world", 1_000 + RECALL_MISS_TTL_MS + 1)
+                .await
+                .unwrap()
+        );
+        for i in 0..MISS_CACHE_MAX_ROWS + 10 {
+            cache.record_miss(&format!("q-{i}"), 2_000).await.unwrap();
+        }
+        assert_eq!(cache.clear().await.unwrap(), MISS_CACHE_MAX_ROWS as u64);
+        assert!(!cache.is_fresh_miss("q-0", 2_000).await.unwrap());
     }
 }

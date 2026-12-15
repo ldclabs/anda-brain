@@ -460,7 +460,10 @@ ORDER BY ?w.id LIMIT {}"#,
             job.progress.ticket_ref = job.ticket.clone();
             self.save(key, job).await?;
         }
-        let ticket = job.ticket.clone().unwrap();
+        let ticket = job
+            .ticket
+            .clone()
+            .ok_or("semantic prepared page ticket missing")?;
         let page = session
             .read_prepared_watch_page(DEFAULT_SPACE, &ticket)
             .await?;

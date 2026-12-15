@@ -223,6 +223,16 @@ pub fn pack_ranked(
         if item.priority <= Priority::Warning || !selected.contains(item.id.as_str()) {
             continue;
         }
+        // Quick lower-bound check: skip items that clearly cannot fit without
+        // re-serializing and re-tokenizing the entire accumulated packet. A
+        // 32-token margin comfortably covers coverage-list shrinkage and BPE
+        // boundary merges so the exact greedy outcome is preserved.
+        let item_tokens = count(&serde_json::to_string(item)?)?;
+        if serialized.tokens.saturating_add(item_tokens)
+            > (budget.max_tokens as usize).saturating_add(32)
+        {
+            continue;
+        }
         kept.push(item);
         // Coverage can grow when a formerly entirely omitted channel becomes
         // partial. Recount the complete candidate instead of subtracting token

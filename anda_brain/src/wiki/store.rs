@@ -237,19 +237,26 @@ impl WikiService {
         }
         self.docs.update(doc_id, fields).await?;
 
-        // 4) Activate retrieval rows. Reads authorize against the published
-        //    document version, so superseded rows never grant visibility.
-        for id in &chunk_ids {
-            self.chunks
-                .update(*id, BTreeMap::from([("current".to_string(), Fv::U64(1))]))
-                .await?;
-        }
+        // 4) Activate retrieval rows concurrently. Reads authorize against the
+        //    published document version, so superseded rows never grant visibility.
+        use futures::{StreamExt, TryStreamExt};
+        futures::stream::iter(chunk_ids.iter().copied())
+            .map(|id| {
+                self.chunks
+                    .update(id, BTreeMap::from([("current".to_string(), Fv::U64(1))]))
+            })
+            .buffer_unordered(8)
+            .try_collect::<Vec<_>>()
+            .await?;
 
-        // 5) Remove the superseded chunk set.
+        // 5) Remove the superseded chunk set concurrently.
         if !created {
-            for id in self.chunk_ids_of(doc_id, prev_version).await? {
-                self.chunks.remove(id).await?;
-            }
+            let old_ids = self.chunk_ids_of(doc_id, prev_version).await?;
+            futures::stream::iter(old_ids)
+                .map(|id| self.chunks.remove(id))
+                .buffer_unordered(8)
+                .try_collect::<Vec<_>>()
+                .await?;
         }
 
         // 6) Audit event.

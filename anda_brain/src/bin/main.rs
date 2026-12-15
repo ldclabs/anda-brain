@@ -30,6 +30,7 @@ use anda_brain::{
     handler::*,
     mcp::{McpHttpServerConfig, McpServerConfig, build_streamable_http_service, run_stdio_server},
     parse_ed25519_pubkeys,
+    payload::AppError,
     space::AppState,
     types::ModelConfig as BrainModelConfig,
 };
@@ -254,12 +255,17 @@ fn model_config_from_cli(cli: &Cli) -> ModelConfig {
 }
 
 fn default_db_config() -> DBConfig {
+    let cache_max_bytes = std::env::var("DB_CACHE_MAX_BYTES")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(256 * 1024 * 1024);
     DBConfig {
         name: "test".to_string(), // This is placeholder. The real name is space_id.
         description: "Anda Brain database".to_string(),
         storage: StorageConfig {
             cache_max_capacity: 100000,
-            cache_max_bytes: None,
+            cache_max_bytes: Some(cache_max_bytes),
             compress_level: 3,
             object_chunk_size: 256 * 1024,
             bucket_overload_size: 1024 * 1024,
@@ -344,12 +350,12 @@ where
             .layer(HandleErrorLayer::new(
                 move |err: tower::BoxError| async move {
                     if err.is::<tower::load_shed::error::Overloaded>() {
-                        (
+                        AppError::with_status(
                             shed_status,
-                            "too many concurrent requests, retry later".to_string(),
+                            "too many concurrent requests, retry later",
                         )
                     } else {
-                        (
+                        AppError::with_status(
                             StatusCode::INTERNAL_SERVER_ERROR,
                             format!("unhandled middleware error: {err}"),
                         )
@@ -1348,6 +1354,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let envelope: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(envelope["error"]["message"].is_string());
 
         // Requests to other routes are shed too: the cap is shared across
         // the whole router, not per route.

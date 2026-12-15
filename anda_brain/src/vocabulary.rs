@@ -508,15 +508,25 @@ pub(crate) struct ModelDefine {
     pub description: String,
 }
 
-/// The `DEFINE`s a model request carries, in operation order. The Formation
-/// gate has already required each to be a literal standalone operation.
+#[cfg(test)]
 pub(crate) fn model_defines(request: &anda_kip::Request) -> Vec<ModelDefine> {
-    request
+    let commands: Vec<_> = request
         .operations
         .iter()
+        .filter_map(|operation| operation.parse().ok())
+        .collect();
+    model_defines_in(&commands)
+}
+
+/// The `DEFINE`s a parsed command list carries, in operation order. The
+/// Formation gate has already required each to be a literal standalone
+/// operation.
+pub(crate) fn model_defines_in(commands: &[anda_kip::Command]) -> Vec<ModelDefine> {
+    commands
+        .iter()
         .enumerate()
-        .filter_map(|(index, operation)| {
-            let anda_kip::Command::Kml(statement) = operation.parse().ok()? else {
+        .filter_map(|(index, command)| {
+            let anda_kip::Command::Kml(statement) = command else {
                 return None;
             };
             let [anda_kip::MutationClause::Define(define)] = statement.clauses.as_slice() else {

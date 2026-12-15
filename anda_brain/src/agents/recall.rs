@@ -188,21 +188,29 @@ impl Tool<BaseCtx> for TimedMemoryReadonly {
             Ok(request) => request,
             Err(err) => return Ok(error_output(Response::from(err))),
         };
+        let mut commands = match request.parse_operations() {
+            Ok(commands) => commands,
+            Err(err) => {
+                return Ok(error_output(
+                    Response::from(err).with_request_id(request.request_id.clone()),
+                ));
+            }
+        };
         let _guard = if let Some(control) = &self.product_control {
             let guard = control.gate.read().await;
             control.check(&ctx)?;
             if control.epoch() > 0 {
-                control.current_request(&request)?;
+                control.current_commands(&request, &commands)?;
             }
             Some(guard)
         } else {
             None
         };
-        self.clock.bind_read(&mut request)?;
+        self.clock.bind_read_commands(&mut request, &mut commands);
         let nexus = self.memory.nexus();
         let res = match timeout(
             self.timeout,
-            kip::execute_readonly_request(nexus.as_ref(), &request),
+            kip::execute_readonly_commands(nexus.as_ref(), &request, &commands),
         )
         .await
         {
@@ -260,6 +268,7 @@ pub struct RecallAgent {
     max_input_tokens: usize,
     policy: MemoryPolicyReader,
     clock: Arc<crate::runtime::BusinessClock>,
+    primer_cache: Arc<super::PrimerCache>,
 }
 
 impl RecallAgent {
@@ -285,6 +294,7 @@ impl RecallAgent {
             receipts: None,
             utility: None,
             clock: Arc::new(crate::runtime::BusinessClock::default()),
+            primer_cache: Arc::new(super::PrimerCache::default()),
             conversations,
             conversations_collection,
             memory,
@@ -346,6 +356,11 @@ impl RecallAgent {
 
     pub(crate) fn with_clock(mut self, clock: Arc<crate::runtime::BusinessClock>) -> Self {
         self.clock = clock;
+        self
+    }
+
+    pub(crate) fn with_primer_cache(mut self, cache: Arc<super::PrimerCache>) -> Self {
+        self.primer_cache = cache;
         self
     }
 
@@ -425,8 +440,15 @@ impl RecallAgent {
 
     async fn describe_primer_fresh(&self) -> Json {
         // Governance, trust and identity can change without a vocabulary publish.
-        // A fresh primer carries the live control basis; a TTL cannot validate it.
-        match timeout(RECALL_CONTEXT_TIMEOUT, self.memory.describe_primer()).await {
+        // PrimerCache keys on live Space seq, schema, self_concept, authority
+        // and epistemic policy versions so any change invalidates immediately
+        // while unchanged reads skip the 5-collection counts scan.
+        match timeout(
+            RECALL_CONTEXT_TIMEOUT,
+            self.primer_cache.get_or_refresh(&self.memory),
+        )
+        .await
+        {
             Ok(Ok(primer)) => primer,
             Ok(Err(err)) => {
                 log::warn!(target: "brain", "recall primer not available: {err:?}");
@@ -683,7 +705,10 @@ impl RecallAgent {
             CompletionRequest {
                 instructions: format!(
                     "{}\n\n---\n\n# `DESCRIBE PRIMER` Result:\n{}\n\n---\n\n# Your Notes:\n{}\n\n# Counterparty profile:\n{}\n\n# Current Datetime: {}",
-                    super::prompts::system_prompt(super::prompts::PromptTarget::Recall, &self.prompt),
+                    super::prompts::system_prompt_str(
+                        super::prompts::PromptTarget::Recall,
+                        &self.prompt,
+                    ),
                     primer,
                     serde_json::to_string(&notes).unwrap_or_default(),
                     serde_json::to_string(&counterparty_info).unwrap_or_default(),

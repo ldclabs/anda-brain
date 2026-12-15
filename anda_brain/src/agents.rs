@@ -30,6 +30,100 @@ pub use maintenance::*;
 pub(crate) use processing::ProcessingGate;
 pub use recall::*;
 
+/// Exact, invalidation-keyed cache for `DESCRIBE PRIMER` results.
+///
+/// `DESCRIBE PRIMER` enumerates every active Concept, Proposition, Assertion,
+/// Evidence and Activity in the Space to build its `contents` counts. The cache
+/// key reads the lightweight O(1) Space row, effective authority, and epistemic
+/// policy version first — so any graph commit, schema change, `$self` update,
+/// governance/binding edit, or trust-policy update invalidates immediately
+/// while repeated Recalls on an unchanged graph skip all 5 table scans.
+#[derive(Default)]
+pub(crate) struct PrimerCache {
+    cached: RwLock<Option<(PrimerKey, Json)>>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct PrimerKey {
+    seq: u64,
+    schema_environment_version: u64,
+    self_concept: String,
+    name: String,
+    description: String,
+    default_policy_id: String,
+    trust_policy_id: String,
+    governance_policy: Option<(String, u64)>,
+    epistemic_policy: (String, u64),
+    earliest_expiry: Option<String>,
+    bindings: Vec<(u64, String, String, String)>,
+}
+
+impl PrimerCache {
+    async fn current_key(memory: &MemoryManagement) -> Option<PrimerKey> {
+        use anda_cognitive_nexus::nexus::DEFAULT_SPACE;
+        let nexus = memory.nexus();
+        let session = nexus.system_session();
+        let empty = serde_json::Map::new();
+        let (space, authority, policy) = tokio::join!(
+            nexus.store.get_space(DEFAULT_SPACE),
+            session.effective_authority(DEFAULT_SPACE),
+            nexus
+                .store
+                .projection_policy_at(DEFAULT_SPACE, u64::MAX, &empty),
+        );
+        let (space, authority, policy) = (space.ok()?, authority.ok()?, policy.ok()?);
+        let bindings = authority
+            .bindings
+            .iter()
+            .map(|b| {
+                (
+                    b._id,
+                    b.actor_ref.clone(),
+                    b.binding_class.clone(),
+                    b.assurance.clone(),
+                )
+            })
+            .collect();
+        Some(PrimerKey {
+            seq: space.seq,
+            schema_environment_version: space.schema_environment_version,
+            self_concept: space.self_concept,
+            name: space.name,
+            description: space.description,
+            default_policy_id: space.default_policy_id,
+            trust_policy_id: space.trust_policy_id,
+            governance_policy: authority
+                .policy
+                .as_ref()
+                .map(|p| (p.policy_id.clone(), p.version)),
+            epistemic_policy: (policy.id, policy.version),
+            earliest_expiry: authority.earliest_expiry(),
+            bindings,
+        })
+    }
+
+    pub(crate) async fn get_or_refresh(&self, memory: &MemoryManagement) -> Result<Json, BoxError> {
+        let key = Self::current_key(memory).await;
+        if let Some(ref key) = key
+            && let Some((cached_key, cached_primer)) = self.cached.read().as_ref()
+            && cached_key == key
+        {
+            return Ok(cached_primer.clone());
+        }
+        let primer = memory.describe_primer().await?;
+        if let Some(key) = key
+            && primer["space"]["seq"].as_u64() == Some(key.seq)
+        {
+            let mut slot = self.cached.write();
+            let replace = slot.as_ref().is_none_or(|(old, _)| key.seq >= old.seq);
+            if replace {
+                *slot = Some((key, primer.clone()));
+            }
+        }
+        Ok(primer)
+    }
+}
+
 /// Reads the Person Concept a counterparty handle keys.
 ///
 /// The handle is the Concept's `key`, not its `name`: a key is immutable
@@ -169,19 +263,36 @@ impl Tool<BaseCtx> for GuardedMemory {
             return self.memory.call(ctx, args, resources).await;
         }
 
-        // Parsed once: a malformed request is the model's to fix, reported as
-        // a tool result rather than failing the pass.
+        // Parsed once per operation (envelope validation runs after host-side
+        // adjustments such as `DEFINE` setting `ExecutionMode::Independent`):
+        // a malformed request is the model's to fix, reported as a tool result
+        // rather than failing the pass.
         let mut request = match args.into_request() {
             Ok(request) => request,
             Err(err) => return Ok(error_output(Response::from(err))),
         };
+        let mut commands = match request
+            .operations
+            .iter()
+            .map(anda_kip::Operation::parse)
+            .collect::<Result<Vec<_>, _>>()
+        {
+            Ok(commands) => commands,
+            Err(err) => {
+                return Ok(error_output(
+                    Response::from(err).with_request_id(request.request_id.clone()),
+                ));
+            }
+        };
         if let Some(control) = fenced {
-            control.current_request(&request)?;
+            control.current_commands(&request, &commands)?;
         }
-        self.clock.bind_read(&mut request)?;
+        self.clock.bind_read_commands(&mut request, &mut commands);
         // The strength-policy pin and this write's time, so a MnemonicState
         // base the model writes is one the engine can compute strength for.
-        if let Err(error) = kip::attach_host_bindings(&mut request, self.clock.now_ms()) {
+        if let Err(error) =
+            kip::attach_host_bindings_for(&mut request, &commands, self.clock.now_ms())
+        {
             return Ok(error_output(Response::from(
                 anda_kip::KipError::not_authorized(error),
             )));
@@ -192,7 +303,7 @@ impl Tool<BaseCtx> for GuardedMemory {
         // both the pass it belongs to and the request it is going on.
         if formation
             && let Some(Observation(Some(observation))) = ctx.get_state::<Observation>()
-            && let Err(error) = kip::attach_observation(&mut request, &observation)
+            && let Err(error) = kip::attach_observation_for(&mut request, &commands, &observation)
         {
             return Ok(error_output(Response::from(
                 anda_kip::KipError::not_authorized(error),
@@ -208,12 +319,14 @@ impl Tool<BaseCtx> for GuardedMemory {
             None
         };
         if let Some(intent) = &intent {
-            if let Some(refusal) = intent.refusal(&request) {
+            if let Some(refusal) = intent.refusal_for(&commands) {
                 return Ok(error_output(Response::from(
                     anda_kip::KipError::not_authorized(refusal),
                 )));
             }
-            if let Err(error) = kip::attach_intent_bindings(&mut request, intent.bindings()) {
+            if let Err(error) =
+                kip::attach_intent_bindings_for(&mut request, &commands, intent.bindings())
+            {
                 return Ok(error_output(Response::from(
                     anda_kip::KipError::not_authorized(error),
                 )));
@@ -223,13 +336,13 @@ impl Tool<BaseCtx> for GuardedMemory {
         let nexus = nexus.as_ref();
         if !formation {
             return Ok(error_output(
-                kip::execute_maintenance_request(nexus, &request).await,
+                kip::execute_maintenance_commands(nexus, &request, &commands).await,
             ));
         }
         // Draft vocabulary (Spec §20.16): the host caps the Space's symbols,
         // runs a request of DEFINEs independently so one that already exists
         // does not stop the rest, and queues a review for each new symbol.
-        let defines = crate::vocabulary::model_defines(&request);
+        let defines = crate::vocabulary::model_defines_in(&commands);
         // Keep the quota check and write together, including against the
         // deprecated declaration tool; ordinary memory work stays concurrent.
         let _vocabulary_guard = if defines.is_empty() {
@@ -247,10 +360,10 @@ impl Tool<BaseCtx> for GuardedMemory {
                 anda_kip::ExecutionMode::Independent,
             ));
         }
-        let response = kip::execute_cognition_request(nexus, &request).await;
+        let response = kip::execute_cognition_commands(nexus, &request, &commands).await;
         crate::vocabulary::review_model_defines(nexus, &defines, &response).await;
         if let Some(trace) = ctx.get_state::<crate::memory_interface::FormationTrace>() {
-            trace.0.lock().record(&request, &response);
+            trace.0.lock().record_with(&commands, &response);
         }
         Ok(error_output(response))
     }

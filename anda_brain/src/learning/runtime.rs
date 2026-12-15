@@ -1025,7 +1025,7 @@ impl LearningRuntime {
             saved
                 .authorization
                 .as_mut()
-                .unwrap()
+                .ok_or("dispatch authorization missing")?
                 .native_dispatch_version = result.native_dispatch_version;
             self.journal.save(&Self::key(id)?, &current).await?;
         }
@@ -1175,7 +1175,12 @@ impl LearningRuntime {
                     let result = tokio::select! {_ = this.cancel.cancelled()=>Ok(ReconcileResult::Unknown),r=tokio::time::timeout(std::time::Duration::from_millis(reg.config.reconcile_timeout_ms),executor.reconcile(ticket.clone(),lookup_cancel.clone()))=>r.unwrap_or_else(|_|Ok(ReconcileResult::Unknown))};
                     lookup_cancel.cancel();
                     let result = result.unwrap_or(ReconcileResult::Unknown);
-                    state.value.attempts.get_mut(&key).unwrap().state = match result {
+                    state
+                        .value
+                        .attempts
+                        .get_mut(&key)
+                        .ok_or("learning attempt missing during reconcile")?
+                        .state = match result {
                         ReconcileResult::NotStarted => DispatchState::Reconcile,
                         ReconcileResult::Running | ReconcileResult::Finished => {
                             DispatchState::AwaitingOutcome
@@ -1207,7 +1212,12 @@ impl LearningRuntime {
                 }
                 // The complete native authorization input is derivable from
                 // this persisted locator and the immutable per-job plan.
-                state.value.attempts.get_mut(&key).unwrap().state = DispatchState::Authorizing;
+                state
+                    .value
+                    .attempts
+                    .get_mut(&key)
+                    .ok_or("learning attempt missing before authorization")?
+                    .state = DispatchState::Authorizing;
                 this.journal.save(&Self::key(&job_id)?, &state).await?;
                 let input = NativeDispatchInput {
                     plan: state.value.plan.clone(),
@@ -1229,7 +1239,11 @@ impl LearningRuntime {
                     .await?;
                 let dispatch = matches!(authorization.action, NativeDispatchAction::Dispatch);
                 ticket.fencing_token = authorization.fencing_token;
-                let attempt = state.value.attempts.get_mut(&key).unwrap();
+                let attempt = state
+                    .value
+                    .attempts
+                    .get_mut(&key)
+                    .ok_or("learning attempt missing after authorization")?;
                 attempt.state = if dispatch {
                     DispatchState::Dispatched
                 } else {
@@ -1244,9 +1258,11 @@ impl LearningRuntime {
                 if !dispatch {
                     return Ok(DriveResult::Waiting(current.value.report()));
                 }
-                let auth = current.value.attempts[&key]
-                    .authorization
-                    .as_ref()
+                let auth = current
+                    .value
+                    .attempts
+                    .get(&key)
+                    .and_then(|attempt| attempt.authorization.as_ref())
                     .ok_or("dispatch authorization missing")?;
                 this.native_for(&reg.config)
                     .await?
@@ -1274,7 +1290,12 @@ impl LearningRuntime {
                     .min(time_ms(&auth.lease_expires_at)?.saturating_sub(anda_engine::unix_ms()));
                 if this.cancel.is_cancelled() || dispatch_timeout_ms == 0 {
                     let mut parked = this.load_job(&reg, &job_id).await?;
-                    parked.value.attempts.get_mut(&key).unwrap().state = DispatchState::Reconcile;
+                    parked
+                        .value
+                        .attempts
+                        .get_mut(&key)
+                        .ok_or("learning attempt missing when parking expired dispatch")?
+                        .state = DispatchState::Reconcile;
                     this.journal.save(&Self::key(&job_id)?, &parked).await?;
                     return Err("dispatch permit expired/cancelled before external callback; reconcile required".into());
                 }
@@ -1292,7 +1313,12 @@ impl LearningRuntime {
                     dispatch_cancel.cancel();
                     *this.active_dispatch.write() = None;
                     let mut parked = this.load_job(&reg, &job_id).await?;
-                    parked.value.attempts.get_mut(&key).unwrap().state = DispatchState::Reconcile;
+                    parked
+                        .value
+                        .attempts
+                        .get_mut(&key)
+                        .ok_or("learning attempt missing when parking safety-blocked dispatch")?
+                        .state = DispatchState::Reconcile;
                     this.journal.save(&Self::key(&job_id)?, &parked).await?;
                     return Err(
                         "dispatch blocked by an authenticated safety signal; reconcile required"
@@ -1310,7 +1336,12 @@ impl LearningRuntime {
                     .await;
                 }
                 let mut state = this.load_job(&reg, &job_id).await?;
-                state.value.attempts.get_mut(&key).unwrap().state = if result.is_ok() {
+                state
+                    .value
+                    .attempts
+                    .get_mut(&key)
+                    .ok_or("learning attempt missing after dispatch")?
+                    .state = if result.is_ok() {
                     DispatchState::AwaitingOutcome
                 } else {
                     DispatchState::Reconcile

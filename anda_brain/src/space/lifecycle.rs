@@ -3,85 +3,137 @@ use super::*;
 
 impl AppState {
     /// Starts background maintenance tasks:
-    /// - Flushes active space databases every 5 minutes.
-    /// - Evicts spaces idle for over 9 minutes.
+    /// - Runs attention ticks and retries any previously failed evictions.
+    /// - Flushes active space databases every 5 minutes and evicts idle spaces
+    ///   (over 9 minutes) concurrently, without stalling the attention loop.
     pub async fn start_background_tasks(&self, cancel_token: CancellationToken) {
         let flush_interval = Duration::from_secs(5 * 60);
         let idle_timeout_ms: u64 = 9 * 60 * 1000;
 
-        let mut attention_tick =
-            tokio::time::interval(Duration::from_millis(self.attention_policy.tick_ms));
-        attention_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut flush_tick = tokio::time::interval(flush_interval);
-        flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        flush_tick.tick().await;
-        loop {
-            tokio::select! {
-                biased;
-                _ = cancel_token.cancelled() => {
-                    self.attention_directory.tasks.shutdown().await;
-                    // Close all spaces concurrently so shutdown stays fast even
-                    // with many loaded spaces.
-                    let entries: Vec<(String, Arc<SpaceEntry>)> = {
-                        let spaces = self.spaces.read().await;
-                        spaces.iter().map(|(id, entry)| (id.clone(), entry.clone())).collect()
-                    };
-                    let mut tasks = tokio::task::JoinSet::new();
-                    for (id, entry) in entries {
-                        if let Some(space) = entry.cell.get().cloned() {
-                            tasks.spawn(async move {
-                                if let Err(err) = space.close().await {
-                                    log::error!(target: "brain", space_id = id; "close on shutdown failed: {err:?}");
-                                }
-                            });
+        let attention_loop = async {
+            let mut attention_tick =
+                tokio::time::interval(Duration::from_millis(self.attention_policy.tick_ms));
+            attention_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => return,
+                    _ = attention_tick.tick() => {
+                        self.retry_closing_evictions(unix_ms(), idle_timeout_ms).await;
+                        if let Err(err) = self.attention_tick().await {
+                            log::error!(target: "brain", "attention scheduling failed: {err}");
                         }
                     }
-                    while tasks.join_next().await.is_some() {}
-                    return;
-                }
-                _ = attention_tick.tick() => {
-                    if let Err(err) = self.attention_tick().await {
-                        log::error!(target: "brain", "attention scheduling failed: {err}");
-                    }
-                }
-                _ = flush_tick.tick() => {
-                    self.flush_and_evict_once(unix_ms(), idle_timeout_ms).await;
                 }
             }
+        };
+
+        let flush_loop = async {
+            let mut flush_tick = tokio::time::interval(flush_interval);
+            flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            flush_tick.tick().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => return,
+                    _ = flush_tick.tick() => {
+                        self.flush_and_evict_once(unix_ms(), idle_timeout_ms).await;
+                    }
+                }
+            }
+        };
+
+        tokio::join!(attention_loop, flush_loop);
+
+        self.attention_directory.tasks.shutdown().await;
+        // Close all spaces concurrently so shutdown stays fast even with many
+        // loaded spaces.
+        let entries: Vec<(String, Arc<SpaceEntry>)> = {
+            let spaces = self.spaces.read().await;
+            spaces
+                .iter()
+                .map(|(id, entry)| (id.clone(), entry.clone()))
+                .collect()
+        };
+        let mut tasks = tokio::task::JoinSet::new();
+        for (id, entry) in entries {
+            if let Some(space) = entry.cell.get().cloned() {
+                tasks.spawn(async move {
+                    if let Err(err) = space.close().await {
+                        log::error!(target: "brain", space_id = id; "close on shutdown failed: {err:?}");
+                    }
+                });
+            }
         }
+        while tasks.join_next().await.is_some() {}
+    }
+
+    /// Retries spaces whose previous eviction `close()` failed so a transient
+    /// storage hiccup does not leave a space locked in `closing` for 5 minutes.
+    async fn retry_closing_evictions(&self, now: u64, idle_timeout_ms: u64) {
+        let closing: Vec<(String, Arc<SpaceEntry>)> = {
+            let spaces = self.spaces.read().await;
+            spaces
+                .iter()
+                .filter(|(_, entry)| entry.closing.load(Ordering::Acquire))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        };
+        if closing.is_empty() {
+            return;
+        }
+        use futures::StreamExt;
+        futures::stream::iter(closing)
+            .map(|(id, entry)| async move {
+                if self
+                    .try_evict_idle_space(&id, &entry, now, idle_timeout_ms)
+                    .await
+                {
+                    log::info!(target: "brain", space_id = id; "failed space eviction succeeded on retry");
+                }
+            })
+            .buffer_unordered(8)
+            .collect::<Vec<()>>()
+            .await;
     }
 
     pub(super) async fn flush_and_evict_once(&self, now: u64, idle_timeout_ms: u64) {
+        use futures::StreamExt;
+
         // Collect entries snapshot under read lock
         let entries: Vec<(String, Arc<SpaceEntry>)> = {
             let spaces = self.spaces.read().await;
             spaces.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
         };
 
-        for (id, entry) in &entries {
-            if self
-                .try_evict_idle_space(id, entry, now, idle_timeout_ms)
-                .await
-            {
-                log::warn!(target: "brain", space_id = id; "space evicted due to inactivity");
-                continue;
-            }
-
-            if entry.closing.load(Ordering::Acquire) {
-                continue;
-            }
-            // Periodic flush for active spaces
-            if let Some(space) = entry.cell.get() {
-                if let Err(err) = space.flush().await {
-                    log::error!(target: "brain", space_id = id; "periodic flush failed: {err:?}");
+        futures::stream::iter(entries)
+            .map(|(id, entry)| async move {
+                if self
+                    .try_evict_idle_space(&id, &entry, now, idle_timeout_ms)
+                    .await
+                {
+                    log::warn!(target: "brain", space_id = id; "space evicted due to inactivity");
+                    return;
                 }
-                // ... and the clock-driven maintenance trigger. A Space that
-                // is read but never written to stays resident and never hits
-                // a counting threshold, so this is the only thing that
-                // metabolizes it.
-                space.kick_scheduled_maintenance();
-            }
-        }
+
+                if entry.closing.load(Ordering::Acquire) {
+                    return;
+                }
+                // Periodic flush for active spaces
+                if let Some(space) = entry.cell.get() {
+                    if let Err(err) = space.flush().await {
+                        log::error!(target: "brain", space_id = id; "periodic flush failed: {err:?}");
+                    }
+                    // ... and the clock-driven maintenance trigger. A Space that
+                    // is read but never written to stays resident and never hits
+                    // a counting threshold, so this is the only thing that
+                    // metabolizes it.
+                    space.kick_scheduled_maintenance();
+                }
+            })
+            .buffer_unordered(8)
+            .collect::<Vec<()>>()
+            .await;
     }
 
     /// Mark the entry under the map lock, then close without blocking other
@@ -177,24 +229,30 @@ impl Space {
         if !state.reconciled {
             self.memory.nexus().recover().await?;
             state.collections.clear();
+            let mut opened: BTreeMap<String, Arc<Collection>> = BTreeMap::new();
             for name in self.db.metadata().collections {
                 let collection = self
                     .db
-                    .open_collection(name, async |collection| {
+                    .open_collection(name.clone(), async |collection| {
                         collection.set_tokenizer(jieba_tokenizer());
                         Ok(())
                     })
                     .await?;
-                state.collections.push(collection);
+                state.collections.push(collection.clone());
+                opened.insert(name, collection);
             }
-            for name in ["conversations", "maintenance", "recall"] {
-                let collection = self
-                    .db
-                    .open_collection(name.into(), async |collection| {
-                        collection.set_tokenizer(jieba_tokenizer());
-                        Ok(())
-                    })
-                    .await?;
+            let reconcile_one = |name: &'static str, collection: Option<Arc<Collection>>| async move {
+                let collection = match collection {
+                    Some(collection) => collection,
+                    None => {
+                        self.db
+                            .open_collection(name.into(), async |collection| {
+                                collection.set_tokenizer(jieba_tokenizer());
+                                Ok(())
+                            })
+                            .await?
+                    }
+                };
                 let interrupted = self
                     .interrupted_conversations
                     .lock()
@@ -237,7 +295,13 @@ impl Space {
                         ])).await?;
                     }
                 }
-            }
+                Ok::<_, BoxError>(())
+            };
+            tokio::try_join!(
+                reconcile_one("conversations", opened.remove("conversations")),
+                reconcile_one("maintenance", opened.remove("maintenance")),
+                reconcile_one("recall", opened.remove("recall")),
+            )?;
             state.reconciled = true;
         } else {
             // A previous close may have failed or been cancelled while one
@@ -257,6 +321,7 @@ impl Space {
                 }
             }
         }
+        self.flush_token_usage();
         self.db.close().await?;
         state.closed = true;
         Ok(())
@@ -345,49 +410,43 @@ impl Space {
         reset_v1_bookkeeping(&db).await?;
         let mut schema = Conversation::schema()?;
         schema.with_version(4);
+        let resource_schema = Resource::schema()?;
 
-        let conversations = db
-            .open_or_create_collection(
+        // Open independent collections concurrently to cut cold-start latency.
+        let (conversations, recall_conversations, maintenance_conversations, _) = tokio::try_join!(
+            db.open_or_create_collection(
                 schema.clone(),
                 CollectionConfig {
                     name: "conversations".to_string(),
                     description: "conversations collection".to_string(),
                 },
                 async |collection| init_conversation_collection(collection).await,
-            )
-            .await?;
-
-        let recall_conversations = db
-            .open_or_create_collection(
+            ),
+            db.open_or_create_collection(
                 schema.clone(),
                 CollectionConfig {
                     name: "recall".to_string(),
                     description: "Recall conversations collection".to_string(),
                 },
                 async |collection| init_conversation_collection(collection).await,
-            )
-            .await?;
-
-        let maintenance_conversations = db
-            .open_or_create_collection(
-                schema.clone(),
+            ),
+            db.open_or_create_collection(
+                schema,
                 CollectionConfig {
                     name: "maintenance".to_string(),
                     description: "Maintenance conversations collection".to_string(),
                 },
                 async |collection| init_conversation_collection(collection).await,
-            )
-            .await?;
-
-        db.open_or_create_collection(
-            Resource::schema()?,
-            CollectionConfig {
-                name: "resources".to_string(),
-                description: "Resources collection".to_string(),
-            },
-            async |collection| init_resource_collection(collection).await,
-        )
-        .await?;
+            ),
+            db.open_or_create_collection(
+                resource_schema,
+                CollectionConfig {
+                    name: "resources".to_string(),
+                    description: "Resources collection".to_string(),
+                },
+                async |collection| init_resource_collection(collection).await,
+            ),
+        )?;
 
         // The engine wrappers below open the same collections by name, and
         // `open_or_create_collection` hands back the already-open handle, so
@@ -402,18 +461,38 @@ impl Space {
         nexus.set_host_capabilities(crate::memory_interface::host_capabilities(&id))?;
         let memory = Arc::new(MemoryManagement::connect(db.clone(), Arc::new(nexus)).await?);
         let memory_interface = crate::memory_interface::MemoryInterface::new(&db);
-        let recall_receipts =
-            crate::recall_receipt::RecallReceipts::connect(&id, &db, attention_directory.clone())
-                .await?;
+        let legacy_receipts_enabled =
+            memory_runtime_bindings.is_some() || action_bindings.is_some();
+        let (recall_receipts, recall_store, maintenance_store, product_control, ledger) = tokio::try_join!(
+            crate::recall_receipt::RecallReceipts::connect(
+                &id,
+                &db,
+                attention_directory.clone(),
+                legacy_receipts_enabled,
+            ),
+            Conversations::connect(db.clone(), "recall".to_string()),
+            Conversations::connect(db.clone(), "maintenance".to_string()),
+            crate::product::control::Control::connect(db.clone()),
+            async {
+                UsageLedger::connect(&db)
+                    .await
+                    .map(Arc::new)
+                    .map_err(BoxError::from)
+            },
+        )?;
         let action_bindings = match &memory_runtime_bindings {
-            Some(cfg) if cfg.inbox.is_some() => Some(Arc::new(
-                cfg.inbox
-                    .as_ref()
-                    .unwrap()
-                    .bind(memory.nexus(), attention_directory.clone())?,
-            )),
-            Some(cfg) if cfg.actions.is_some() => cfg.actions.clone().map(Arc::new),
-            _ => action_bindings,
+            Some(cfg) => {
+                if let Some(inbox) = &cfg.inbox {
+                    Some(Arc::new(
+                        inbox.bind(memory.nexus(), attention_directory.clone())?,
+                    ))
+                } else if let Some(actions) = &cfg.actions {
+                    Some(Arc::new(actions.clone()))
+                } else {
+                    action_bindings
+                }
+            }
+            None => action_bindings,
         };
         let attention = crate::attention::AttentionRuntime::new(
             id.clone(),
@@ -427,12 +506,9 @@ impl Space {
                 .as_ref()
                 .and_then(|c| c.semantic.clone()),
         );
-        let recall_store = Conversations::connect(db.clone(), "recall".to_string()).await?;
         if let Some(actions) = attention.actions() {
             actions.bind_receipts(recall_receipts.clone());
         }
-        let maintenance_store =
-            Conversations::connect(db.clone(), "maintenance".to_string()).await?;
         #[cfg(feature = "wiki")]
         let wiki = Arc::new(WikiService::connect(id.clone(), db.clone()).await?);
 
@@ -535,7 +611,6 @@ impl Space {
             runtime.bind_utility(Arc::downgrade(&utility));
             utility.bind_consequences(Arc::downgrade(&runtime.consequences()));
         }
-        let product_control = crate::product::control::Control::connect(db.clone()).await?;
         let memory_r = TimedMemoryReadonly::new(memory.clone())
             .with_product_control(product_control.clone())
             .with_clock(clock.clone())
@@ -550,13 +625,15 @@ impl Space {
 
         let hooks = Arc::new(Hooks::new(db.clone()));
         let processing_gate = Arc::new(crate::agents::ProcessingGate::default());
+        let primer_cache = Arc::new(crate::agents::PrimerCache::default());
         let formation = Arc::new(
             FormationAgent::new(memory.clone(), conversations.clone(), hooks.clone(), 100000)
                 .with_processing_gate(processing_gate.clone())
                 .with_product_control(product_control.clone())
                 .with_prompt(prompts.prompt(crate::agents::prompts::PromptTarget::Formation))
                 .with_clock(clock.clone())
-                .with_tasks(tasks.clone()),
+                .with_tasks(tasks.clone())
+                .with_primer_cache(primer_cache.clone()),
         );
         let recall = Arc::new(
             RecallAgent::new(
@@ -574,7 +651,8 @@ impl Space {
             .with_prompt(prompts.prompt(crate::agents::prompts::PromptTarget::Recall))
             .with_receipts(recall_receipts.clone())
             .with_utility(Arc::downgrade(&utility))
-            .with_clock(clock.clone()),
+            .with_clock(clock.clone())
+            .with_primer_cache(primer_cache.clone()),
         );
         let maintenance = Arc::new(
             MaintenanceAgent::new(
@@ -587,7 +665,8 @@ impl Space {
             .with_product_control(product_control.clone())
             .with_prompt(prompts.prompt(crate::agents::prompts::PromptTarget::Maintenance))
             .with_clock(clock.clone())
-            .with_tasks(tasks.clone()),
+            .with_tasks(tasks.clone())
+            .with_primer_cache(primer_cache),
         );
         // Build agent engine with all configured components
         #[allow(unused_mut)]
@@ -660,8 +739,7 @@ impl Space {
 
         // Initialize and start the server
         let engine = engine.build(RecallAgent::NAME.to_string()).await?;
-        let ledger = Arc::new(UsageLedger::connect(&db).await?);
-        let miss_cache = Arc::new(MissCache::connect(&db).await?);
+        let miss_cache = Arc::new(MissCache::new());
         let this = Arc::new(Self {
             id,
             db: db.clone(),
@@ -682,6 +760,8 @@ impl Space {
             self_test_lock: tokio::sync::Mutex::new(()),
             shadow_lock: tokio::sync::Mutex::new(()),
             token_lock: tokio::sync::Mutex::new(()),
+            token_usage: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            processing_notify: Arc::new(tokio::sync::Notify::new()),
             judge_model: std::sync::RwLock::new(None),
             memory,
             conversations,

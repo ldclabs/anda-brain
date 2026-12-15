@@ -138,14 +138,12 @@ impl UtilityRuntime {
             calibrated: c.is_some_and(|c| c.calibrated()),
             ranking: c.is_some_and(|c| c.rank),
             running: self.running.load(Ordering::SeqCst),
-            reason: if self.last_error.read().is_some() {
-                self.last_error.read().clone()
-            } else if c.is_none() {
-                Some("utility_not_configured".into())
-            } else if !c.unwrap().calibrated() {
-                Some("utility_proposals_only_without_calibration".into())
+            reason: if let Some(err) = self.last_error.read().clone() {
+                Some(err)
+            } else if let Some(config) = c {
+                (!config.calibrated()).then(|| "utility_proposals_only_without_calibration".into())
             } else {
-                None
+                Some("utility_not_configured".into())
             },
         }
     }
@@ -298,7 +296,9 @@ impl UtilityRuntime {
         let mut target = self.target(id).await?;
         if target.pending.is_some() {
             self.commit(&mut target).await?;
-            return Ok(target.last.unwrap());
+            return target
+                .last
+                .ok_or_else(|| "committed utility target missing receipt".into());
         }
         if target.outcomes.is_empty() {
             if let Some(applied) = &target.applied {
@@ -371,58 +371,71 @@ impl UtilityRuntime {
             .and_then(|r| r["facets"][profile!("MnemonicState")]["utility"].as_f64());
         let prior = c.parameters.as_ref().and_then(|p| p.initial_utility);
         let n = samples.iter().map(|s| s.independent_samples).sum::<usize>();
-        let effect = (!samples.is_empty()).then(|| {
-            samples
-                .iter()
-                .map(|s| s.effect.unwrap() * s.independent_samples as f64)
-                .sum::<f64>()
-                / n as f64
-        });
-        let lower = (!samples.is_empty()).then(|| {
-            samples
-                .iter()
-                .map(|s| s.lower_bound.unwrap() * s.independent_samples as f64)
-                .sum::<f64>()
-                / n as f64
-        });
-        let upper = (!samples.is_empty()).then(|| {
-            samples
-                .iter()
-                .map(|s| s.upper_bound.unwrap() * s.independent_samples as f64)
-                .sum::<f64>()
-                / n as f64
-        });
-        let confidence = (!samples.is_empty()).then(|| {
-            (1.0 - samples
-                .iter()
-                .map(|s| 1.0 - s.confidence.unwrap())
-                .sum::<f64>())
-            .max(0.0)
-        });
+        let effect = (n > 0)
+            .then(|| {
+                samples
+                    .iter()
+                    .map(|s| Some(s.effect? * s.independent_samples as f64))
+                    .sum::<Option<f64>>()
+                    .map(|sum| sum / n as f64)
+            })
+            .flatten();
+        let lower = (n > 0)
+            .then(|| {
+                samples
+                    .iter()
+                    .map(|s| Some(s.lower_bound? * s.independent_samples as f64))
+                    .sum::<Option<f64>>()
+                    .map(|sum| sum / n as f64)
+            })
+            .flatten();
+        let upper = (n > 0)
+            .then(|| {
+                samples
+                    .iter()
+                    .map(|s| Some(s.upper_bound? * s.independent_samples as f64))
+                    .sum::<Option<f64>>()
+                    .map(|sum| sum / n as f64)
+            })
+            .flatten();
+        let confidence = (!samples.is_empty())
+            .then(|| {
+                samples
+                    .iter()
+                    .map(|s| Some(1.0 - s.confidence?))
+                    .sum::<Option<f64>>()
+                    .map(|sum| (1.0 - sum).max(0.0))
+            })
+            .flatten();
         let mut reason = if row.is_none() {
             Some("target_unavailable")
         } else if !id.starts_with("C-") {
             Some("mnemonic_state_requires_concept")
         } else if samples.is_empty() {
             Some("no_new_attributable_evidence")
-        } else if c.parameters.is_none() {
-            Some("parameters_missing")
         } else if !c.calibrated() {
-            Some("calibration_missing")
+            if c.parameters.is_none() {
+                Some("parameters_missing")
+            } else {
+                Some("calibration_missing")
+            }
         } else if !c.apply {
             Some("proposal_only")
-        } else if n < c.parameters.as_ref().unwrap().minimum_independent_samples {
-            Some("insufficient_independent_samples")
-        } else if confidence.is_none_or(|v| v < c.parameters.as_ref().unwrap().minimum_confidence)
-            || lower
-                .zip(upper)
-                .is_none_or(|(lo, hi)| lo <= 0.0 && hi >= 0.0)
-        {
-            Some("uncertain_effect")
-        } else if old.or(prior).is_none() {
-            Some("initial_admission_assumption_missing")
         } else {
-            None
+            let params = c.parameters.as_ref().ok_or("parameters_missing")?;
+            if n < params.minimum_independent_samples {
+                Some("insufficient_independent_samples")
+            } else if confidence.is_none_or(|v| v < params.minimum_confidence)
+                || lower
+                    .zip(upper)
+                    .is_none_or(|(lo, hi)| lo <= 0.0 && hi >= 0.0)
+            {
+                Some("uncertain_effect")
+            } else if old.or(prior).is_none() {
+                Some("initial_admission_assumption_missing")
+            } else {
+                None
+            }
         };
         if let Some(row) = &row
             && row["schema_ref"] == profile!("SkillRevision")
@@ -434,7 +447,13 @@ impl UtilityRuntime {
             .zip(c.parameters.as_ref())
             .map(|(v, p)| (v * p.gain).clamp(-p.step_cap, p.step_cap));
         let next = if reason.is_none() {
-            Some((old.or(prior).unwrap() + delta.unwrap()).clamp(0.0, 1.0))
+            match (old.or(prior), delta) {
+                (Some(base), Some(step)) => Some((base + step).clamp(0.0, 1.0)),
+                _ => {
+                    reason = Some("uncertain_effect");
+                    old
+                }
+            }
         } else {
             old
         };
@@ -516,20 +535,21 @@ impl UtilityRuntime {
         });
         self.save(&self.key("targets", id)?, &target).await?;
         self.commit(&mut target).await?;
-        Ok(target.last.unwrap())
+        target
+            .last
+            .ok_or_else(|| "committed utility target missing receipt".into())
     }
     /// Reads a receipt-backed current signal. Raw/model-written utility and
     /// stale evidence never become ranking hints.
     pub async fn rank(&self, pins: &[MemoryPin]) -> Result<BTreeMap<String, f64>, BoxError> {
         let mut result = BTreeMap::new();
-        if pins.len() > 256
-            || !self
-                .config
-                .as_ref()
-                .is_some_and(|c| c.rank && c.calibrated())
-        {
+        let Some(config) = self.config.as_ref().filter(|c| c.rank && c.calibrated()) else {
+            return Ok(result);
+        };
+        if pins.len() > 256 {
             return Ok(result);
         }
+        let expected_contract = config.contract_digest()?;
         for p in pins {
             let Some(target) = self
                 .directory
@@ -550,7 +570,7 @@ impl UtilityRuntime {
             let Some(last) = &target.applied else {
                 continue;
             };
-            if last.receipt.contract_digest != self.config.as_ref().unwrap().contract_digest()? {
+            if last.receipt.contract_digest != expected_contract {
                 continue;
             }
             let Some(value) = last
@@ -636,8 +656,9 @@ impl UtilityRuntime {
                 .unwrap_or_default()
         };
         if let Some(consequences) = consequences {
+            let config = self.config.as_ref().ok_or("utility is not configured")?;
             let page = consequences
-                .utility_page(cat.source_cursor, 8, self.config.as_ref().unwrap())
+                .utility_page(cat.source_cursor, 8, config)
                 .await?;
             for reference in page.0 {
                 self.enqueue(reference).await?;

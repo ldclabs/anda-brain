@@ -49,21 +49,143 @@ pub(crate) async fn put<T: Serialize>(
     if bytes.len() as u64 > maximum {
         return Err(format!("{context} object exceeds bound").into());
     }
-    // Resolve even an ACK-lost PUT by comparing the exact stored bytes. Never
-    // cancel this write inside the helper: the caller's durable owner drains it.
-    let result = store
-        .put_opts(path, bytes.clone().into(), mode.into())
-        .await;
-    let stored = store.get(path).await?;
-    if stored.meta.size > maximum {
-        return Err(format!("{context} readback exceeds bound").into());
+    let payload = object_store::PutPayload::from(bytes);
+    // Only read back when the PUT returns an error (e.g. lost ACK or
+    // conditional conflict): an acknowledged PUT already proved durability,
+    // so unconditionally downloading the whole object doubled storage I/O.
+    // Never cancel this write inside the helper: the caller's durable owner
+    // drains it.
+    match store.put_opts(path, payload.clone(), mode.into()).await {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            let stored = match store.get(path).await {
+                Ok(stored) => stored,
+                Err(_) => return Err(error.into()),
+            };
+            if stored.meta.size > maximum {
+                return Err(format!("{context} readback exceeds bound").into());
+            }
+            let stored_bytes = stored.bytes().await?;
+            let expected = bytes_of_payload(&payload);
+            if stored_bytes.as_ref() != expected.as_slice() {
+                return Err(error.into());
+            }
+            Ok(())
+        }
     }
-    if stored.bytes().await?.as_ref() != bytes {
-        return Err(result
-            .err()
-            .map(|e| e.to_string())
-            .unwrap_or_else(|| format!("{context} conditional-write conflict"))
-            .into());
+}
+
+fn bytes_of_payload(payload: &object_store::PutPayload) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.content_length());
+    for chunk in payload.as_ref() {
+        out.extend_from_slice(chunk.as_ref());
     }
-    Ok(())
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::stream::BoxStream;
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as StoreResult,
+        memory::InMemory,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[derive(Debug, Default)]
+    struct CountingStore {
+        inner: InMemory,
+        gets: AtomicUsize,
+        drop_next_ack: AtomicBool,
+    }
+
+    impl std::fmt::Display for CountingStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("CountingStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for CountingStore {
+        async fn put_opts(
+            &self,
+            path: &Path,
+            payload: PutPayload,
+            options: PutOptions,
+        ) -> StoreResult<PutResult> {
+            let res = self.inner.put_opts(path, payload, options).await?;
+            if self.drop_next_ack.swap(false, Ordering::SeqCst) {
+                return Err(object_store::Error::Generic {
+                    store: "counting",
+                    source: std::io::Error::other("simulated lost ACK").into(),
+                });
+            }
+            Ok(res)
+        }
+        async fn put_multipart_opts(
+            &self,
+            path: &Path,
+            options: PutMultipartOptions,
+        ) -> StoreResult<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(path, options).await
+        }
+        async fn get_opts(&self, path: &Path, options: GetOptions) -> StoreResult<GetResult> {
+            self.gets.fetch_add(1, Ordering::SeqCst);
+            self.inner.get_opts(path, options).await
+        }
+        fn delete_stream(
+            &self,
+            paths: BoxStream<'static, StoreResult<Path>>,
+        ) -> BoxStream<'static, StoreResult<Path>> {
+            self.inner.delete_stream(paths)
+        }
+        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StoreResult<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StoreResult<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> StoreResult<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    #[tokio::test]
+    async fn acknowledged_put_skips_readback_and_lost_ack_recovers() {
+        let store = CountingStore::default();
+        let path = Path::from("state.json");
+        put(
+            &store,
+            &path,
+            &serde_json::json!({"v": 1}),
+            PutMode::Create,
+            1024,
+            "test",
+        )
+        .await
+        .unwrap();
+        assert_eq!(store.gets.load(Ordering::SeqCst), 0);
+
+        let cur = read::<serde_json::Value>(&store, &path, 1024, "test")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.gets.load(Ordering::SeqCst), 1);
+
+        store.drop_next_ack.store(true, Ordering::SeqCst);
+        put(
+            &store,
+            &path,
+            &serde_json::json!({"v": 2}),
+            PutMode::Update(cur.version),
+            1024,
+            "test",
+        )
+        .await
+        .unwrap();
+        // Exactly one recovery readback on the lost ACK.
+        assert_eq!(store.gets.load(Ordering::SeqCst), 2);
+    }
 }

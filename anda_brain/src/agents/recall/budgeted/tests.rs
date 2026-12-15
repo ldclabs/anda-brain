@@ -1484,3 +1484,22 @@ async fn selection_only_provider_failure_preserves_native_candidates() {
     }
     space.close().await.unwrap();
 }
+
+#[test]
+fn normalized_request_template_matches_normalized_request_bytes() {
+    let request = CompletionRequest {
+        instructions: budgeted_recall_prompt(crate::agents::prompts::RECALL_DEFAULT, false),
+        prompt: r#"{"query":"who \"knows\" \n it?"}"#.to_string(),
+        tools: vec![selector()],
+        tool_choice_required: false,
+        effort: Some(ModelEffort::Medium),
+        ..Default::default()
+    };
+    let expected = normalized_request(&request).unwrap();
+    let (prefix, suffix, _) = normalized_request_template(&request).unwrap();
+    let assembled = format!(
+        "{prefix}{}{suffix}",
+        serde_json::to_string(&request.prompt).unwrap()
+    );
+    assert_eq!(assembled, expected);
+}
