@@ -488,11 +488,7 @@ impl Space {
                     // compaction dropped earlier turns), avoiding a redundant
                     // DB fetch + JSON deserialization of the conversation.
                     let mut reads = std::collections::BTreeMap::new();
-                    let intact_history = output
-                        .chat_history
-                        .first()
-                        .is_some_and(|first| first.role == "user");
-                    let trace = if intact_history {
+                    let trace = if crate::agents::runner_history_is_complete(&output.chat_history) {
                         Some(crate::assess::RecallTrace::from_messages(
                             &output.chat_history,
                         ))

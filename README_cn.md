@@ -216,7 +216,7 @@ Maintenance 从不清除记忆、从不定义词汇、也从不给 Skill 评级�
 镜像，或自行构建：
 
 ```bash
-cargo build -p anda_brain --release --features mcp,wiki
+cargo build -p anda_brain --release --features mcp,wiki,autonomous
 ```
 
 ```bash

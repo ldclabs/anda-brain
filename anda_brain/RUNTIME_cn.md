@@ -16,6 +16,11 @@ Rust 服务负责持久化注意力调度及显式配置的记忆消费者。已
 
 ## 启动装配
 
+运行时只在启用 `autonomous` Cargo feature 时编译
+（`cargo build -p anda_brain --release --features mcp,wiki,autonomous`；`learning`
+隐含此 feature）。Release 二进制与 Docker 镜像已包含它。未启用时，二进制不提供运行时
+路由与 MCP 运行时工具，且设置了 `BRAIN_RUNTIME_CONFIG` 时拒绝启动。
+
 HTTP 与 MCP stdio 共用启动装配，使用 `BRAIN_RUNTIME_CONFIG=/absolute/path/runtime.json` 或 `--runtime-config <path>`读取版本化 JSON。
 Space 名称沿用 AndaDB 的 1–64 字符小写字母、数字及下划线规则。
 在共享 AppState、加载 Space 前安装。首个编译内适配器 `attention_inbox_v1` 会经

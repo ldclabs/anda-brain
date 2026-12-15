@@ -702,7 +702,8 @@ Every option is a flag and an environment variable; a `.env` file is read at sta
 | `CORS_ORIGINS` | `--cors-origins` | — | Empty = disabled, `*` = any origin, or a comma-separated list |
 | `HTTP_MAX_CONCURRENCY` | `--http-max-concurrency` | `1024` | In-flight request cap; excess requests get 503 |
 | `LLM_MAX_CONCURRENCY` | `--llm-max-concurrency` | `64` | Model-call cap across Spaces (background work included); excess model-driving requests get 429 |
-| `BRAIN_RUNTIME_CONFIG` | `--runtime-config` | — | Path to a versioned JSON runtime configuration (≤ 1 MiB) |
+| `BRAIN_RUNTIME_CONFIG` | `--runtime-config` | — | Path to a versioned JSON runtime configuration (≤ 1 MiB); requires the `autonomous` feature |
+| `DB_CACHE_MAX_BYTES` | — | `268435456` | AndaDB storage cache byte cap per Space (256 MiB) |
 | `MCP_HTTP_ENABLED` | `--mcp-http-enabled` | `true` | Mount Streamable HTTP MCP |
 | `MCP_HTTP_PATH_PREFIX` | `--mcp-http-path-prefix` | `/mcp` | Clients connect to `{prefix}/{space_id}` |
 | `MCP_HTTP_ALLOWED_HOSTS` | `--mcp-http-allowed-hosts` | — | Allowed `Host` values for remote MCP (`*` = any) |

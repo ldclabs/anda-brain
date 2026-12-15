@@ -14,6 +14,18 @@ All notable changes to the Anda Brain project.
   `ic_auth_types` 0.11, `serde-saphyr` 3 and `cbor2` 1.3. CBOR responses are
   encoded straight into their body buffer instead of through the generic
   `std::io::Write` adapter; the wire format is unchanged.
+- The autonomous governance runtime (attention, action gate, runtime API and
+  MCP runtime tools, Recall receipts, consequence/utility/trust) is behind a new
+  `autonomous` Cargo feature; `learning` enables it. Release binaries and the
+  Docker image build with `mcp,wiki,autonomous`. A binary built without it
+  refuses to start when `BRAIN_RUNTIME_CONFIG` is set.
+- Without runtime or action bindings, free-form Recall no longer persists a
+  legacy delivery receipt, so `recall_receipt` is absent there.
+- The negative-knowledge Recall miss cache is in memory and starts empty after a
+  restart. Space-token usage counters are buffered and saved on flush and close.
+- Each Space's AndaDB storage cache is capped at 256 MiB by default
+  (`DB_CACHE_MAX_BYTES`). Load-shed responses carry the JSON error envelope.
+  A failed Formation pass is retried after 10 seconds instead of 60.
 
 ## [0.13.8] — 2026-12-02
 

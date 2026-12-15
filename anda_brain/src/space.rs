@@ -1135,7 +1135,10 @@ impl Space {
             });
         }
         let (answer, meta) = assess::split_recall_meta(&output.content);
-        let memories = if !output.chat_history.is_empty() {
+        // After a compaction handoff the runner history starts from the
+        // summary; citations from earlier tool rounds live only in the
+        // persisted conversation.
+        let memories = if crate::agents::runner_history_is_complete(&output.chat_history) {
             assess::extract_memory_citations(&assess::RecallTrace::from_messages(
                 &output.chat_history,
             ))

@@ -159,11 +159,10 @@ impl Material {
         };
 
         // Fast binary search: count only the small dynamic `prompt` slice
-        // against the cached static `(prefix, suffix)` token count. Because
-        // BPE concatenation across two boundaries can only merge tokens
-        // (`exact <= base_tokens + prompt_tokens` and `exact >= est - 2`),
-        // any candidate passing `eval_fast` is guaranteed to fit, and we
-        // verify the exact boundary with `eval_exact` below.
+        // against the cached static `(prefix, suffix)` token count. The sum
+        // is an estimate, not a proof: the pre-tokenizer may split the
+        // punctuation runs at the two template boundaries differently, so
+        // every result is verified with `eval_exact` below.
         let approx = budget::longest_fitting(0, order.len(), |kept| -> Result<_, BoxError> {
             let (_prompt, prompt_json) = build_prompt(kept);
             let total_len = prefix.len() + prompt_json.len() + suffix.len();
@@ -174,9 +173,13 @@ impl Material {
             Ok((est <= room).then_some(()))
         })?;
 
-        let mut best = match approx {
-            Some((kept, ())) => eval_exact(kept)?.map(|exact| (kept, exact)),
-            None => eval_exact(0)?.map(|exact| (0, exact)),
+        let start = approx.map_or(0, |(kept, ())| kept);
+        let mut best = match eval_exact(start)? {
+            Some(exact) => Some((start, exact)),
+            // The estimate overshot: search the smaller sizes exactly rather
+            // than reporting that nothing fits.
+            None if start > 0 => budget::longest_fitting(0, start - 1, &eval_exact)?,
+            None => None,
         };
 
         // Probe upward while boundary BPE merges allow additional items to fit

@@ -15,7 +15,7 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY anda_brain/ ./anda_brain/
 
-RUN cargo build --release --locked -p anda_brain --features mcp,wiki
+RUN cargo build --release --locked -p anda_brain --features mcp,wiki,autonomous
 
 FROM debian:bookworm-slim AS runtime
 

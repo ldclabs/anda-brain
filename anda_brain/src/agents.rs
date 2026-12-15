@@ -142,6 +142,16 @@ pub(crate) fn deserialize_messages(messages: &[Json]) -> Vec<Message> {
         .collect()
 }
 
+/// True when a runner's `chat_history` still holds the whole pass. A
+/// compaction handoff restarts it from an assistant summary, dropping the
+/// earlier tool rounds that only the persisted conversation keeps; read
+/// traces must then come from the conversation.
+pub(crate) fn runner_history_is_complete(chat_history: &[Message]) -> bool {
+    chat_history
+        .first()
+        .is_some_and(|first| first.role == "user")
+}
+
 /// Returns the bounded history ring unless a managed product change fenced
 /// older history out of agent context.
 pub(crate) fn context_history_docs(
@@ -978,7 +988,7 @@ pub(super) fn append_runner_history(
 mod tests {
     use super::{
         HISTORY_DOCUMENT_MAX_BYTES, TRUNCATED_MARKER, append_runner_history, history_document,
-        push_completed_history,
+        push_completed_history, runner_history_is_complete,
     };
     use anda_core::Message;
     use anda_engine::memory::{Conversation, ConversationStatus};
@@ -1017,6 +1027,25 @@ mod tests {
             messages,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn compacted_runner_history_is_not_a_complete_read_trace() {
+        let message = |role: &str| Message {
+            role: role.to_string(),
+            content: vec!["x".to_string().into()],
+            ..Default::default()
+        };
+        assert!(runner_history_is_complete(&[
+            message("user"),
+            message("assistant")
+        ]));
+        // A handoff restarts the runner from an assistant summary.
+        assert!(!runner_history_is_complete(&[
+            message("assistant"),
+            message("tool")
+        ]));
+        assert!(!runner_history_is_complete(&[]));
     }
 
     #[test]

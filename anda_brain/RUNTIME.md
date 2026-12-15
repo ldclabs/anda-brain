@@ -18,6 +18,12 @@ executor, observer, evaluator or governance authority.
 
 ## Startup
 
+The runtime is compiled only with the `autonomous` Cargo feature
+(`cargo build -p anda_brain --release --features mcp,wiki,autonomous`; `learning`
+implies it). Release binaries and the Docker image include it. Without it the
+binary serves no runtime routes or MCP runtime tools and refuses to start when
+`BRAIN_RUNTIME_CONFIG` is set.
+
 `BRAIN_RUNTIME_CONFIG=/absolute/path/runtime.json` or `--runtime-config <path>`
 loads a versioned JSON file in the existing HTTP and MCP stdio startup paths.
 Space names follow AndaDB's 1–64 character lowercase/digit/underscore rule.

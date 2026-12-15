@@ -236,7 +236,7 @@ Download `anda_brain` from [Releases](https://github.com/ldclabs/anda-brain/rele
 use the Docker image, or build it:
 
 ```bash
-cargo build -p anda_brain --release --features mcp,wiki
+cargo build -p anda_brain --release --features mcp,wiki,autonomous
 ```
 
 ```bash
