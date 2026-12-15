@@ -486,21 +486,20 @@ impl<T: Serialize> IntoResponse for AppResponse<T> {
                 )
                     .into_response(),
             },
-            ContentType::Cbor => {
-                let mut buf = Vec::new();
-                match cbor2::to_writer(&self.data, &mut buf) {
-                    Ok(()) => (
-                        [(header::CONTENT_TYPE, self.content_type.header_value())],
-                        buf,
-                    )
-                        .into_response(),
-                    Err(e) => (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("CBOR serialization error: {e}"),
-                    )
-                        .into_response(),
-                }
-            }
+            // `to_vec` writes straight into the `Vec` (cbor2 `to_vec_into`),
+            // skipping the generic `std::io::Write` adapter of `to_writer`.
+            ContentType::Cbor => match cbor2::to_vec(&self.data) {
+                Ok(bytes) => (
+                    [(header::CONTENT_TYPE, self.content_type.header_value())],
+                    bytes,
+                )
+                    .into_response(),
+                Err(e) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("CBOR serialization error: {e}"),
+                )
+                    .into_response(),
+            },
             ContentType::Markdown(_) => match serde_json::to_value(&self.data) {
                 Ok(val) => {
                     let text = match val {
@@ -612,8 +611,7 @@ mod tests {
             .unwrap();
         assert_eq!(parsed_json.value().unwrap(), expected);
 
-        let mut cbor_body = Vec::new();
-        cbor2::to_writer(&demo_payload(), &mut cbor_body).unwrap();
+        let cbor_body = cbor2::to_vec(&demo_payload()).unwrap();
         let parsed_cbor = ContentType::Cbor
             .parse_body::<DemoPayload>(&cbor_body)
             .unwrap();

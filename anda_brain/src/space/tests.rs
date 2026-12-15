@@ -1027,8 +1027,7 @@ async fn a_published_v1_space_resets_only_legacy_bookkeeping_once() {
     }
     let app = test_app_state("published_v011_fixture");
     let snapshot: Vec<StoredObject> =
-        cbor2::from_reader(include_bytes!("../../tests/fixtures/published_v0_11.cbor").as_slice())
-            .unwrap();
+        cbor2::from_slice(include_bytes!("../../tests/fixtures/published_v0_11.cbor")).unwrap();
     for object in snapshot {
         app.object_store
             .put(

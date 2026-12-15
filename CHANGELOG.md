@@ -10,6 +10,10 @@ All notable changes to the Anda Brain project.
   Insufficient belief keeps an action briefing ineligible, and even an empty
   entity briefing retains its projection basis for expansion.
 - The Worker's Node.js version requirement now matches Vitest 5.
+- Rust dependencies move to `anda_core` 0.18, `anda_engine` 0.20, `cose2` 1,
+  `ic_auth_types` 0.11, `serde-saphyr` 3 and `cbor2` 1.3. CBOR responses are
+  encoded straight into their body buffer instead of through the generic
+  `std::io::Write` adapter; the wire format is unchanged.
 
 ## [0.13.8] — 2026-12-02
 

@@ -76,7 +76,7 @@ fn wire_fixture_roundtrips_json_and_cbor_without_extending_kip_facets() {
     assert_eq!(serde_json::to_value(&native).unwrap(), expected);
     assert_eq!(native.fire.key().unwrap(), row.fire.key().unwrap());
     let bytes = cbor2::to_vec(&row).unwrap();
-    let restored: WakeRecord = cbor2::from_reader(bytes.as_slice()).unwrap();
+    let restored: WakeRecord = cbor2::from_slice(&bytes).unwrap();
     assert_eq!(row, restored);
     assert!(
         row.wake_ref

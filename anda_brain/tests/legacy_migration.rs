@@ -311,7 +311,7 @@ async fn published_v011_object_store_upgrades_and_reopens() {
         bytes: ic_auth_types::ByteBufB64,
     }
     let snapshot: Vec<StoredObject> =
-        cbor2::from_reader(include_bytes!("fixtures/published_v0_11.cbor").as_slice()).unwrap();
+        cbor2::from_slice(include_bytes!("fixtures/published_v0_11.cbor")).unwrap();
     let store = Arc::new(InMemory::new());
     for object in snapshot {
         store
