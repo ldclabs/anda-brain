@@ -689,7 +689,7 @@ async fn orphan_sweep_reconciles_past_the_single_query_cap() {
 }
 
 #[tokio::test]
-async fn section_read_survives_corrupt_chunk_ranges() {
+async fn section_read_and_expansion_survive_corrupt_chunk_ranges() {
     let wiki = test_wiki("wiki_section_corrupt").await;
     let out = wiki
         .commit(
@@ -711,13 +711,11 @@ async fn section_read_survives_corrupt_chunk_ranges() {
         .unwrap();
     let anchor = toc[0].anchor.clone();
 
-    // Retrieval corruption must not affect source-derived section reads.
+    // Byte 3 is inside the first Chinese character. Both reads must use
+    // the immutable version for their ranges.
     for id in wiki.all_chunk_ids_of(out.doc.id).await.unwrap() {
         wiki.chunks
-            .update(
-                id,
-                BTreeMap::from([("byte_end".to_string(), Fv::U64(10_000))]),
-            )
+            .update(id, BTreeMap::from([("byte_end".to_string(), Fv::U64(3))]))
             .await
             .unwrap();
     }
@@ -733,6 +731,13 @@ async fn section_read_survives_corrupt_chunk_ranges() {
         read.content.as_deref(),
         Some("# 切片文档\n\n第一段正文。\n")
     );
+    let mut input = WikiSearchInput::from_query("切片文档".into());
+    input.expand = Some(1);
+    let result = wiki.search(input).await.unwrap();
+    assert_eq!(result.hits.len(), 1);
+    let hit = &result.hits[0];
+    assert_eq!(hit.text, read.content.unwrap());
+    assert_eq!(hit.citation.byte_range, (0, hit.text.len() as u64));
 }
 
 #[tokio::test]

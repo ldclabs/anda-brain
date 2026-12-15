@@ -153,7 +153,8 @@ evidence deletion, compaction or expired-unknown abandonment is performed.
 The one-time v1 migration imports its bounded (at most 32) directory, retains old
 IDs/instance/configuration/replay records and publishes the new catalog recoverably.
 After migration discovery uses numeric slots, not object-store listing order.
-Archive and enrollment writes use CAS and exact readback; incomplete publications
+Archive and enrollment writes use CAS. If a write reports an error, the host
+compares the stored bytes with the intended payload. Incomplete publications
 remain recoverable. Use one active owner per shard and conditional-write storage.
 
 When no new monitoring cohort is authorized, the review remains due and current

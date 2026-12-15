@@ -26,6 +26,11 @@ All notable changes to the Anda Brain project.
 - Each Space's AndaDB storage cache is capped at 256 MiB by default
   (`DB_CACHE_MAX_BYTES`). Load-shed responses carry the JSON error envelope.
   A failed Formation pass is retried after 10 seconds instead of 60.
+- The `experiments` feature builds independently. Memory Interface briefings
+  discard live search hits from a different snapshot. Space-token counts stay
+  consistent during flush, and eviction retries run independently of Watch ticks.
+- Wiki neighbor expansion reads each immutable version once. Wiki batch writes
+  and shutdown reconciliation finish in-flight writes before returning errors.
 
 ## [0.13.8] — 2026-12-02
 

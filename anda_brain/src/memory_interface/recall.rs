@@ -191,12 +191,34 @@ fn dependency_caveat(row: &Json) -> Option<String> {
 
 impl Space {
     async fn rows(&self, request: anda_kip::Request) -> Result<Vec<Json>, KipError> {
+        self.rows_at(request, None).await
+    }
+
+    async fn rows_at(
+        &self,
+        request: anda_kip::Request,
+        snapshot: Option<u64>,
+    ) -> Result<Vec<Json>, KipError> {
         let response = self
             .execute_kip_readonly(request)
             .await
             .map_err(kip_error)?;
         if !kip::succeeded(&response) {
             return Err(kip::response_error(&response, "read failed"));
+        }
+        // SEARCH reads the live index. A commit can race a separate sequence
+        // check, so validate the read itself before caching or exposing any hit.
+        if snapshot.is_some()
+            && response
+                .results
+                .first()
+                .and_then(|r| r.context.as_ref())
+                .and_then(|c| c.snapshot_seq)
+                != snapshot
+        {
+            return Err(KipError::unsupported_capability(
+                "the search index is unavailable at this snapshot",
+            ));
         }
         Ok(kip::ok_result(&response)
             .and_then(Json::as_array)
@@ -1022,28 +1044,23 @@ impl Space {
                 self.search_channel(cache, query, "Experience", Some(false), scope, as_of),
             );
         }
-        if let Some(seq) = as_of
-            && self.memory_seq().await.ok() != Some(seq)
-        {
-            return (
-                (vec![], Plan::failed("unsupported")),
-                (vec![], Plan::failed("unsupported")),
-            );
-        }
         let command = format!(
             "FIND(?c) WHERE {{ ?c SEARCH CONCEPT :query WITH TYPE \"Experience\" LIMIT {} }} LIMIT {}",
             SEARCH_LIMIT * 4,
             SEARCH_LIMIT * 4,
         );
         let rows = match self
-            .rows(kip::request_with(command, kip::param("query", query)))
+            .rows_at(
+                kip::request_with(command, kip::param("query", query)),
+                as_of,
+            )
             .await
         {
             Ok(rows) => rows,
             Err(_) => {
                 return (
-                    (vec![], Plan::failed("unsupported")),
-                    (vec![], Plan::failed("unsupported")),
+                    (vec![], Plan::approximate(false)),
+                    (vec![], Plan::approximate(false)),
                 );
             }
         };
@@ -1077,11 +1094,7 @@ impl Space {
                 experiences.push(candidate);
             }
         }
-        let plan = if as_of.is_some() && self.memory_seq().await.ok() != as_of {
-            Plan::failed("unsupported")
-        } else {
-            Plan::approximate(true)
-        };
+        let plan = Plan::approximate(true);
         ((failures, plan), (experiences, plan))
     }
 
@@ -1124,18 +1137,21 @@ impl Space {
             Some(seq) if query.trim().is_empty() => {
                 command.replace(" ORDER BY", &format!(" AS OF SEQ {seq} ORDER BY"))
             }
-            // Search indexes serve the current snapshot only.
-            Some(seq) if self.memory_seq().await.ok() != Some(seq) => {
-                return (vec![], Plan::failed("unsupported"));
-            }
-            Some(_) => command,
-            None => command,
+            _ => command,
         };
-        let rows = match self.rows(kip::request_with(command, parameters)).await {
+        let rows = match self
+            .rows_at(kip::request_with(command, parameters), as_of)
+            .await
+        {
             Ok(rows) => rows,
+            Err(_) if !query.trim().is_empty() => return (vec![], Plan::approximate(false)),
             Err(_) => return (vec![], Plan::failed("unsupported")),
         };
-        let truncated = query.trim().is_empty() && rows.len() > SEARCH_LIMIT;
+        let plan = if query.trim().is_empty() {
+            Plan::exact(rows.len() > SEARCH_LIMIT)
+        } else {
+            Plan::approximate(true)
+        };
         let mut items = Vec::new();
         for row in rows.into_iter().take(SEARCH_LIMIT) {
             // `FIND(?c)` already returned the full Concept row at this
@@ -1155,16 +1171,7 @@ impl Space {
                 items.push(candidate);
             }
         }
-        (
-            items,
-            if as_of.is_some() && self.memory_seq().await.ok() != as_of {
-                Plan::failed("unsupported")
-            } else if truncated {
-                Plan::exact(true)
-            } else {
-                Plan::approximate(true)
-            },
-        )
+        (items, plan)
     }
 
     /// The ProjectionBasis a briefing's beliefs were read under.
@@ -1664,6 +1671,45 @@ fn dedup(mut values: Vec<String>) -> Vec<String> {
     values.retain(|v| seen.insert(v.clone()));
     values.truncate(128);
     values
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn live_search_only_populates_the_matching_snapshot() {
+    let app =
+        crate::testkit::app_state_core("search_snapshot", Default::default(), vec![], "test", 0);
+    let space = crate::testkit::create_loaded_space(&app, "search_snapshot").await;
+    let before = space.memory_seq().await.unwrap();
+    let created = anda_kip::execute_request(
+        space.memory.nexus().as_ref(),
+        &kip::request(
+            r#"MUTATE {
+            CREATE CONCEPT ?a { TYPE "Experience" NAME "release trial"
+                SET ATTRIBUTES {goal: "release", outcome_status: "failure"} }
+            CREATE CONCEPT ?b { TYPE "Experience" NAME "release retry"
+                SET ATTRIBUTES {goal: "release", outcome_status: "success"} }
+        }"#,
+        ),
+    )
+    .await;
+    assert!(kip::succeeded(&created), "{created:?}");
+    let scope = ResolvedScope::default();
+    let cache = ReadCache::default();
+    let ((failed, fp), (passed, ep)) = space
+        .experience_channels(&cache, "release", &scope, Some(before))
+        .await;
+    assert!(!fp.complete && !ep.complete);
+    assert!(failed.is_empty() && passed.is_empty() && cache.rows.lock().is_empty());
+
+    let current = space.memory_seq().await.unwrap();
+    let ((failed, fp), (passed, ep)) = space
+        .experience_channels(&cache, "release", &scope, Some(current))
+        .await;
+    assert!(fp.complete && ep.complete);
+    assert_eq!((failed.len(), passed.len()), (1, 1));
+    assert!(failed[0].required);
+    assert_eq!(cache.rows.lock().len(), 2);
+    space.close().await.unwrap();
 }
 
 fn hex_id() -> String {

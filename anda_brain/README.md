@@ -548,8 +548,9 @@ See [API.md › Wiki](API.md#43-wiki-endpoints-v1space_idwiki).
 
 ## Optional runtimes and host contracts
 
-None of these change behavior until a host configures them. Model output never
-installs an executor, observer, evaluator or authority.
+The `autonomous` feature provides Watch scheduling, action callbacks, the runtime API,
+semantic Watches, utility and trust. Model output never installs an executor,
+observer, evaluator or authority.
 
 | Capability | What it adds | Guide |
 | :--- | :--- | :--- |
@@ -763,11 +764,13 @@ routes.
 | :--- | :--- |
 | `wiki` | The wiki (documents, versions, ACL-scoped reads, OKF import/export), the `wiki_search` / `wiki_read` / `wiki_commit` agent tools, WikiDigest, the `/v1/{space_id}/wiki/*` routes and the `wiki_*` fields of `SpaceInfo` / `UpdateSpaceInput` |
 | `mcp` | The MCP channel (stdio and Streamable HTTP); with `wiki`, the wiki tools join it |
+| `autonomous` | Persistent Watch scheduling, actions, runtime HTTP and MCP tools, Recall delivery receipts, outcomes, utility and trust |
 | `experiments` | Isolated host runs, snapshots, business time, cost receipts, forced Recall budgets, procedure audits; enables the Nexus `simulation` feature |
-| `learning` | Paired-trial contracts and evaluator, native records, persistent host trial runtime and the read-only `check_procedure_status` Recall tool |
+| `learning` | Enables `autonomous` and adds paired-trial contracts and evaluator, native records, persistent host trial runtime and the read-only `check_procedure_status` Recall tool |
 
-The `anda_brain` binary is the full product and declares
-`required-features = ["mcp", "wiki"]`; Cargo silently skips it without them.
+Cargo skips the `anda_brain` binary unless both `mcp` and `wiki` are enabled.
+The examples below run the core service. Use `--features mcp,wiki,autonomous`
+to match release binaries and Docker, including support for `BRAIN_RUNTIME_CONFIG`.
 
 ---
 
@@ -820,7 +823,7 @@ anda_brain = { version = "0.13", features = ["mcp", "wiki"] }
 [`src/bin/main.rs`](src/bin/main.rs) is the reference wiring (router, CORS,
 concurrency limits, MCP mount, graceful shutdown). Builders configure it before it is
 shared: `with_agent_prompts`, `with_judge_model`, `with_llm_concurrency`,
-`with_runtime_config` and, for an embedded single-Space host, `with_audience_free_cwt`.
+`with_runtime_config` (requires `autonomous`) and, for an embedded single-Space host, `with_audience_free_cwt`.
 
 Trusted hosts may replace the deployment section of a prompt:
 

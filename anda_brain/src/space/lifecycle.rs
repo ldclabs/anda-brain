@@ -10,20 +10,16 @@ impl AppState {
         let flush_interval = Duration::from_secs(5 * 60);
         let idle_timeout_ms: u64 = 9 * 60 * 1000;
 
+        #[cfg(feature = "autonomous")]
         let attention_loop = async {
-            #[cfg(feature = "autonomous")]
-            let tick_ms = self.attention_policy.tick_ms;
-            #[cfg(not(feature = "autonomous"))]
-            let tick_ms = 5_000;
-            let mut attention_tick = tokio::time::interval(Duration::from_millis(tick_ms));
+            let mut attention_tick =
+                tokio::time::interval(Duration::from_millis(self.attention_policy.tick_ms));
             attention_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
                     biased;
                     _ = cancel_token.cancelled() => return,
                     _ = attention_tick.tick() => {
-                        self.retry_closing_evictions(unix_ms(), idle_timeout_ms).await;
-                        #[cfg(feature = "autonomous")]
                         if let Err(err) = self.attention_tick().await {
                             log::error!(target: "brain", "attention scheduling failed: {err}");
                         }
@@ -33,6 +29,10 @@ impl AppState {
         };
 
         let flush_loop = async {
+            // Only this loop drives eviction. A retry must never wait behind
+            // an in-flight close on the attention scheduler.
+            let mut retry_tick = tokio::time::interval(Duration::from_secs(5));
+            retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut flush_tick = tokio::time::interval(flush_interval);
             flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             flush_tick.tick().await;
@@ -43,11 +43,17 @@ impl AppState {
                     _ = flush_tick.tick() => {
                         self.flush_and_evict_once(unix_ms(), idle_timeout_ms).await;
                     }
+                    _ = retry_tick.tick() => {
+                        self.retry_closing_evictions(unix_ms(), idle_timeout_ms).await;
+                    }
                 }
             }
         };
 
+        #[cfg(feature = "autonomous")]
         tokio::join!(attention_loop, flush_loop);
+        #[cfg(not(feature = "autonomous"))]
+        flush_loop.await;
 
         #[cfg(feature = "autonomous")]
         self.attention_directory.tasks.shutdown().await;
@@ -292,11 +298,16 @@ impl Space {
                 }
                 Ok::<_, BoxError>(())
             };
-            tokio::try_join!(
+            // Cancelling a sibling update poisons its AndaDB collection.
+            // Finish all three before propagating an error to the close retry.
+            let (formation, maintenance, recall) = tokio::join!(
                 reconcile_one("conversations", opened.remove("conversations")),
                 reconcile_one("maintenance", opened.remove("maintenance")),
                 reconcile_one("recall", opened.remove("recall")),
-            )?;
+            );
+            formation?;
+            maintenance?;
+            recall?;
             state.reconciled = true;
         } else {
             // A previous close may have failed or been cancelled while one

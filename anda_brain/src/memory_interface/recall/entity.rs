@@ -174,30 +174,10 @@ impl Space {
             "FIND(?e) WHERE {{ ?e SEARCH EVIDENCE :name LIMIT {} }}",
             SEARCH_LIMIT + 1
         );
-        let response = self
-            .execute_kip_readonly(kip::request_with(command, kip::param("name", name)))
-            .await
-            .map_err(kip_error)?;
-        if !kip::succeeded(&response) {
-            return Err(kip::response_error(
-                &response,
-                "entity evidence search failed",
-            ));
-        }
-        if response
-            .results
-            .first()
-            .and_then(|r| r.context.as_ref())
-            .and_then(|c| c.snapshot_seq)
-            != Some(snapshot)
-        {
-            return Err(KipError::unsupported_capability(
-                "the evidence index is unavailable at this snapshot",
-            ));
-        }
-        Ok(kip::ok_result(&response)
-            .and_then(Json::as_array)
-            .cloned()
-            .unwrap_or_default())
+        self.rows_at(
+            kip::request_with(command, kip::param("name", name)),
+            Some(snapshot),
+        )
+        .await
     }
 }

@@ -480,3 +480,30 @@ async fn slow_eviction_does_not_hold_the_map_lock_or_allow_a_second_owner() {
     assert!(eviction.await.unwrap());
     other.close().await.unwrap();
 }
+
+#[cfg(feature = "autonomous")]
+#[tokio::test(start_paused = true)]
+async fn blocked_eviction_does_not_stop_attention_ticks() {
+    let (mut app, space, store) = fixture("eviction_ticks").await;
+    app.automatic = true;
+    space.db.set_extension_from("close_marker".into(), true);
+    drop(space);
+    app.spaces.read().await["eviction_ticks"]
+        .last_access_ms
+        .store(0, Ordering::Relaxed);
+    store.arm("eviction_ticks/");
+    let cancel = CancellationToken::new();
+    let shutdown = cancel.clone();
+    let worker = tokio::spawn(async move { app.start_background_tasks(shutdown).await });
+    // Virtual time advances to the five-minute flush. The Space's PUT
+    // stays blocked, so only attention ticks read the empty directory.
+    tokio::time::timeout(Duration::from_secs(310), store.entered.notified())
+        .await
+        .unwrap();
+    let before = store.reads.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(16)).await;
+    assert!(store.reads.load(Ordering::SeqCst) >= before + 2);
+    cancel.cancel();
+    store.release.notify_one();
+    worker.await.unwrap();
+}

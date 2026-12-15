@@ -230,76 +230,40 @@ impl WikiService {
         core: Vec<WikiChunkRecord>,
         expand: usize,
     ) -> Result<Vec<WikiHit>, WikiError> {
-        // Read stored chunk byte spans per `(doc_id, version_id)` instead of
-        // re-running `chunk_markdown` (Markdown parsing + Unicode NFC + SHA3
-        // per chunk) over every full document on each search.
-        let versions: BTreeMap<u64, u64> = core
-            .iter()
-            .map(|row| (row.version_id, row.doc_id))
-            .collect();
-        let layouts: BTreeMap<u64, (WikiVersionRecord, Vec<(usize, usize)>)> =
-            futures::stream::iter(versions)
-                .map(|(version_id, doc_id)| async move {
-                    let (version, chunk_ids) = tokio::try_join!(
-                        self.version_record(version_id),
-                        self.chunk_ids_of(doc_id, version_id),
-                    )?;
-                    let mut spans: Vec<(u64, usize, usize)> = futures::stream::iter(chunk_ids)
-                        .map(|cid| async move {
-                            let c: WikiChunkRecord = self.chunks.get_as(cid).await?;
-                            Ok::<_, WikiError>((
-                                c.ordinal,
-                                c.byte_start as usize,
-                                c.byte_end as usize,
-                            ))
-                        })
-                        .buffered(16)
-                        .try_collect()
-                        .await?;
-                    spans.sort_by_key(|(ord, _, _)| *ord);
-                    let ranges: Vec<(usize, usize)> = if spans
-                        .iter()
-                        .enumerate()
-                        .all(|(i, (ord, _, _))| *ord as usize == i)
-                        && !spans.is_empty()
-                    {
-                        spans.into_iter().map(|(_, s, e)| (s, e)).collect()
-                    } else {
-                        // Fallback for corrupted/incomplete chunk ordinals.
-                        chunk_markdown(&version.content)
-                            .drafts
-                            .into_iter()
-                            .map(|d| (d.byte_start, d.byte_end))
-                            .collect()
-                    };
-                    Ok::<_, WikiError>((version_id, (version, ranges)))
-                })
-                .buffered(8)
-                .try_collect()
-                .await?;
+        // A concurrent commit can retire the retrieval rows after authorization.
+        // Derive all neighbor ranges from the immutable version in one read,
+        // independent of the number or lifetime of the indexed chunks.
+        let versions: std::collections::BTreeSet<_> =
+            core.iter().map(|row| row.version_id).collect();
+        let layouts: BTreeMap<_, _> = futures::stream::iter(versions)
+            .map(|id| async move {
+                let version = self.version_record(id).await?;
+                let plan = chunk_markdown(&version.content);
+                Ok::<_, WikiError>((id, (version, plan)))
+            })
+            .buffered(8)
+            .try_collect()
+            .await?;
         let mut hits = Vec::with_capacity(core.len());
         for row in &core {
-            let (version, ranges) = &layouts[&row.version_id];
+            let (version, plan) = &layouts[&row.version_id];
             let pos = row.ordinal as usize;
             let mut hit = self.hit_from(row);
-            if pos < ranges.len() {
+            if pos < plan.drafts.len() {
                 let lo = pos.saturating_sub(expand);
-                let hi = (pos + expand).min(ranges.len() - 1);
-                let start = ranges[lo].0;
-                let end = ranges[hi].1;
-                if start <= end && end <= version.content.len() {
-                    hit.text = version.content[start..end].to_string();
-                    hit.citation.uri = citation_uri(
-                        &self.space_id,
-                        row.doc_id,
-                        row.version_id,
-                        start as u64,
-                        end as u64,
-                    );
-                    hit.citation.byte_range = (start as u64, end as u64);
-                    hit.citation.checksum =
-                        chunk_checksum(&version.checksum, start, end, &hit.text);
-                }
+                let hi = (pos + expand).min(plan.drafts.len() - 1);
+                let start = plan.drafts[lo].byte_start;
+                let end = plan.drafts[hi].byte_end;
+                hit.text = version.content[start..end].to_string();
+                hit.citation.uri = citation_uri(
+                    &self.space_id,
+                    row.doc_id,
+                    row.version_id,
+                    start as u64,
+                    end as u64,
+                );
+                hit.citation.byte_range = (start as u64, end as u64);
+                hit.citation.checksum = chunk_checksum(&version.checksum, start, end, &hit.text);
             }
             hits.push(hit);
         }

@@ -102,8 +102,9 @@ impl Space {
         // Validate under the DB extensions read lock instead of mutating &
         // re-serializing CBOR on every request; usage deltas accumulate in
         // memory and flush into DB extensions on `flush()` / `close()`.
-        let verified = self.db.extensions_with(|kvs| {
-            kvs.get(&token)
+        self.db.extensions_with(|kvs| {
+            let mut st = kvs
+                .get(&token)
                 .and_then(|v| v.clone().deserialized::<SpaceToken>().ok())
                 .filter(|st| {
                     st.expires_at.map(|exp| exp > now_ms).unwrap_or(true)
@@ -112,38 +113,31 @@ impl Space {
                         // carrying a write scope fails closed here (PRD §8.2).
                         && (st.labels.is_none() || scope == TokenScope::Read)
                 })
-        });
-        let Some(mut st) = verified else {
-            return Err("invalid space token".into());
-        };
-        let (delta, last_ms) = {
+                .ok_or("invalid space token")?;
+            // Read the stored counter and its delta in one snapshot. Always
+            // take the extensions lock before the usage lock, including on flush.
             let mut usage = self.token_usage.lock();
             let entry = usage.entry(token).or_insert((0, 0));
             entry.0 = entry.0.saturating_add(1);
             entry.1 = entry.1.max(now_ms);
-            *entry
-        };
-        st.usage = st.usage.saturating_add(delta);
-        st.updated_at = st.updated_at.max(last_ms);
-        Ok(st)
+            st.usage = st.usage.saturating_add(entry.0);
+            st.updated_at = st.updated_at.max(entry.1);
+            Ok(st)
+        })
     }
 
     /// Flushes accumulated in-memory space-token usage counters into the DB
     /// extensions so they persist across flushes and clean closes.
     pub(super) fn flush_token_usage(&self) {
-        let pending = std::mem::take(&mut *self.token_usage.lock());
-        for (token, (delta, last_ms)) in pending {
-            if delta == 0 {
-                continue;
-            }
-            let _ = self
-                .db
-                .set_extension_from_with::<_, SpaceToken>(token, |v| {
-                    let mut st = v?;
-                    st.usage = st.usage.saturating_add(delta);
-                    st.updated_at = st.updated_at.max(last_ms);
-                    Some(st)
-                });
+        let tokens: Vec<_> = self.token_usage.lock().keys().cloned().collect();
+        for token in tokens {
+            self.db.set_extension_with(token.clone(), |value| {
+                let (delta, last_ms) = self.token_usage.lock().remove(&token)?;
+                let mut st = value?.clone().deserialized::<SpaceToken>().ok()?;
+                st.usage = st.usage.saturating_add(delta);
+                st.updated_at = st.updated_at.max(last_ms);
+                Fv::serialized(&st.to_ref(), None).ok()
+            });
         }
     }
 
@@ -154,8 +148,9 @@ impl Space {
         if !token.starts_with("ST") {
             return Err("invalid space token".into());
         }
-        self.token_usage.lock().remove(token);
+        let _guard = self.token_lock.lock().await;
         let rt = self.db.remove_extension(token).await?;
+        self.token_usage.lock().remove(token);
         Ok(rt.is_some())
     }
 
@@ -167,6 +162,7 @@ impl Space {
         if name.is_empty() {
             return Err("invalid space token name".into());
         }
+        let _guard = self.token_lock.lock().await;
         let key = self.db.extensions_with(|kvs| {
             kvs.iter().find_map(|(k, v)| {
                 (k.starts_with("ST")
@@ -178,16 +174,17 @@ impl Space {
         });
         match key {
             Some(key) => {
+                let removed = self.db.remove_extension(&key).await?;
                 self.token_usage.lock().remove(&key);
-                Ok(self.db.remove_extension(&key).await?.is_some())
+                Ok(removed.is_some())
             }
             None => Ok(false),
         }
     }
 
     pub fn list_space_tokens(&self) -> Result<Vec<SpaceToken>, BoxError> {
-        let pending = self.token_usage.lock().clone();
         let tokens: Vec<SpaceToken> = self.db.extensions_with(|kvs| {
+            let pending = self.token_usage.lock();
             kvs.iter()
                 .filter_map(|(k, v)| {
                     if k.starts_with("ST")

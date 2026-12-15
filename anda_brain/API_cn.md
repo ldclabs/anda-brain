@@ -719,6 +719,7 @@ WikiDigest 默认关闭。开启后，commit、archive、restore 和 ACL 变化�
 
 ## 4.6 运行时接口（有身份的待办与后果）
 
+这些路由及相应的 MCP 工具需要 `autonomous` 功能，发布版二进制和 Docker 镜像均已启用。
 启动前配置 `BRAIN_RUNTIME_CONFIG`。完整合同、恢复及示例见 [RUNTIME_cn.md](RUNTIME_cn.md)
 和 [runtime.example.json](runtime.example.json)。公共/本地 Space 也必须提供真实凭据。
 
@@ -877,8 +878,9 @@ type LearningRuntimeStatus = {
 
 ### 交付与效用元数据
 
-结构化 Recall 新增可选 recall_receipt 元数据，answer/语义 packet 保持不变。普通或
-直接 agent 调用可通过 conversation ID 在可信 Rust API 查询收据。观察者在 outcomes
+启用 `autonomous` 时，结构化 Recall 可在答案或 packet 外附带 `recall_receipt`。
+预算 Recall 保留交付收据。自由文本 Recall 仅在 Space 配置运行时或动作绑定时保留收据。
+可信 Rust 宿主可用 conversation ID 查询已保留的收据，包括普通和直接 agent 调用。观察者在 outcomes
 的 utility 中可选择内联见证或既有原生见证引用，不放宽验签与独立权限检查。
 运行状态新增 utility 的开关、校准状态及恢复原因；模型没有设置分数或新增 MCP
 变更工具。详见 [UTILITY_RUNTIME_cn.md](UTILITY_RUNTIME_cn.md)。

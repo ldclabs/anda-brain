@@ -790,7 +790,9 @@ WikiDigest is disabled by default. When enabled, commit, archive, restore and AC
 
 ## 4.6 Runtime Endpoints (authenticated inbox and observations)
 
-Configure `BRAIN_RUNTIME_CONFIG` before startup. See [runtime setup, contracts,
+These routes and the corresponding MCP tools require the `autonomous` feature,
+included in release binaries and Docker. Configure `BRAIN_RUNTIME_CONFIG` before
+startup. See [runtime setup, contracts,
 recovery and examples](RUNTIME.md) and [runtime.example.json](runtime.example.json).
 These endpoints require real credentials even on public/local Spaces.
 
@@ -965,9 +967,10 @@ type LearningRuntimeStatus = {
 
 ### Delivery and utility metadata
 
-Structured Recall additionally returns optional `recall_receipt` transport metadata;
-the answer/semantic packet remains unchanged. Plain/direct-agent calls retain a
-receipt discoverable by their conversation ID through the trusted Rust API.
+With `autonomous`, structured Recall can include `recall_receipt` alongside the
+answer or packet. Budgeted Recall retains a receipt. Free-form Recall retains one
+only when the Space has runtime or action bindings. Trusted Rust hosts can look up
+retained receipts by conversation ID, including for plain and direct-agent calls.
 Outcome observers can provide exactly one inline witness or prior native witness
 reference in `utility`; this never relaxes signed observer authentication. Runtime
 status additionally reports `utility` switches, calibration state and recovery

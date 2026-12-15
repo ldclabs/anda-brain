@@ -8,12 +8,13 @@ Assertion confidence、BELIEF、Skill standing 和执行权限不因 utility 改
 
 ## 交付收据
 
-每个 Space 均安装图外交付收据。预算 Recall 保留精确 packet 摘要、交付条目摘要、
+启用 `autonomous` 时，每个 Space 均安装图外交付收据。预算 Recall 保留精确 packet 摘要、交付条目摘要、
 真实引用/版本、内容 pins、coverage、basis 和生效预算；不声明语义完整或执行许可。
-收据写入由运行时持有并读回，Recall 不修改认知图。
+运行时负责收据写入，写入报错时读回并核对字节。Recall 不修改认知图。
 
 结构化 Recall 返回可选 `recall_receipt:{id,digest,scope}` 句柄；普通/直接 agent 调用仍返回 conversation，可信宿主
-用 `Space::recall_receipts().for_conversation(id)` 查询。旧自然语言答案记录真实检索轨迹，但标为 legacy_trace_only，不能靠
+用 `Space::recall_receipts().for_conversation(id)` 查询。自由文本答案仅在 Space 配置运行时或动作绑定时保留收据。
+这类收据记录真实检索轨迹，标为 `legacy_trace_only`，不能靠
 自由文本证明完整交付，因此不进入自动贡献归因。空或预算不足的 packet 同样不
 具备归因资格，收据元数据不会形成额外的记忆内容通道。
 收据的 space_instance 标识交付账本，OutcomeInput 仍须使用实际 action/learning

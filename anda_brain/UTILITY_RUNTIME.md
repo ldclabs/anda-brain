@@ -9,17 +9,19 @@ Assertion confidence, BELIEF, Skill standing and execution authority are unchang
 
 ## Delivery receipts
 
-Every configured Space installs an off-graph `RecallReceipts` store. Bounded Recall
+With `autonomous`, each Space installs an off-graph `RecallReceipts` store. Bounded Recall
 retains the exact packet digest, delivered item digests, actual native references
 and versions, semantic content pins, coverage, native basis and effective budget.
 The receipt always retains `semantic_complete:false` and `action_ready:false`.
-Receipt writes are owned and read back; Recall does not mutate the cognitive graph.
+The host owns receipt writes and checks stored bytes if a write returns an error.
+Recall does not mutate the cognitive graph.
 
 Structured Recall returns an optional `recall_receipt:{id,digest,scope}` handle.
 Plain/direct agent calls retain the normal `conversation` identifier;
 trusted hosts resolve its handle through
-`Space::recall_receipts().for_conversation(id)`. A natural-language legacy answer
-has `delivery:"legacy_trace_only"`: actual retrieved versions remain diagnostic,
+`Space::recall_receipts().for_conversation(id)`. Free-form answers retain a receipt
+only when the Space has runtime or action bindings. With
+`delivery:"legacy_trace_only"`, actual retrieved versions remain diagnostic,
 but prose cannot prove which complete items were delivered. Such receipts are not
 eligible for automatic contribution credit. A null/insufficient packet also cannot
 authorize attribution. No packet content is added through receipt metadata.

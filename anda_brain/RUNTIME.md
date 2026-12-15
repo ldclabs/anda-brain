@@ -249,8 +249,8 @@ or a production adapter's correctness.
 The reserved prefix is `__brain_runtime__/v1/shards/{shard}/`. It contains a CAS
 root, stable numeric index slots, versioned registrations, partial scan checkpoints
 and bounded retry records. Slots avoid relying on ObjectStore listing order. An
-interrupted allocation can leave an empty slot; no native work can arm until its
-registration and index have both been read back. A registration binds the external
+interrupted allocation can leave an empty slot. Arming requires storage confirmation
+for both the registration and its index. A registration binds the external
 Brain Space ID to the immutable native instance and pins, with an explicit mapping
 to the retained Nexus attention scope. Native KIP operations use `DEFAULT_SPACE`;
 its name is not confused with the external Brain Space ID. Scope, shard, format

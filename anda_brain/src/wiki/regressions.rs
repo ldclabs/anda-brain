@@ -7,6 +7,7 @@ struct ReadGate {
     inner: object_store::memory::InMemory,
     armed: std::sync::atomic::AtomicBool,
     armed_write: std::sync::atomic::AtomicBool,
+    armed_chunk_read: std::sync::atomic::AtomicBool,
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
 }
@@ -47,8 +48,10 @@ impl object_store::ObjectStore for ReadGate {
         options: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
         let result = self.inner.get_opts(path, options).await?;
-        if path.as_ref().contains("/wiki_docs/data/")
-            && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst)
+        use std::sync::atomic::Ordering;
+        if (path.as_ref().contains("/wiki_docs/data/") && self.armed.swap(false, Ordering::SeqCst))
+            || (path.as_ref().contains("/wiki_chunks/data/")
+                && self.armed_chunk_read.swap(false, Ordering::SeqCst))
         {
             self.entered.notify_one();
             self.release.notified().await;
@@ -81,6 +84,43 @@ impl object_store::ObjectStore for ReadGate {
     ) -> object_store::Result<()> {
         self.inner.copy_opts(from, to, options).await
     }
+}
+
+#[tokio::test]
+async fn chunk_activation_drains_other_updates_on_error() {
+    let store = Arc::new(ReadGate::default());
+    let mut config = crate::testkit::db_config("wiki_activation");
+    config.storage.cache_max_capacity = 0;
+    let db = Arc::new(AndaDB::create(store.clone(), config).await.unwrap());
+    let wiki = WikiService::connect("wiki_activation".into(), db)
+        .await
+        .unwrap();
+    let committed = wiki
+        .commit("a".into(), commit_input("Guide", "Guide text"), 1000)
+        .await
+        .unwrap();
+    let id = wiki.all_chunk_ids_of(committed.doc.id).await.unwrap()[0];
+    wiki.set_chunks_current(committed.doc.id, committed.version.id, false)
+        .await
+        .unwrap();
+    store
+        .armed_chunk_read
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    // The missing id fails immediately while the first update awaits storage.
+    let ids = [id, u64::MAX];
+    let mut activation = std::pin::pin!(wiki.activate_chunks(&ids));
+    assert!(futures::poll!(&mut activation).is_pending());
+    store.release.notify_one();
+    assert!(activation.await.is_err());
+    assert!(!wiki.chunks.is_poisoned());
+    assert_eq!(
+        wiki.chunks
+            .get_as::<WikiChunkRecord>(id)
+            .await
+            .unwrap()
+            .current,
+        1
+    );
 }
 
 #[tokio::test]

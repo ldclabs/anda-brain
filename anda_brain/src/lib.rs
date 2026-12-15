@@ -17,7 +17,7 @@ macro_rules! profile {
 }
 
 /// The Cognitive Memory Profile prefix every Profile symbol lives under.
-#[cfg(any(test, feature = "autonomous"))]
+#[cfg(any(test, feature = "autonomous", feature = "experiments"))]
 pub(crate) const PROFILE: &str = profile!();
 
 /// Polls `future` behind a type-erased box, as an inlining barrier.

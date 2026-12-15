@@ -239,24 +239,17 @@ impl WikiService {
 
         // 4) Activate retrieval rows concurrently. Reads authorize against the
         //    published document version, so superseded rows never grant visibility.
-        use futures::{StreamExt, TryStreamExt};
-        futures::stream::iter(chunk_ids.iter().copied())
-            .map(|id| {
-                self.chunks
-                    .update(id, BTreeMap::from([("current".to_string(), Fv::U64(1))]))
-            })
-            .buffer_unordered(8)
-            .try_collect::<Vec<_>>()
-            .await?;
+        self.activate_chunks(&chunk_ids).await?;
 
         // 5) Remove the superseded chunk set concurrently.
         if !created {
             let old_ids = self.chunk_ids_of(doc_id, prev_version).await?;
-            futures::stream::iter(old_ids)
-                .map(|id| self.chunks.remove(id))
-                .buffer_unordered(8)
-                .try_collect::<Vec<_>>()
-                .await?;
+            for batch in old_ids.chunks(8) {
+                let removals = batch.iter().map(|&id| self.chunks.remove(id));
+                for result in futures::future::join_all(removals).await {
+                    result?;
+                }
+            }
         }
 
         // 6) Audit event.
@@ -725,6 +718,21 @@ impl WikiService {
             }
         }
         Ok(format!("{base}-{now_ms}"))
+    }
+
+    // Drain each batch before returning its first error. Dropping another
+    // in-flight update or removal poisons the shared AndaDB collection.
+    pub(super) async fn activate_chunks(&self, ids: &[u64]) -> Result<(), WikiError> {
+        for batch in ids.chunks(8) {
+            let updates = batch.iter().map(|&id| {
+                self.chunks
+                    .update(id, BTreeMap::from([("current".to_string(), Fv::U64(1))]))
+            });
+            for result in futures::future::join_all(updates).await {
+                result?;
+            }
+        }
+        Ok(())
     }
 
     pub(super) async fn set_chunks_current(

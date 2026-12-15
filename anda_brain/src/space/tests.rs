@@ -758,6 +758,60 @@ async fn space_metadata_tier_byok_and_tokens_roundtrip() {
 }
 
 #[tokio::test]
+async fn token_usage_stays_consistent_during_flush_and_after_eviction() {
+    let app = test_app_state("token_flush");
+    let space = create_loaded_space(&app, "token_flush").await;
+    let token = "STflush";
+    space
+        .add_space_token(
+            token.into(),
+            AddSpaceTokenInput {
+                scope: TokenScope::Read,
+                name: "reader".into(),
+                expires_at: None,
+                labels: None,
+            },
+            1,
+        )
+        .await
+        .unwrap();
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            for _ in 0..500 {
+                space.flush_token_usage();
+                std::thread::yield_now();
+            }
+        });
+        for n in 1..=500 {
+            let verified = space
+                .verify_space_token(token.into(), TokenScope::Read, n)
+                .unwrap();
+            assert_eq!(verified.usage, n);
+            assert_eq!(space.list_space_tokens().unwrap()[0].usage, n);
+        }
+    });
+    space.flush().await.unwrap();
+    assert_eq!(
+        space
+            .db
+            .get_extension_as::<SpaceToken>(token)
+            .unwrap()
+            .usage,
+        500
+    );
+    space
+        .verify_space_token(token.into(), TokenScope::Read, 501)
+        .unwrap();
+    drop(space);
+    app.flush_and_evict_once(u64::MAX, 1).await;
+    assert!(app.spaces.read().await.is_empty());
+    let reopened = app.load_space("token_flush", false).await.unwrap();
+    let listed = reopened.list_space_tokens().unwrap();
+    assert_eq!((listed[0].usage, listed[0].updated_at), (501, 501));
+    reopened.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn labeled_space_tokens_are_read_only_wiki_viewers() {
     let app = test_app_state("labeled_tokens");
     let space = create_loaded_space(&app, "labeled_tokens").await;
