@@ -114,16 +114,12 @@ pub(crate) struct MemoryInterface {
 }
 
 impl MemoryInterface {
-    pub fn new(db: &anda_db::database::AndaDB) -> Arc<Self> {
+    pub fn new(db: &anda_db::database::AndaDB, tasks: crate::runtime::DurableTasks) -> Arc<Self> {
         Arc::new(Self {
             journal: crate::journal::Journal::new(db.object_store(), JOURNAL_PREFIX.into()),
             gate: tokio::sync::Mutex::new(()),
-            tasks: Default::default(),
+            tasks,
         })
-    }
-
-    pub fn is_busy(&self) -> bool {
-        self.tasks.is_busy()
     }
 }
 

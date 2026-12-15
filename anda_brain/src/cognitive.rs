@@ -45,6 +45,7 @@ pub(crate) struct RuntimeArgs {
 #[derive(Clone)]
 pub(crate) struct MemoryRuntimeTool {
     memory: Arc<MemoryManagement>,
+    #[cfg(feature = "autonomous")]
     attention: Arc<crate::attention::AttentionRuntime>,
     product_control: Option<Arc<crate::product::control::Control>>,
 }
@@ -54,10 +55,11 @@ impl MemoryRuntimeTool {
 
     pub fn new(
         memory: Arc<MemoryManagement>,
-        attention: Arc<crate::attention::AttentionRuntime>,
+        #[cfg(feature = "autonomous")] attention: Arc<crate::attention::AttentionRuntime>,
     ) -> Self {
         Self {
             memory,
+            #[cfg(feature = "autonomous")]
             attention,
             product_control: None,
         }
@@ -76,11 +78,22 @@ impl MemoryRuntimeTool {
             return Ok(json!({"syntax": anda_kip::KIP_SYNTAX}));
         }
         if args.operation == "status" {
-            return tokio::time::timeout(
-                crate::agents::READONLY_KIP_TIMEOUT,
-                self.attention.runtime_status(),
-            )
-            .await?;
+            #[cfg(feature = "autonomous")]
+            {
+                return tokio::time::timeout(
+                    crate::agents::READONLY_KIP_TIMEOUT,
+                    self.attention.runtime_status(),
+                )
+                .await?;
+            }
+            #[cfg(not(feature = "autonomous"))]
+            {
+                return Ok(json!({
+                    "semantic_attention": {"configured": false, "reason": "autonomous_runtime_disabled"},
+                    "structured_attention": {"supported": false, "enabled": false, "registered": false},
+                    "actions": {"supported": false, "configured": false, "enabled": false, "blocked_reason": "autonomous_runtime_disabled"},
+                }));
+            }
         }
         if args.operation == "content_digest" {
             let content = args.content.ok_or("content is required")?;
@@ -101,14 +114,22 @@ impl MemoryRuntimeTool {
         let session = nexus.system_session();
         let operation = async {
             match args.operation.as_str() {
-                "arm_watch" => self
-                    .attention
-                    .arm_watch(target.clone(), expected)
-                    .await
-                    .map_err(|e| match e.downcast::<anda_kip::KipError>() {
-                        Ok(e) => *e,
-                        Err(e) => anda_kip::KipError::internal_error(e.to_string()),
-                    }),
+                "arm_watch" => {
+                    #[cfg(feature = "autonomous")]
+                    {
+                        self.attention
+                            .arm_watch(target.clone(), expected)
+                            .await
+                            .map_err(|e| match e.downcast::<anda_kip::KipError>() {
+                                Ok(e) => *e,
+                                Err(e) => anda_kip::KipError::internal_error(e.to_string()),
+                            })
+                    }
+                    #[cfg(not(feature = "autonomous"))]
+                    {
+                        session.arm_watch(DEFAULT_SPACE, &target, expected).await
+                    }
+                }
                 "lease_task" => {
                     session
                         .lease_task(

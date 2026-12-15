@@ -35,12 +35,14 @@ use crate::{
 };
 use std::sync::Arc;
 mod memory_interface;
+#[cfg(feature = "autonomous")]
 mod runtime;
 pub use memory_interface::{
     get_memory_plan, get_memory_receipt, get_memory_source, post_memory, post_memory_source,
 };
-#[cfg(feature = "mcp")]
+#[cfg(all(feature = "mcp", feature = "autonomous"))]
 pub(crate) use runtime::runtime_error;
+#[cfg(feature = "autonomous")]
 pub use runtime::{get_attention, get_runtime_status, post_attention_response, post_outcome};
 
 const SKILL_MARKDOWN: &str = include_str!("../SKILL.md");
@@ -1347,10 +1349,9 @@ mod tests {
             TokenScope, UpdateSpaceInput,
         },
     };
-    use anda_core::{AgentOutput, BoxError, BoxPinFut, CompletionRequest, Message, Principal};
+    use anda_core::{Message, Principal};
     use anda_engine::{
         memory::{Conversation, ConversationRef, ConversationStatus},
-        model::CompletionFeaturesDyn,
         unix_ms,
     };
     use axum::{
@@ -1363,26 +1364,11 @@ mod tests {
     use serde::Serialize;
     use serde_json::{Value, json};
 
-    #[derive(Debug)]
-    struct FinalCompleter;
-
-    impl CompletionFeaturesDyn for FinalCompleter {
-        fn model_name(&self) -> String {
-            "handler-test-model".to_string()
-        }
-
-        fn completion(&self, req: CompletionRequest) -> BoxPinFut<Result<AgentOutput, BoxError>> {
-            Box::pin(async move {
-                Ok(AgentOutput {
-                    content: "handler done".to_string(),
-                    chat_history: vec![Message {
-                        role: "assistant".to_string(),
-                        content: vec![format!("handler processed: {}", req.prompt).into()],
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                })
-            })
+    fn final_completer() -> crate::testkit::StaticCompleter {
+        crate::testkit::StaticCompleter {
+            model: "handler-test-model",
+            content: "handler done",
+            history_prefix: Some("handler processed"),
         }
     }
 
@@ -1412,7 +1398,7 @@ mod tests {
     ) -> AppState {
         app_state_core(
             name,
-            models_with_completer(FinalCompleter),
+            models_with_completer(final_completer()),
             pubkeys,
             "test-version",
             sharding,

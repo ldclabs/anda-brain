@@ -5,7 +5,6 @@ use anda_cognitive_nexus::{
     nexus::{DEFAULT_SPACE, Session},
 };
 use futures::FutureExt;
-use object_store::PutMode;
 use std::sync::{
     Arc, Weak,
     atomic::{AtomicBool, Ordering},
@@ -71,12 +70,30 @@ pub struct TrustRuntime {
     pub(super) space: parking_lot::RwLock<Option<Weak<crate::space::Space>>>,
 }
 impl TrustRuntime {
+    #[cfg(test)]
     pub(crate) fn new(
         nexus: Arc<CognitiveNexus>,
         store: Arc<dyn object_store::ObjectStore>,
         receipts: Arc<crate::recall_receipt::RecallReceipts>,
         config: Option<TrustConfig>,
         automatic: bool,
+    ) -> Arc<Self> {
+        Self::new_with_tasks(
+            nexus,
+            store,
+            receipts,
+            config,
+            automatic,
+            Default::default(),
+        )
+    }
+    pub(crate) fn new_with_tasks(
+        nexus: Arc<CognitiveNexus>,
+        store: Arc<dyn object_store::ObjectStore>,
+        receipts: Arc<crate::recall_receipt::RecallReceipts>,
+        config: Option<TrustConfig>,
+        automatic: bool,
+        tasks: crate::runtime::DurableTasks,
     ) -> Arc<Self> {
         Arc::new(Self {
             nexus,
@@ -92,20 +109,18 @@ impl TrustRuntime {
             config,
             automatic,
             gate: Mutex::new(()),
-            tasks: Default::default(),
+            tasks,
             running: AtomicBool::new(false),
             last_error: Default::default(),
             space: Default::default(),
         })
     }
-    pub(crate) fn bind_space(&self, space: Weak<crate::space::Space>) {
-        *self.space.write() = Some(space);
-    }
-    pub(crate) fn is_busy(&self) -> bool {
-        self.tasks.is_busy()
-    }
+    #[cfg(test)]
     pub(crate) async fn shutdown(&self) {
         self.tasks.shutdown().await;
+    }
+    pub(crate) fn bind_space(&self, space: Weak<crate::space::Space>) {
+        *self.space.write() = Some(space);
     }
     pub(super) fn cfg(&self) -> Result<&TrustConfig, BoxError> {
         let c = self.config.as_ref().ok_or("trust is not configured")?;
@@ -160,14 +175,7 @@ impl TrustRuntime {
         key: &str,
         value: &T,
     ) -> Result<(), BoxError> {
-        let old = self.journal.read::<T>(key).await?;
-        self.journal
-            .put(
-                key,
-                value,
-                old.map_or(PutMode::Create, |v| PutMode::Update(v.version)),
-            )
-            .await
+        self.journal.upsert(key, value).await
     }
     pub(super) async fn catalog(&self) -> Result<Catalog, BoxError> {
         let mut c = self
@@ -247,7 +255,7 @@ impl TrustRuntime {
                 && governor_authorized,
             calibrated: c.calibrated(),
             governor_authorized,
-            running: self.is_busy(),
+            running: self.running.load(Ordering::SeqCst),
             reason: self.last_error.read().clone().or_else(|| {
                 if !c.calibrated() {
                     Some("trust_proposals_only_without_calibration".into())

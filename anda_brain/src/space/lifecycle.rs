@@ -11,8 +11,11 @@ impl AppState {
         let idle_timeout_ms: u64 = 9 * 60 * 1000;
 
         let attention_loop = async {
-            let mut attention_tick =
-                tokio::time::interval(Duration::from_millis(self.attention_policy.tick_ms));
+            #[cfg(feature = "autonomous")]
+            let tick_ms = self.attention_policy.tick_ms;
+            #[cfg(not(feature = "autonomous"))]
+            let tick_ms = 5_000;
+            let mut attention_tick = tokio::time::interval(Duration::from_millis(tick_ms));
             attention_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
@@ -20,6 +23,7 @@ impl AppState {
                     _ = cancel_token.cancelled() => return,
                     _ = attention_tick.tick() => {
                         self.retry_closing_evictions(unix_ms(), idle_timeout_ms).await;
+                        #[cfg(feature = "autonomous")]
                         if let Err(err) = self.attention_tick().await {
                             log::error!(target: "brain", "attention scheduling failed: {err}");
                         }
@@ -45,6 +49,7 @@ impl AppState {
 
         tokio::join!(attention_loop, flush_loop);
 
+        #[cfg(feature = "autonomous")]
         self.attention_directory.tasks.shutdown().await;
         // Close all spaces concurrently so shutdown stays fast even with many
         // loaded spaces.
@@ -204,23 +209,13 @@ impl Space {
         self.tasks.cancel();
         self.engine.cancel();
         self.model_cancel.cancel();
-        // Forget may itself use the product/native task owners. Drain its
-        // admitted work before closing those owners or the database.
-        self.memory_interface.tasks.shutdown().await;
-        self.product_control.tasks.shutdown().await;
-        if let Some(runtime) = &self.memory_runtime {
-            runtime.shutdown().await;
-        }
+        // Cancel background LLM/maintenance work first, shut down learning's
+        // external executors, then drain the single shared durable-write owner
+        // so every admitted host commit finishes before recovery and DB close.
+        self.tasks.shutdown().await;
         #[cfg(feature = "learning")]
         self.learning.shutdown().await;
-        self.trust.shutdown().await;
-        self.attention.shutdown().await;
-        self.recall_receipts.shutdown().await;
-        self.utility.shutdown().await;
-        self.tasks.shutdown().await;
         self.native_tasks.shutdown().await;
-        #[cfg(feature = "wiki")]
-        self.wiki.shutdown().await;
 
         // A hard stop is needed for an unresponsive provider, but it may also
         // drop a KIP/document write after its durable PUT. Treat that as a
@@ -398,10 +393,12 @@ impl Space {
         clock: Arc<crate::runtime::BusinessClock>,
         automatic: bool,
         prompts: crate::agents::prompts::AgentPrompts,
-        attention_directory: Arc<crate::attention::Directory>,
-        attention_policy: crate::attention::AttentionPolicy,
-        action_bindings: Option<Arc<crate::action::ActionBindings>>,
-        memory_runtime_bindings: Option<Arc<crate::runtime_api::SpaceRuntimeBindings>>,
+        #[cfg(feature = "autonomous")] attention_directory: Arc<crate::attention::Directory>,
+        #[cfg(feature = "autonomous")] attention_policy: crate::attention::AttentionPolicy,
+        #[cfg(feature = "autonomous")] action_bindings: Option<Arc<crate::action::ActionBindings>>,
+        #[cfg(feature = "autonomous")] memory_runtime_bindings: Option<
+            Arc<crate::runtime_api::SpaceRuntimeBindings>,
+        >,
     ) -> Result<Arc<Self>, BoxError> {
         let id = db_config.name.clone();
         let db = Arc::new(AndaDB::open(object_store.clone(), db_config).await?);
@@ -460,19 +457,13 @@ impl Space {
         // the binding truthfully (Spec §67.4, MI §2).
         nexus.set_host_capabilities(crate::memory_interface::host_capabilities(&id))?;
         let memory = Arc::new(MemoryManagement::connect(db.clone(), Arc::new(nexus)).await?);
-        let memory_interface = crate::memory_interface::MemoryInterface::new(&db);
-        let legacy_receipts_enabled =
-            memory_runtime_bindings.is_some() || action_bindings.is_some();
-        let (recall_receipts, recall_store, maintenance_store, product_control, ledger) = tokio::try_join!(
-            crate::recall_receipt::RecallReceipts::connect(
-                &id,
-                &db,
-                attention_directory.clone(),
-                legacy_receipts_enabled,
-            ),
+        let native_tasks = crate::runtime::DurableTasks::default();
+        let memory_interface =
+            crate::memory_interface::MemoryInterface::new(&db, native_tasks.clone());
+        let (recall_store, maintenance_store, product_control, ledger) = tokio::try_join!(
             Conversations::connect(db.clone(), "recall".to_string()),
             Conversations::connect(db.clone(), "maintenance".to_string()),
-            crate::product::control::Control::connect(db.clone()),
+            crate::product::control::Control::connect(db.clone(), native_tasks.clone()),
             async {
                 UsageLedger::connect(&db)
                     .await
@@ -480,37 +471,54 @@ impl Space {
                     .map_err(BoxError::from)
             },
         )?;
-        let action_bindings = match &memory_runtime_bindings {
-            Some(cfg) => {
-                if let Some(inbox) = &cfg.inbox {
-                    Some(Arc::new(
-                        inbox.bind(memory.nexus(), attention_directory.clone())?,
-                    ))
-                } else if let Some(actions) = &cfg.actions {
-                    Some(Arc::new(actions.clone()))
-                } else {
-                    action_bindings
+        #[cfg(feature = "autonomous")]
+        let (recall_receipts, attention) = {
+            let legacy_receipts_enabled =
+                memory_runtime_bindings.is_some() || action_bindings.is_some();
+            let recall_receipts = crate::recall_receipt::RecallReceipts::connect(
+                &id,
+                &db,
+                attention_directory.clone(),
+                native_tasks.clone(),
+                legacy_receipts_enabled,
+            )
+            .await?;
+            let action_bindings = match &memory_runtime_bindings {
+                Some(cfg) => {
+                    if let Some(inbox) = &cfg.inbox {
+                        Some(Arc::new(
+                            inbox.bind(memory.nexus(), attention_directory.clone())?,
+                        ))
+                    } else if let Some(actions) = &cfg.actions {
+                        Some(Arc::new(actions.clone()))
+                    } else {
+                        action_bindings
+                    }
                 }
+                None => action_bindings,
+            };
+            let attention = crate::attention::AttentionRuntime::new(
+                id.clone(),
+                db.clone(),
+                memory.nexus(),
+                attention_directory.clone(),
+                attention_policy,
+                automatic,
+                native_tasks.clone(),
+                action_bindings,
+                memory_runtime_bindings
+                    .as_ref()
+                    .and_then(|c| c.semantic.clone()),
+            );
+            if let Some(actions) = attention.actions() {
+                actions.bind_receipts(recall_receipts.clone());
             }
-            None => action_bindings,
+            (recall_receipts, attention)
         };
-        let attention = crate::attention::AttentionRuntime::new(
-            id.clone(),
-            db.clone(),
-            memory.nexus(),
-            attention_directory.clone(),
-            attention_policy,
-            automatic,
-            action_bindings,
-            memory_runtime_bindings
-                .as_ref()
-                .and_then(|c| c.semantic.clone()),
-        );
-        if let Some(actions) = attention.actions() {
-            actions.bind_receipts(recall_receipts.clone());
-        }
         #[cfg(feature = "wiki")]
-        let wiki = Arc::new(WikiService::connect(id.clone(), db.clone()).await?);
+        let wiki = Arc::new(
+            WikiService::connect_with_tasks(id.clone(), db.clone(), native_tasks.clone()).await?,
+        );
 
         // create a new models instance for each space to allow per-space customization in the future (e.g., different model providers or credentials)
         let model_cancel = CancellationToken::new();
@@ -556,65 +564,73 @@ impl Space {
         let learning_bindings = memory_runtime_bindings
             .as_ref()
             .and_then(|r| r.learning.clone());
-        let trust_config = memory_runtime_bindings
-            .as_ref()
-            .and_then(|r| r.trust.clone());
-        let utility_config = memory_runtime_bindings
-            .as_ref()
-            .and_then(|r| r.utility.clone());
-        let memory_runtime = if let Some(bindings) = memory_runtime_bindings {
-            Some(
-                crate::runtime_api::MemoryRuntime::connect(
-                    memory.nexus(),
-                    db.clone(),
-                    attention_directory,
-                    attention.clone(),
-                    bindings,
-                    automatic,
-                    #[cfg(feature = "learning")]
-                    Some(Arc::downgrade(&learning)),
+        #[cfg(feature = "autonomous")]
+        let (memory_runtime, trust, utility) = {
+            let trust_config = memory_runtime_bindings
+                .as_ref()
+                .and_then(|r| r.trust.clone());
+            let utility_config = memory_runtime_bindings
+                .as_ref()
+                .and_then(|r| r.utility.clone());
+            let memory_runtime = if let Some(bindings) = memory_runtime_bindings {
+                Some(
+                    crate::runtime_api::MemoryRuntime::connect(
+                        memory.nexus(),
+                        db.clone(),
+                        attention_directory,
+                        attention.clone(),
+                        bindings,
+                        automatic,
+                        native_tasks.clone(),
+                        #[cfg(feature = "learning")]
+                        Some(Arc::downgrade(&learning)),
+                    )
+                    .await?,
                 )
-                .await?,
-            )
-        } else {
-            None
-        };
-        #[cfg(feature = "learning")]
-        if let Some(bindings) = learning_bindings {
-            learning
-                .install_bindings(
-                    anda_cognitive_nexus::governance::AuthContext::system(),
-                    bindings,
-                )
-                .await?;
-        }
-        let trust = crate::consequence::trust::TrustRuntime::new(
-            memory.nexus(),
-            object_store.clone(),
-            recall_receipts.clone(),
-            trust_config,
-            automatic,
-        );
-        if let Some(runtime) = &memory_runtime {
-            runtime.bind_trust(Arc::downgrade(&trust));
-        }
-        let utility = crate::consequence::utility::UtilityRuntime::new(
-            memory.nexus(),
-            object_store.clone(),
-            recall_receipts.clone(),
-            utility_config,
-            automatic,
+            } else {
+                None
+            };
             #[cfg(feature = "learning")]
-            Some(Arc::downgrade(&learning)),
-        );
-        if let Some(runtime) = &memory_runtime {
-            runtime.bind_utility(Arc::downgrade(&utility));
-            utility.bind_consequences(Arc::downgrade(&runtime.consequences()));
-        }
+            if let Some(bindings) = learning_bindings {
+                learning
+                    .install_bindings(
+                        anda_cognitive_nexus::governance::AuthContext::system(),
+                        bindings,
+                    )
+                    .await?;
+            }
+            let trust = crate::consequence::trust::TrustRuntime::new_with_tasks(
+                memory.nexus(),
+                object_store.clone(),
+                recall_receipts.clone(),
+                trust_config,
+                automatic,
+                native_tasks.clone(),
+            );
+            if let Some(runtime) = &memory_runtime {
+                runtime.bind_trust(Arc::downgrade(&trust));
+            }
+            let utility = crate::consequence::utility::UtilityRuntime::new_with_tasks(
+                memory.nexus(),
+                object_store.clone(),
+                recall_receipts.clone(),
+                utility_config,
+                automatic,
+                native_tasks.clone(),
+                #[cfg(feature = "learning")]
+                Some(Arc::downgrade(&learning)),
+            );
+            if let Some(runtime) = &memory_runtime {
+                runtime.bind_utility(Arc::downgrade(&utility));
+                utility.bind_consequences(Arc::downgrade(&runtime.consequences()));
+            }
+            (memory_runtime, trust, utility)
+        };
         let memory_r = TimedMemoryReadonly::new(memory.clone())
             .with_product_control(product_control.clone())
-            .with_clock(clock.clone())
-            .with_attention(attention.clone());
+            .with_clock(clock.clone());
+        #[cfg(feature = "autonomous")]
+        let memory_r = memory_r.with_attention(attention.clone());
         let tasks = crate::runtime::RuntimeTasks::default();
         let memory_tool = MemoryTool::new(memory.clone());
         let note_tool = crate::product::control::ControlledNotes::new(product_control.clone());
@@ -635,25 +651,26 @@ impl Space {
                 .with_tasks(tasks.clone())
                 .with_primer_cache(primer_cache.clone()),
         );
-        let recall = Arc::new(
-            RecallAgent::new(
-                memory.clone(),
-                recall_store,
-                recall_conversations,
-                hooks.clone(),
-                65535,
-                {
-                    let db = db.clone();
-                    Arc::new(move || memory_policy_of(&db))
-                },
-            )
-            .with_product_control(product_control.clone())
-            .with_prompt(prompts.prompt(crate::agents::prompts::PromptTarget::Recall))
+        let recall_agent = RecallAgent::new(
+            memory.clone(),
+            recall_store,
+            recall_conversations,
+            hooks.clone(),
+            65535,
+            {
+                let db = db.clone();
+                Arc::new(move || memory_policy_of(&db))
+            },
+        )
+        .with_product_control(product_control.clone())
+        .with_prompt(prompts.prompt(crate::agents::prompts::PromptTarget::Recall))
+        .with_clock(clock.clone())
+        .with_primer_cache(primer_cache.clone());
+        #[cfg(feature = "autonomous")]
+        let recall_agent = recall_agent
             .with_receipts(recall_receipts.clone())
-            .with_utility(Arc::downgrade(&utility))
-            .with_clock(clock.clone())
-            .with_primer_cache(primer_cache.clone()),
-        );
+            .with_utility(Arc::downgrade(&utility));
+        let recall = Arc::new(recall_agent);
         let maintenance = Arc::new(
             MaintenanceAgent::new(
                 memory.clone(),
@@ -697,8 +714,12 @@ impl Space {
             .register_tool(Arc::new(declare_tool))?
             .register_tool(Arc::new(crate::kip_reference::KipReferenceTool))?
             .register_tool(Arc::new(
-                crate::cognitive::MemoryRuntimeTool::new(memory.clone(), attention.clone())
-                    .with_product_control(product_control.clone()),
+                crate::cognitive::MemoryRuntimeTool::new(
+                    memory.clone(),
+                    #[cfg(feature = "autonomous")]
+                    attention.clone(),
+                )
+                .with_product_control(product_control.clone()),
             ))?;
         #[allow(unused_mut)]
         let mut exported_tools = vec![MemoryTool::NAME.to_string()];
@@ -751,9 +772,12 @@ impl Space {
             recall,
             maintenance,
             ledger,
+            #[cfg(feature = "autonomous")]
             recall_receipts,
             memory_interface,
+            #[cfg(feature = "autonomous")]
             utility,
+            #[cfg(feature = "autonomous")]
             trust,
             miss_cache,
             settlement_lock: tokio::sync::Mutex::new(()),
@@ -774,8 +798,10 @@ impl Space {
             automatic,
             clock,
             tasks,
-            native_tasks: Default::default(),
+            native_tasks,
+            #[cfg(feature = "autonomous")]
             attention,
+            #[cfg(feature = "autonomous")]
             memory_runtime,
             product_control,
             recovery_started: AtomicBool::new(false),
@@ -786,6 +812,7 @@ impl Space {
         });
         this.recover_product_change().await?;
         hooks.bind_space(Arc::downgrade(&this));
+        #[cfg(feature = "autonomous")]
         this.trust.bind_space(Arc::downgrade(&this));
         let weak = Arc::downgrade(&this);
         this.tasks.set_cancel_hook(Arc::new(move || {

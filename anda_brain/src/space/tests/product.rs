@@ -316,9 +316,12 @@ async fn stale_model_tools_cannot_publish_symbols_or_lease_tasks() {
         .unwrap();
     assert!(error.to_string().contains("memory changed"), "{error}");
 
-    let runtime =
-        crate::cognitive::MemoryRuntimeTool::new(space.memory.clone(), space.attention.clone())
-            .with_product_control(space.product_control.clone());
+    let runtime = crate::cognitive::MemoryRuntimeTool::new(
+        space.memory.clone(),
+        #[cfg(feature = "autonomous")]
+        space.attention.clone(),
+    )
+    .with_product_control(space.product_control.clone());
     let error = runtime
         .call(
             ctx.child_base(crate::cognitive::MemoryRuntimeTool::NAME)

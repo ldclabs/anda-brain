@@ -89,6 +89,7 @@ impl AttentionRuntime {
         directory: Arc<Directory>,
         policy: AttentionPolicy,
         automatic: bool,
+        tasks: crate::runtime::DurableTasks,
         bindings: Option<Arc<crate::action::ActionBindings>>,
         semantic: Option<super::semantic::SemanticBindings>,
     ) -> Arc<Self> {
@@ -98,6 +99,7 @@ impl AttentionRuntime {
                 directory.clone(),
                 b,
                 automatic,
+                tasks.clone(),
                 semantic
                     .as_ref()
                     .map(|s| s.config.pin().expect("validated semantic config")),
@@ -105,7 +107,12 @@ impl AttentionRuntime {
         });
         Arc::new_cyclic(|owner| Self {
             semantic: semantic.map(|b| {
-                super::semantic::SemanticRuntime::new(owner.clone(), directory.clone(), b)
+                super::semantic::SemanticRuntime::new(
+                    owner.clone(),
+                    directory.clone(),
+                    tasks.clone(),
+                    b,
+                )
             }),
             id,
             db,
@@ -114,25 +121,13 @@ impl AttentionRuntime {
             policy,
             automatic,
             gate: Mutex::new(()),
-            tasks: Default::default(),
+            tasks,
             running_until_ms: AtomicU64::new(0),
             actions,
         })
     }
-    pub fn is_busy(&self) -> bool {
-        self.tasks.is_busy()
-            || self.semantic.as_ref().is_some_and(|s| s.is_busy())
-            || self.actions.as_ref().is_some_and(|a| a.is_busy())
-            || self.running_until_ms.load(Ordering::SeqCst) > anda_engine::unix_ms()
-    }
-    pub(crate) async fn shutdown(&self) {
-        if let Some(semantic) = &self.semantic {
-            semantic.shutdown().await;
-        }
-        self.tasks.shutdown().await;
-        if let Some(actions) = &self.actions {
-            actions.shutdown().await;
-        }
+    pub(crate) fn has_active_scan(&self) -> bool {
+        self.running_until_ms.load(Ordering::SeqCst) > anda_engine::unix_ms()
     }
     pub fn semantic(&self) -> Option<Arc<super::semantic::SemanticRuntime>> {
         self.semantic.clone()

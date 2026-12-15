@@ -1,7 +1,7 @@
 //! Off-graph delivery receipts. A receipt proves what the host delivered;
 //! it proves neither actual use, truth, causal contribution nor permission.
 use anda_cognitive_nexus::{attention::RuntimeScope, content_digest};
-use anda_core::{BoxError, Json, Message};
+use anda_core::{BoxError, Json};
 use anda_db::database::AndaDB;
 use object_store::PutMode;
 use serde::{Deserialize, Serialize};
@@ -92,6 +92,7 @@ impl RecallReceipts {
         id: &str,
         db: &AndaDB,
         directory: Arc<crate::attention::Directory>,
+        tasks: crate::runtime::DurableTasks,
         legacy_enabled: bool,
     ) -> Result<Arc<Self>, BoxError> {
         let instance =
@@ -109,7 +110,7 @@ impl RecallReceipts {
                 space_id: id.into(),
                 space_instance: instance,
             },
-            tasks: Default::default(),
+            tasks,
             conversation_cache: parking_lot::Mutex::new(BTreeMap::new()),
             legacy_enabled,
         }))
@@ -159,12 +160,6 @@ impl RecallReceipts {
             self.cache_conversation(id, reference.clone());
         }
         Ok(loaded)
-    }
-    pub(crate) fn is_busy(&self) -> bool {
-        self.tasks.is_busy()
-    }
-    pub(crate) async fn shutdown(&self) {
-        self.tasks.shutdown().await;
     }
 
     pub(crate) async fn issue_packet(
@@ -217,10 +212,7 @@ impl RecallReceipts {
         if !self.legacy_enabled {
             return Ok(None);
         }
-        let messages: Vec<Message> = messages
-            .iter()
-            .filter_map(|m| Message::deserialize(m).ok())
-            .collect();
+        let messages = crate::agents::deserialize_messages(messages);
         let trace = crate::assess::RecallTrace::from_messages(&messages);
         let mut receipt = RecallReceipt {
             format: FORMAT.into(),

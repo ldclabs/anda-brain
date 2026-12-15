@@ -17,6 +17,7 @@ macro_rules! profile {
 }
 
 /// The Cognitive Memory Profile prefix every Profile symbol lives under.
+#[cfg(any(test, feature = "autonomous"))]
 pub(crate) const PROFILE: &str = profile!();
 
 /// Polls `future` behind a type-erased box, as an inlining barrier.
@@ -34,18 +35,22 @@ pub(crate) fn boxed<'a, T>(
     Box::pin(future)
 }
 
+#[cfg(feature = "autonomous")]
 pub mod action;
 pub mod agents;
 pub mod assess;
+#[cfg(feature = "autonomous")]
 pub mod attention;
 pub(crate) mod authz;
 pub(crate) mod cognitive;
+#[cfg(feature = "autonomous")]
 pub mod consequence;
 pub mod handler;
 pub(crate) mod kip;
 pub(crate) mod kip_reference;
 #[cfg(feature = "learning")]
 pub mod learning;
+#[cfg(feature = "autonomous")]
 pub mod runtime_api;
 
 mod model_budget;
@@ -64,6 +69,7 @@ pub mod memory_interface;
 pub mod payload;
 pub mod product;
 pub mod recall_budget;
+#[cfg(feature = "autonomous")]
 pub mod recall_receipt;
 pub(crate) mod settlement;
 pub mod space;

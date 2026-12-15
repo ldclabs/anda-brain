@@ -280,23 +280,40 @@ impl ConsequenceRuntime {
                     }
                 }
             }
-            let old = self.directory.read::<u64>(&cursor_key).await?;
-            self.directory
-                .put(
-                    &cursor_key,
-                    &n,
-                    old.map_or(PutMode::Create, |r| PutMode::Update(r.version)),
-                )
-                .await?;
+            self.directory.upsert(&cursor_key, &n).await?;
         }
         Ok(resolved)
     }
+    #[cfg(test)]
     pub(crate) fn new(
         nexus: Arc<CognitiveNexus>,
         directory: Arc<crate::attention::Directory>,
         scope: RuntimeScope,
         observers: Vec<ObserverContract>,
         inbox_validation: bool,
+        #[cfg(feature = "learning")] learning: Option<
+            std::sync::Weak<crate::learning::LearningRuntime>,
+        >,
+    ) -> Arc<Self> {
+        Self::new_with_tasks(
+            nexus,
+            directory,
+            scope,
+            observers,
+            inbox_validation,
+            Default::default(),
+            #[cfg(feature = "learning")]
+            learning,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_tasks(
+        nexus: Arc<CognitiveNexus>,
+        directory: Arc<crate::attention::Directory>,
+        scope: RuntimeScope,
+        observers: Vec<ObserverContract>,
+        inbox_validation: bool,
+        tasks: crate::runtime::DurableTasks,
         #[cfg(feature = "learning")] learning: Option<
             std::sync::Weak<crate::learning::LearningRuntime>,
         >,
@@ -308,14 +325,12 @@ impl ConsequenceRuntime {
             observers,
             inbox_validation,
             gate: Mutex::new(()),
-            tasks: Default::default(),
+            tasks,
             #[cfg(feature = "learning")]
             learning,
         })
     }
-    pub(crate) fn is_busy(&self) -> bool {
-        self.tasks.is_busy()
-    }
+    #[cfg(test)]
     pub(crate) async fn shutdown(&self) {
         self.tasks.shutdown().await;
     }
@@ -731,14 +746,7 @@ impl ConsequenceRuntime {
         Ok(())
     }
     pub(super) async fn save(&self, key: &str, stored: &StoredReceipt) -> RuntimeResult<()> {
-        let old = self.directory.read::<StoredReceipt>(key).await?;
-        self.directory
-            .put(
-                key,
-                stored,
-                old.map_or(PutMode::Create, |v| PutMode::Update(v.version)),
-            )
-            .await?;
+        self.directory.upsert(key, stored).await?;
         Ok(())
     }
     pub(super) async fn index(&self, stored: &StoredReceipt) -> RuntimeResult<()> {

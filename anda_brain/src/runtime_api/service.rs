@@ -54,6 +54,7 @@ impl MemoryRuntime {
         attention: Arc<crate::attention::AttentionRuntime>,
         bindings: Arc<SpaceRuntimeBindings>,
         automatic: bool,
+        tasks: crate::runtime::DurableTasks,
         #[cfg(feature = "learning")] learning: Option<
             std::sync::Weak<crate::learning::LearningRuntime>,
         >,
@@ -181,12 +182,13 @@ impl MemoryRuntime {
                     .await?;
                 key
             };
-        let consequences = crate::consequence::ConsequenceRuntime::new(
+        let consequences = crate::consequence::ConsequenceRuntime::new_with_tasks(
             nexus.clone(),
             directory.clone(),
             scope.clone(),
             bindings.observers.clone(),
             bindings.inbox.is_some(),
+            tasks.clone(),
             #[cfg(feature = "learning")]
             learning.clone(),
         );
@@ -199,7 +201,7 @@ impl MemoryRuntime {
             scope,
             bindings,
             cursor_key,
-            tasks: Default::default(),
+            tasks,
             gate: Mutex::new(()),
             consequences,
             automatic,
@@ -301,13 +303,6 @@ impl MemoryRuntime {
     }
     pub fn scope(&self) -> &RuntimeScope {
         &self.scope
-    }
-    pub(crate) fn is_busy(&self) -> bool {
-        self.tasks.is_busy() || self.consequences.is_busy()
-    }
-    pub(crate) async fn shutdown(&self) {
-        self.tasks.shutdown().await;
-        self.consequences.shutdown().await;
     }
 
     /// Direct host use requires a real authenticated native context. Credentials

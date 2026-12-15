@@ -68,6 +68,7 @@ pub struct Caller {
 /// Product runtime authentication deliberately excludes the legacy local CWT
 /// fallback. A verified Space token can read/respond, but never impersonates an
 /// independent observer. The immutable host mapping supplies the native subject.
+#[cfg(feature = "autonomous")]
 pub(crate) async fn runtime_credentials(
     app: &AppState,
     space_id: &str,

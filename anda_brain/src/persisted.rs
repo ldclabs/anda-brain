@@ -75,6 +75,26 @@ pub(crate) async fn put<T: Serialize>(
     }
 }
 
+#[cfg(feature = "autonomous")]
+pub(crate) async fn upsert<T: Serialize + DeserializeOwned>(
+    store: &dyn ObjectStore,
+    path: &Path,
+    value: &T,
+    maximum: u64,
+    context: &str,
+) -> Result<(), BoxError> {
+    let old = read::<T>(store, path, maximum, context).await?;
+    put(
+        store,
+        path,
+        value,
+        old.map_or(PutMode::Create, |v| PutMode::Update(v.version)),
+        maximum,
+        context,
+    )
+    .await
+}
+
 fn bytes_of_payload(payload: &object_store::PutPayload) -> Vec<u8> {
     let mut out = Vec::with_capacity(payload.content_length());
     for chunk in payload.as_ref() {

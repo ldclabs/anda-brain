@@ -46,14 +46,7 @@ fn invalid(message: impl Into<String>) -> anda_kip::KipError {
     anda_kip::KipError::constraint_violation(message.into())
 }
 
-fn is_digest(value: &str) -> bool {
-    value.strip_prefix("sha256:").is_some_and(|hex| {
-        hex.len() == 64
-            && hex
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    })
-}
+pub(crate) use crate::kip::is_sha256_digest as is_digest;
 
 fn is_revision(value: &str) -> bool {
     value.strip_prefix("C-").is_some_and(|row| {

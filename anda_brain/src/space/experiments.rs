@@ -29,14 +29,11 @@ pub struct ExperimentIdentity {
 
 impl ExperimentIdentity {
     fn validate(&self) -> Result<(), BoxError> {
-        for digest in [&self.model_digest, &self.tools_digest, &self.budget_digest] {
-            if !digest.strip_prefix("sha256:").is_some_and(|s| {
-                s.len() == 64
-                    && s.bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            }) {
-                return Err("experiment requires explicit SHA-256 configuration identities".into());
-            }
+        if [&self.model_digest, &self.tools_digest, &self.budget_digest]
+            .into_iter()
+            .any(|digest| !crate::kip::is_sha256_digest(digest))
+        {
+            return Err("experiment requires explicit SHA-256 configuration identities".into());
         }
         Ok(())
     }

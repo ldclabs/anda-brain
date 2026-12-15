@@ -146,9 +146,7 @@ fn status_of(value: &str) -> EpistemicStatus {
     }
 }
 
-fn local(reference: &str) -> &str {
-    reference.rsplit('/').next().unwrap_or(reference)
-}
+use crate::assess::local_symbol_name as local;
 
 /// The scope a Concept was formed in, from its MemoryScope Facet.
 fn concept_scope(row: &Json) -> (Option<String>, Vec<String>) {
@@ -209,13 +207,7 @@ impl Space {
     /// One element's current row, when this Space holds it.
     async fn element_row(&self, id: &str, as_of: Option<u64>) -> Option<Json> {
         let kind = id.parse::<ElementId>().ok()?.kind;
-        let pattern = match kind {
-            anda_kip::ElementKind::Concept => "?e CONCEPT {id: :id}",
-            anda_kip::ElementKind::Proposition => "?e PROPOSITION (id: :id)",
-            anda_kip::ElementKind::Assertion => "?e ASSERTION {id: :id}",
-            anda_kip::ElementKind::Evidence => "?e EVIDENCE {id: :id}",
-            anda_kip::ElementKind::Activity => "?e ACTIVITY {id: :id}",
-        };
+        let pattern = kip::element_id_pattern(kind);
         let command = match as_of {
             Some(seq) => format!("FIND(?e) WHERE {{ {pattern} }} AS OF SEQ {seq} LIMIT 1"),
             None => format!("FIND(?e) WHERE {{ {pattern} }} LIMIT 1"),
@@ -511,11 +503,7 @@ impl Space {
                             .get_conversation(id)
                             .await
                             .map_err(|e| kip_error(e.into()))?;
-                        let messages = conversation
-                            .messages
-                            .into_iter()
-                            .filter_map(|m| serde_json::from_value(m).ok())
-                            .collect::<Vec<anda_core::Message>>();
+                        let messages = crate::agents::deserialize_messages(&conversation.messages);
                         Some(crate::assess::RecallTrace::from_messages(&messages))
                     } else {
                         None

@@ -88,8 +88,17 @@ impl BusinessClock {
 
 type CancelHook = Arc<dyn Fn() + Send + Sync>;
 
+tokio::task_local! {
+    static ACTIVE_DURABLE_OWNER: usize;
+}
+
 /// Writes owned by the host survive a dropped API waiter. Shutdown closes
 /// admission first, then drains admitted work without cancelling native commits.
+///
+/// Nested `run()` calls executed from inside an already-admitted task of the
+/// same owner execute inline rather than re-spawning or re-entering admission,
+/// so one Space-wide owner can safely drain layered writes without deadlocking
+/// or failing mid-shutdown.
 #[derive(Clone, Default)]
 pub(crate) struct DurableTasks {
     inner: Arc<DurableInner>,
@@ -104,11 +113,14 @@ impl Default for DurableInner {
         Self {
             closing: Default::default(),
             tasks: TaskTracker::new(),
-            slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            slots: Arc::new(tokio::sync::Semaphore::new(64)),
         }
     }
 }
 impl DurableTasks {
+    fn owner_id(&self) -> usize {
+        Arc::as_ptr(&self.inner) as usize
+    }
     pub fn is_busy(&self) -> bool {
         !self.inner.tasks.is_empty()
     }
@@ -116,12 +128,20 @@ impl DurableTasks {
         &self,
         work: impl Future<Output = Result<T, anda_core::BoxError>> + Send + 'static,
     ) -> Result<T, anda_core::BoxError> {
+        let id = self.owner_id();
+        if ACTIVE_DURABLE_OWNER
+            .try_with(|&cur| cur == id)
+            .unwrap_or(false)
+        {
+            return work.await;
+        }
         self.start(work)?.await?
     }
     pub fn start<T: Send + 'static>(
         &self,
         work: impl Future<Output = Result<T, anda_core::BoxError>> + Send + 'static,
     ) -> Result<tokio::task::JoinHandle<Result<T, anda_core::BoxError>>, anda_core::BoxError> {
+        let id = self.owner_id();
         let handle = {
             let closing = self.inner.closing.lock();
             if *closing {
@@ -135,7 +155,7 @@ impl DurableTasks {
                 .map_err(|_| "durable host work queue is full; retry later")?;
             self.inner.tasks.spawn(async move {
                 let _slot = slot;
-                work.await
+                ACTIVE_DURABLE_OWNER.scope(id, work).await
             })
         };
         Ok(handle)

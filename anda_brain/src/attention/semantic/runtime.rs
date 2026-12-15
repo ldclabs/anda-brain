@@ -7,7 +7,6 @@ use anda_cognitive_nexus::{
 };
 use anda_kip::cognitive::ArtifactPin;
 use futures::FutureExt;
-use object_store::PutMode;
 use std::{
     sync::{
         Weak,
@@ -62,6 +61,7 @@ impl SemanticRuntime {
     pub(crate) fn new(
         parent: Weak<AttentionRuntime>,
         directory: Arc<Directory>,
+        tasks: crate::runtime::DurableTasks,
         bindings: SemanticBindings,
     ) -> Arc<Self> {
         let pin = bindings.config.pin().expect("validated semantic bindings");
@@ -70,7 +70,7 @@ impl SemanticRuntime {
             directory,
             bindings,
             pin,
-            tasks: Default::default(),
+            tasks,
             gate: Mutex::new(()),
             running: AtomicBool::new(false),
             last: Default::default(),
@@ -82,17 +82,14 @@ impl SemanticRuntime {
     pub(crate) fn principal(&self) -> &str {
         &self.bindings.config.principal
     }
-    pub(crate) fn is_busy(&self) -> bool {
-        self.tasks.is_busy()
-    }
-    pub(crate) async fn shutdown(&self) {
-        self.tasks.shutdown().await;
+    fn is_running(&self) -> bool {
+        self.running.load(Ordering::SeqCst) || self.gate.try_lock().is_err()
     }
     pub async fn status(&self) -> SemanticStatus {
         let mut status = SemanticStatus {
             configured: true,
             pin: Some(self.pin()),
-            running: self.is_busy(),
+            running: self.is_running(),
             last_pass: Some(self.last.read().clone()),
             ..Default::default()
         };
@@ -107,7 +104,7 @@ impl SemanticRuntime {
                             {
                                 status.last_pass = Some(cursor.value.last);
                             }
-                            if cursor.value.pending.is_some() && !self.is_busy() {
+                            if cursor.value.pending.is_some() && !self.is_running() {
                                 status.reason =
                                     Some("semantic_processing_requires_recovery".into());
                             }
@@ -169,14 +166,7 @@ impl SemanticRuntime {
         key: &str,
         value: &T,
     ) -> Result<(), BoxError> {
-        let old = self.directory.read::<T>(key).await?;
-        self.directory
-            .put(
-                key,
-                value,
-                old.map_or(PutMode::Create, |v| PutMode::Update(v.version)),
-            )
-            .await
+        self.directory.upsert(key, value).await
     }
     /// Trusted, explicit bounded pass; no model/tool or public request exposes it.
     /// Attention registration must be enabled; automatic model calls can remain off.

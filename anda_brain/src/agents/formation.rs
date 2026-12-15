@@ -1,6 +1,6 @@
 use anda_core::{
-    Agent, AgentContext, AgentOutput, BoxError, CompletionRequest, Document, Documents, Message,
-    Resource, StateFeatures, Tool, estimate_tokens,
+    Agent, AgentContext, AgentOutput, BoxError, CompletionRequest, Document, Message, Resource,
+    StateFeatures, Tool, estimate_tokens,
 };
 use anda_db::{
     collection::Collection,
@@ -630,18 +630,10 @@ impl FormationAgent {
         ctx.base
             .set_state(crate::memory_interface::IntentState(intent.clone()));
         ctx.base.set_state(trace.clone());
-        let prompt = match conversation
-            .messages
-            .first()
-            .and_then(|v| Message::deserialize(v).ok())
-            .and_then(|v| v.text())
-        {
-            Some(p) => p,
-            None => {
-                self.mark_conversation_failed(conversation, "No prompt found".to_string())
-                    .await;
-                return;
-            }
+        let Some(prompt) = super::extract_conversation_prompt(conversation) else {
+            self.mark_conversation_failed(conversation, "No prompt found".to_string())
+                .await;
+            return;
         };
 
         // Markdown/raw-text submissions use the same host-owned Evidence path
@@ -716,31 +708,11 @@ impl FormationAgent {
         ctx.base.set_state(super::Observation(observation));
 
         // add history conversations to provide more context for recall
-        let chat_history: Vec<Document> = if self
-            .product_control
-            .as_ref()
-            .is_some_and(|control| control.epoch() > 0)
-        {
-            vec![]
-        } else {
-            self.history.read().iter().cloned().collect()
-        };
-
-        let chat_history = if chat_history.is_empty() {
-            vec![]
-        } else {
-            vec![Message {
-                role: "user".into(),
-                content: vec![
-                    Documents::new("history_formation".to_string(), chat_history)
-                        .to_string()
-                        .into(),
-                ],
-                name: Some("$system".into()),
-                timestamp: Some(now_ms),
-                ..Default::default()
-            }]
-        };
+        let chat_history = super::history_context_message(
+            "history_formation",
+            super::context_history_docs(&self.history, self.product_control.as_ref()),
+            now_ms,
+        );
         let review_prompt = (estimate_tokens(&prompt) >= REVIEW_MIN_INPUT_TOKENS)
             .then(|| review_prompt(conversation._id, input.messages.len()));
         super::install_note_index(ctx);
@@ -983,27 +955,16 @@ mod tests {
         }
     }
 
-    #[derive(Debug)]
-    struct FailedReasonCompleter;
-
-    impl CompletionFeaturesDyn for FailedReasonCompleter {
-        fn model_name(&self) -> String {
-            "failed-reason-test-model".to_string()
+    fn failed_reason_completer() -> crate::testkit::FailedReasonCompleter {
+        crate::testkit::FailedReasonCompleter {
+            model: "failed-reason-test-model",
+            reason: "formation failed",
+            message: "formation failure",
         }
+    }
 
-        fn completion(&self, _req: CompletionRequest) -> BoxPinFut<Result<AgentOutput, BoxError>> {
-            Box::pin(async move {
-                Ok(AgentOutput {
-                    failed_reason: Some("formation failed".to_string()),
-                    chat_history: vec![Message {
-                        role: "assistant".to_string(),
-                        content: vec!["formation failure".to_string().into()],
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                })
-            })
-        }
+    fn error_completer() -> crate::testkit::ErrorCompleter {
+        crate::testkit::ErrorCompleter("error-test-model")
     }
 
     #[derive(Debug)]
@@ -1042,19 +1003,6 @@ mod tests {
                     })
                 }
             })
-        }
-    }
-
-    #[derive(Debug)]
-    struct ErrorCompleter;
-
-    impl CompletionFeaturesDyn for ErrorCompleter {
-        fn model_name(&self) -> String {
-            "error-test-model".to_string()
-        }
-
-        fn completion(&self, _req: CompletionRequest) -> BoxPinFut<Result<AgentOutput, BoxError>> {
-            Box::pin(async move { Err("model error".into()) })
         }
     }
 
@@ -2051,7 +1999,7 @@ mod tests {
         assert_eq!(no_prompt.status, ConversationStatus::Failed);
         assert_eq!(no_prompt.failed_reason.as_deref(), Some("No prompt found"));
 
-        let app = test_app_state_with_completer("formation_model_error", ErrorCompleter);
+        let app = test_app_state_with_completer("formation_model_error", error_completer());
         let space = create_loaded_space(&app, "formation_model_error").await;
         let ctx = space
             .ctx_for_test(SELF_USER_ID, FormationAgent::NAME)
@@ -2080,7 +2028,8 @@ mod tests {
 
     #[tokio::test]
     async fn process_one_persists_model_failed_reason() {
-        let app = test_app_state_with_completer("formation_failed_reason", FailedReasonCompleter);
+        let app =
+            test_app_state_with_completer("formation_failed_reason", failed_reason_completer());
         let space = create_loaded_space(&app, "formation_failed_reason").await;
         let ctx = space
             .ctx_for_test(SELF_USER_ID, FormationAgent::NAME)

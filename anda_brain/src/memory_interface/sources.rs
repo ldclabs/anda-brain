@@ -143,15 +143,7 @@ impl ResolvedSource {
     }
 }
 
-/// What a message's role makes it, as an Evidence class (Formation §7).
-pub(crate) fn evidence_class(role: &str) -> &'static str {
-    match role {
-        "user" => "user_statement",
-        "assistant" => "agent_statement",
-        "tool" => "tool_result",
-        _ => "message",
-    }
-}
+pub(crate) use crate::kip::evidence_class;
 
 /// The digest of what was captured: the messages, the observation time and
 /// the kind. The handle's identity is separate from it.

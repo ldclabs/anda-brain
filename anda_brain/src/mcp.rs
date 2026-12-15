@@ -221,6 +221,7 @@ pub struct GetOrInitUserToolInput {
     pub name: Option<String>,
 }
 
+#[cfg(feature = "autonomous")]
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RespondAttentionToolInput {
@@ -469,6 +470,8 @@ impl AndaBrainMcpServer {
                 let mut tool_router = Self::tool_router();
                 #[cfg(feature = "wiki")]
                 tool_router.merge(Self::wiki_tool_router());
+                #[cfg(feature = "autonomous")]
+                tool_router.merge(Self::runtime_tool_router());
                 for route in tool_router.map.values_mut() {
                     let mut schema = Value::Object((*route.attr.input_schema).clone());
                     flatten_combinators(&mut schema);
@@ -696,6 +699,7 @@ impl AndaBrainMcpServer {
         structured_result(space.get_info())
     }
 
+    #[cfg(feature = "autonomous")]
     async fn runtime_access(
         &self,
         access: &McpAccess,
@@ -726,6 +730,7 @@ impl AndaBrainMcpServer {
             .map_err(runtime_error_data)?;
         Ok((runtime, caller))
     }
+    #[cfg(feature = "autonomous")]
     async fn attention_for(
         &self,
         access: &McpAccess,
@@ -739,6 +744,7 @@ impl AndaBrainMcpServer {
                 .map_err(runtime_error_data)?,
         )
     }
+    #[cfg(feature = "autonomous")]
     async fn respond_attention_for(
         &self,
         access: &McpAccess,
@@ -752,6 +758,7 @@ impl AndaBrainMcpServer {
                 .map_err(runtime_error_data)?,
         )
     }
+    #[cfg(feature = "autonomous")]
     async fn runtime_status_for(&self, access: &McpAccess) -> Result<CallToolResult, ErrorData> {
         let (space, credential) = crate::authz::runtime_credentials(
             &self.app,
@@ -1353,7 +1360,8 @@ impl AndaBrainMcpServer {
     }
 }
 
-#[tool_router]
+#[cfg(feature = "autonomous")]
+#[tool_router(router = runtime_tool_router)]
 impl AndaBrainMcpServer {
     /// Read the current caller's durable memory attention inbox. Reading does not claim work.
     #[tool(
@@ -1411,6 +1419,10 @@ impl AndaBrainMcpServer {
         let access = self.access_from_context(&context)?;
         self.runtime_status_for(&access).await
     }
+}
+
+#[tool_router]
+impl AndaBrainMcpServer {
     /// Return statistics and metadata for the configured Anda Brain memory space.
     #[tool(
         name = "anda_brain_get_space_info",
@@ -1793,6 +1805,7 @@ fn unauthorized(scope: TokenScope) -> ErrorData {
     )
 }
 
+#[cfg(feature = "autonomous")]
 fn runtime_error_data(error: crate::runtime_api::RuntimeError) -> ErrorData {
     let error = crate::handler::runtime_error(error);
     let data = Some(json!({"http_status":error.status.as_u16()}));
@@ -1835,7 +1848,7 @@ fn internal_error(error: impl ToString) -> ErrorData {
     ErrorData::internal_error(error.to_string(), None)
 }
 
-fn normalize_mcp_path_prefix(prefix: &str) -> String {
+pub fn normalize_mcp_path_prefix(prefix: &str) -> String {
     let trimmed = prefix.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         "/mcp".to_string()
@@ -1875,6 +1888,7 @@ mod tests {
     use http::{HeaderMap, header};
     use ic_cose_types::cose::ed25519::VerifyingKey;
 
+    #[cfg(feature = "autonomous")]
     #[tokio::test]
     async fn r4_mcp_shares_runtime_auth_and_response_service_without_observer_tools() {
         use crate::space::tests::runtime_api::{fixture, token};
@@ -2074,26 +2088,29 @@ mod tests {
         assert_eq!(item["required"], json!(["command"]));
         // A tagged enum: one object, the tag as an enum, and only the fields
         // every variant needs required.
-        let attention = schema("anda_brain_respond_attention");
-        let response = &attention["$defs"]["AttentionResponse"];
-        assert_eq!(response["type"], "object");
-        assert_eq!(
-            response["properties"]["kind"]["enum"],
-            json!(["clarification", "agent_statement"])
-        );
-        assert_eq!(response["required"], json!(["kind", "event_key"]));
-        assert_eq!(response["additionalProperties"], false);
-        let description = response["description"].as_str().unwrap();
-        assert!(description.contains("With kind \"clarification\", also send answer."));
-        assert!(description.contains("With kind \"agent_statement\", also send statement."));
-        let parsed: crate::runtime_api::AttentionResponse = serde_json::from_value(
-            json!({"kind": "agent_statement", "event_key": "e", "statement": "s"}),
-        )
-        .unwrap();
-        assert!(matches!(
-            parsed,
-            crate::runtime_api::AttentionResponse::AgentStatement { .. }
-        ));
+        #[cfg(feature = "autonomous")]
+        {
+            let attention = schema("anda_brain_respond_attention");
+            let response = &attention["$defs"]["AttentionResponse"];
+            assert_eq!(response["type"], "object");
+            assert_eq!(
+                response["properties"]["kind"]["enum"],
+                json!(["clarification", "agent_statement"])
+            );
+            assert_eq!(response["required"], json!(["kind", "event_key"]));
+            assert_eq!(response["additionalProperties"], false);
+            let description = response["description"].as_str().unwrap();
+            assert!(description.contains("With kind \"clarification\", also send answer."));
+            assert!(description.contains("With kind \"agent_statement\", also send statement."));
+            let parsed: crate::runtime_api::AttentionResponse = serde_json::from_value(
+                json!({"kind": "agent_statement", "event_key": "e", "statement": "s"}),
+            )
+            .unwrap();
+            assert!(matches!(
+                parsed,
+                crate::runtime_api::AttentionResponse::AgentStatement { .. }
+            ));
+        }
     }
 
     #[tokio::test]

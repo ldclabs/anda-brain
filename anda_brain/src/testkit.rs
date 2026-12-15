@@ -152,6 +152,95 @@ pub(crate) fn signed_token_for(
     ByteBufB64(sign1.to_vec().unwrap()).to_string()
 }
 
+/// Reusable single-turn test completer returning fixed `content` and an
+/// optional assistant history entry `"{prefix}: {prompt}"`.
+#[derive(Debug)]
+pub(crate) struct StaticCompleter {
+    pub model: &'static str,
+    pub content: &'static str,
+    pub history_prefix: Option<&'static str>,
+}
+
+impl CompletionFeaturesDyn for StaticCompleter {
+    fn model_name(&self) -> String {
+        self.model.to_string()
+    }
+
+    fn completion(
+        &self,
+        req: anda_core::CompletionRequest,
+    ) -> anda_core::BoxPinFut<Result<anda_core::AgentOutput, anda_core::BoxError>> {
+        let content = self.content.to_string();
+        let chat_history = self
+            .history_prefix
+            .map(|prefix| {
+                vec![anda_core::Message {
+                    role: "assistant".to_string(),
+                    content: vec![format!("{prefix}: {}", req.prompt).into()],
+                    ..Default::default()
+                }]
+            })
+            .unwrap_or_default();
+        Box::pin(async move {
+            Ok(anda_core::AgentOutput {
+                content,
+                chat_history,
+                ..Default::default()
+            })
+        })
+    }
+}
+
+/// Reusable test completer returning a structured `failed_reason`.
+#[derive(Debug)]
+pub(crate) struct FailedReasonCompleter {
+    pub model: &'static str,
+    pub reason: &'static str,
+    pub message: &'static str,
+}
+
+impl CompletionFeaturesDyn for FailedReasonCompleter {
+    fn model_name(&self) -> String {
+        self.model.to_string()
+    }
+
+    fn completion(
+        &self,
+        _req: anda_core::CompletionRequest,
+    ) -> anda_core::BoxPinFut<Result<anda_core::AgentOutput, anda_core::BoxError>> {
+        let reason = self.reason.to_string();
+        let message = self.message.to_string();
+        Box::pin(async move {
+            Ok(anda_core::AgentOutput {
+                failed_reason: Some(reason),
+                chat_history: vec![anda_core::Message {
+                    role: "assistant".to_string(),
+                    content: vec![message.into()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        })
+    }
+}
+
+/// Reusable test completer returning an `Err("model error")`.
+#[derive(Debug)]
+pub(crate) struct ErrorCompleter(pub &'static str);
+
+impl CompletionFeaturesDyn for ErrorCompleter {
+    fn model_name(&self) -> String {
+        self.0.to_string()
+    }
+
+    fn completion(
+        &self,
+        _req: anda_core::CompletionRequest,
+    ) -> anda_core::BoxPinFut<Result<anda_core::AgentOutput, anda_core::BoxError>> {
+        Box::pin(async { Err("model error".into()) })
+    }
+}
+
 /// Declares Concept types in the Space's own vocabulary package.
 ///
 /// The Cognitive Memory Profile has no `Preference` type: an option someone

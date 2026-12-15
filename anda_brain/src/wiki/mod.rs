@@ -129,10 +129,21 @@ impl WikiService {
         })
     }
 
+    pub(crate) async fn connect_with_tasks(
+        space_id: String,
+        db: Arc<AndaDB>,
+        writes: crate::runtime::DurableTasks,
+    ) -> Result<Self, DBError> {
+        let mut service = Self::connect(space_id, db).await?;
+        service.writes = writes;
+        Ok(service)
+    }
+
     pub fn is_busy(&self) -> bool {
         self.writes.is_busy()
     }
 
+    #[cfg(test)]
     pub async fn shutdown(&self) {
         self.writes.shutdown().await;
     }

@@ -1,7 +1,5 @@
 use anda_cognitive_nexus::CognitiveNexus;
-use anda_core::{
-    AgentInput, AgentOutput, BoxError, ContentPart, Message, Principal, Resource, Usage,
-};
+use anda_core::{AgentInput, AgentOutput, BoxError, ContentPart, Principal, Resource, Usage};
 use anda_db::{
     collection::{Collection, CollectionConfig},
     database::{AndaDB, DBConfig},
@@ -26,7 +24,6 @@ use ic_cose_types::cose::{
 #[cfg(feature = "learning")]
 use object_store::ObjectStoreExt;
 use object_store::{ObjectStore, memory::InMemory};
-use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     str::FromStr,
@@ -73,6 +70,7 @@ const DEFAULT_LLM_MAX_CONCURRENCY: usize = 64;
 
 struct SpaceEntry {
     cell: OnceCell<Arc<Space>>,
+    #[cfg(feature = "autonomous")]
     discovered: OnceCell<()>,
     closing: AtomicBool,
     last_access_ms: AtomicU64,
@@ -82,6 +80,7 @@ impl SpaceEntry {
     fn new() -> Self {
         Self {
             cell: OnceCell::new(),
+            #[cfg(feature = "autonomous")]
             discovered: OnceCell::new(),
             closing: AtomicBool::new(false),
             last_access_ms: AtomicU64::new(unix_ms()),
@@ -115,9 +114,13 @@ pub struct AppState {
     prompts: crate::agents::prompts::AgentPrompts,
     clock: Arc<crate::runtime::BusinessClock>,
     automatic: bool,
+    #[cfg(feature = "autonomous")]
     attention_directory: Arc<crate::attention::Directory>,
+    #[cfg(feature = "autonomous")]
     attention_policy: crate::attention::AttentionPolicy,
+    #[cfg(feature = "autonomous")]
     action_bindings: Option<Arc<crate::action::ActionBindings>>,
+    #[cfg(feature = "autonomous")]
     memory_runtime_bindings: Arc<crate::runtime_api::MemoryRuntimeBindings>,
     /// Actual model calls, including background work and compaction.
     llm_semaphore: Arc<tokio::sync::Semaphore>,
@@ -128,6 +131,7 @@ pub struct AppState {
     pub sharding: u32,
 }
 
+#[cfg(feature = "autonomous")]
 mod attention;
 mod attention_recall;
 #[cfg(feature = "experiments")]
@@ -139,6 +143,7 @@ mod processing;
 mod tokens;
 mod vocabulary;
 use hooks::Hooks;
+#[cfg(feature = "autonomous")]
 mod runtime_api;
 mod self_test;
 mod shadow;
@@ -165,9 +170,13 @@ impl AppState {
     ) -> Self {
         Self {
             spaces: Arc::new(RwLock::new(BTreeMap::new())),
+            #[cfg(feature = "autonomous")]
             attention_directory: crate::attention::Directory::new(object_store.clone(), sharding),
+            #[cfg(feature = "autonomous")]
             attention_policy: Default::default(),
+            #[cfg(feature = "autonomous")]
             action_bindings: None,
+            #[cfg(feature = "autonomous")]
             memory_runtime_bindings: Arc::new(Default::default()),
             object_store,
             db_config,
@@ -190,13 +199,7 @@ impl AppState {
         }
     }
 
-    /// Installs immutable deployment prompts before this host is shared or
-    /// opens any Space. Rejects late changes instead of splitting the cache's
-    /// prompt identity from the agents it already owns.
-    pub fn with_agent_prompts(
-        mut self,
-        prompts: crate::agents::prompts::AgentPrompts,
-    ) -> Result<Self, BoxError> {
+    pub(super) fn ensure_unshared(&self, message: &str) -> Result<(), BoxError> {
         if Arc::strong_count(&self.spaces) != 1
             || !self
                 .spaces
@@ -204,8 +207,19 @@ impl AppState {
                 .map_err(|_| "host configuration is in use")?
                 .is_empty()
         {
-            return Err("configure prompts before cloning the host or opening a Space".into());
+            return Err(message.into());
         }
+        Ok(())
+    }
+
+    /// Installs immutable deployment prompts before this host is shared or
+    /// opens any Space. Rejects late changes instead of splitting the cache's
+    /// prompt identity from the agents it already owns.
+    pub fn with_agent_prompts(
+        mut self,
+        prompts: crate::agents::prompts::AgentPrompts,
+    ) -> Result<Self, BoxError> {
+        self.ensure_unshared("configure prompts before cloning the host or opening a Space")?;
         self.prompts = prompts;
         Ok(self)
     }
@@ -504,9 +518,13 @@ impl AppState {
                     self.clock.clone(),
                     self.automatic,
                     self.prompts.clone(),
+                    #[cfg(feature = "autonomous")]
                     self.attention_directory.clone(),
+                    #[cfg(feature = "autonomous")]
                     self.attention_policy.clone(),
+                    #[cfg(feature = "autonomous")]
                     self.action_bindings.clone(),
+                    #[cfg(feature = "autonomous")]
                     self.memory_runtime_bindings
                         .spaces
                         .get(space_id)
@@ -531,6 +549,7 @@ impl AppState {
         if touch {
             entry.touch();
         }
+        #[cfg(feature = "autonomous")]
         entry
             .discovered
             .get_or_try_init(|| space.attention.discover_existing())
@@ -592,8 +611,13 @@ pub struct Space {
     automatic: bool,
     clock: Arc<crate::runtime::BusinessClock>,
     tasks: crate::runtime::RuntimeTasks,
+    /// Shared Space-wide durable write owner: nested calls inside an already
+    /// admitted durable task run inline, so all subsystems drain cleanly in one
+    /// shutdown pass without maintaining separate task trackers.
     native_tasks: crate::runtime::DurableTasks,
+    #[cfg(feature = "autonomous")]
     attention: Arc<crate::attention::AttentionRuntime>,
+    #[cfg(feature = "autonomous")]
     memory_runtime: Option<Arc<crate::runtime_api::MemoryRuntime>>,
     pub(crate) product_control: Arc<crate::product::control::Control>,
     recovery_started: AtomicBool,
@@ -605,8 +629,11 @@ pub struct Space {
     pub(crate) ledger: Arc<UsageLedger>,
     /// Memory Interface intake, receipts and retained recall bases.
     pub(crate) memory_interface: Arc<crate::memory_interface::MemoryInterface>,
+    #[cfg(feature = "autonomous")]
     recall_receipts: Arc<crate::recall_receipt::RecallReceipts>,
+    #[cfg(feature = "autonomous")]
     utility: Arc<crate::consequence::utility::UtilityRuntime>,
+    #[cfg(feature = "autonomous")]
     trust: Arc<crate::consequence::trust::TrustRuntime>,
     /// Negative-knowledge cache (plan M5): probe queries the graph had
     /// nothing for; cleared whenever formation completes.
@@ -665,18 +692,18 @@ impl Space {
         }
     }
 
-    /// Includes independent attention operations/leases for eviction decisions,
-    /// without changing Formation/Maintenance's own processing gate.
+    /// Includes independent durable writes and attention scans for eviction
+    /// decisions, without changing Formation/Maintenance's own processing gate.
     pub fn is_busy(&self) -> bool {
-        self.is_processing()
-            || self.native_tasks.is_busy()
-            || self.product_control.tasks.is_busy()
-            || self.attention.is_busy()
-            || self.recall_receipts.is_busy()
-            || self.memory_interface.is_busy()
-            || self.utility.is_busy()
-            || self.trust.is_busy()
-            || self.memory_runtime.as_ref().is_some_and(|r| r.is_busy())
+        let busy = self.is_processing() || self.native_tasks.is_busy();
+        #[cfg(feature = "autonomous")]
+        {
+            busy || self.attention.has_active_scan()
+        }
+        #[cfg(not(feature = "autonomous"))]
+        {
+            busy
+        }
     }
 
     /// Trusted host control only. No model tool, HTTP or MCP route exposes
@@ -1078,6 +1105,7 @@ impl Space {
         input: StringOr<RecallInput>,
     ) -> Result<RecallOutput, BoxError> {
         let (output, budget) = self.run_recall(user, input).await?;
+        #[cfg(feature = "autonomous")]
         let recall_receipt = match output.conversation {
             Some(id) => self.recall_receipts.for_conversation(id).await?,
             None => None,
@@ -1086,6 +1114,7 @@ impl Space {
             let packet =
                 serde_json::from_str::<crate::recall_budget::MemoryPacket>(&output.content).ok();
             return Ok(RecallOutput {
+                #[cfg(feature = "autonomous")]
                 recall_receipt,
                 found: packet.as_ref().is_some_and(|p| {
                     p.items
@@ -1114,11 +1143,7 @@ impl Space {
             match output.conversation {
                 Some(id) => match self.recall.conversations.get_conversation(id).await {
                     Ok(conversation) => {
-                        let messages: Vec<Message> = conversation
-                            .messages
-                            .into_iter()
-                            .filter_map(|message| serde_json::from_value::<Message>(message).ok())
-                            .collect();
+                        let messages = crate::agents::deserialize_messages(&conversation.messages);
                         assess::extract_memory_citations(&assess::RecallTrace::from_messages(
                             &messages,
                         ))
@@ -1131,6 +1156,7 @@ impl Space {
         let meta = meta.unwrap_or_default();
         self.record_uncertainty(output.failed_reason.is_some(), meta.uncertainty);
         Ok(RecallOutput {
+            #[cfg(feature = "autonomous")]
             recall_receipt,
             answer,
             // The trace is the ground truth when the model does not report.
@@ -1192,10 +1218,7 @@ impl Space {
     /// Records which graph entities a completed recall surfaced
     /// (plan M1). Called from the conversation-end hook, off the hot path.
     async fn record_recall_usage(&self, messages: &[serde_json::Value]) -> Result<u64, BoxError> {
-        let messages: Vec<Message> = messages
-            .iter()
-            .filter_map(|message| Message::deserialize(message).ok())
-            .collect();
+        let messages = crate::agents::deserialize_messages(messages);
         let entities = assess::RecallTrace::from_messages(&messages).entity_ids();
         let touched = if entities.is_empty() {
             0
@@ -1487,23 +1510,10 @@ impl Space {
                 ..Default::default()
             };
             let exists_command = match entity.parse::<anda_cognitive_nexus::ElementId>() {
-                Ok(id) => match id.kind {
-                    anda_kip::ElementKind::Concept => {
-                        "FIND(?e) WHERE { ?e CONCEPT {id: :id} } LIMIT 1"
-                    }
-                    anda_kip::ElementKind::Proposition => {
-                        "FIND(?e) WHERE { ?e PROPOSITION(id: :id) } LIMIT 1"
-                    }
-                    anda_kip::ElementKind::Assertion => {
-                        "FIND(?e) WHERE { ?e ASSERTION {id: :id} } LIMIT 1"
-                    }
-                    anda_kip::ElementKind::Evidence => {
-                        "FIND(?e) WHERE { ?e EVIDENCE {id: :id} } LIMIT 1"
-                    }
-                    anda_kip::ElementKind::Activity => {
-                        "FIND(?e) WHERE { ?e ACTIVITY {id: :id} } LIMIT 1"
-                    }
-                },
+                Ok(id) => format!(
+                    "FIND(?e) WHERE {{ {} }} LIMIT 1",
+                    kip::element_id_pattern(id.kind)
+                ),
                 Err(error) => {
                     entry.error = Some(error.to_string());
                     report.entities.push(entry);
@@ -1564,16 +1574,7 @@ impl Space {
                     report.deleted_assertions += purged_of_kind(&response, "assertion");
                     report.deleted_evidence += purged_of_kind(&response, "evidence");
                     report.deleted_activities += purged_of_kind(&response, "activity");
-                    // Every element the cascade erased, the target included:
-                    // their saved previews and ledger rows go with them.
-                    let erased: BTreeSet<String> = kip::ok_result(&response)
-                        .and_then(|result| result.get("changes"))
-                        .and_then(serde_json::Value::as_array)
-                        .into_iter()
-                        .flatten()
-                        .filter(|change| change["op"] == "purge")
-                        .filter_map(|change| change["id"].as_str().map(str::to_string))
-                        .collect();
+                    let erased = kip::purged_ids(&response);
                     if let Err(err) = self.clear_product_preview_content(&erased, None).await {
                         entry.error =
                             Some(format!("graph purged, saved preview cleanup failed: {err}"));
@@ -1850,6 +1851,7 @@ impl Space {
         .await
         {
             Ok(res) => {
+                #[cfg(feature = "autonomous")]
                 self.attention.notice_read(&req, &res);
                 Ok(res)
             }
@@ -1977,6 +1979,7 @@ impl Space {
 /// the two executors the Space already has, so a pass cannot reach the write
 /// path by choosing the wrong one.
 impl settlement::RunKip for Space {
+    #[cfg(feature = "autonomous")]
     async fn attention_sweep(&self) -> Option<crate::types::WatchSettlement> {
         Some(match self.attention.tick().await {
             Ok(p) => crate::types::WatchSettlement {
@@ -2000,7 +2003,24 @@ impl settlement::RunKip for Space {
         version: u64,
         generation: u64,
     ) -> Result<serde_json::Value, anda_kip::KipError> {
-        self.attention.advance(id.into(), version, generation).await
+        #[cfg(feature = "autonomous")]
+        {
+            self.attention.advance(id.into(), version, generation).await
+        }
+        #[cfg(not(feature = "autonomous"))]
+        {
+            self.memory
+                .nexus()
+                .system_session()
+                .advance_watch(
+                    anda_cognitive_nexus::nexus::DEFAULT_SPACE,
+                    id,
+                    version,
+                    generation,
+                    settlement::watch::CHANGES_PAGE_LIMIT,
+                )
+                .await
+        }
     }
 
     fn space_id(&self) -> &str {

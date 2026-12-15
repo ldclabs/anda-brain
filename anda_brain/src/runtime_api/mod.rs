@@ -346,22 +346,9 @@ impl MemoryRuntimeBindings {
     }
 }
 
-pub(crate) fn principal_valid(p: &str) -> bool {
-    p.starts_with("kip:principal:")
-        && p.len() > 14
-        && p.len() <= 256
-        && !p.chars().any(char::is_control)
-        && p.trim() == p
-        && p != anda_cognitive_nexus::governance::SYSTEM_PRINCIPAL
-        && p != anda_cognitive_nexus::governance::ANONYMOUS_PRINCIPAL
-}
-pub(crate) fn digest_valid(s: &str) -> bool {
-    s.strip_prefix("sha256:").is_some_and(|s| {
-        s.len() == 64
-            && s.bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    })
-}
+pub(crate) use crate::kip::{
+    is_sha256_digest as digest_valid, is_valid_principal as principal_valid,
+};
 pub(crate) fn key(scope: &RuntimeScope, kind: &str, id: &str) -> Result<String, BoxError> {
     Ok(format!(
         "runtime-api/{kind}/{}",

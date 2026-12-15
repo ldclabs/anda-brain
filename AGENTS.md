@@ -196,27 +196,36 @@ dry run; it does not deploy the Worker.
 ## Cargo Features
 
 The `anda_brain` library defaults to memory only — formation, recall,
-maintenance, and their HTTP routes. Optional features add:
+maintenance, KIP 2.0 Memory Interface, and their HTTP routes. Optional features
+add:
 
+- `autonomous`: the optional autonomous governance runtime (persistent Watch/wake
+  scheduling in `attention`, semantic Watch evaluation, the four-way `action`
+  gate, authenticated `runtime_api` inbox/status/response/outcome routes & MCP
+  tools, off-graph `recall_receipt`, and independent `consequence`/utility/trust
+  calibration).
 - `wiki`: the structured wiki (documents, versions, ACL-scoped reads, OKF
   import/export), its agent tools, the WikiDigest graph extraction, the
   `/v1/{space_id}/wiki/*` routes, and the `wiki_*` fields of `SpaceInfo` and
   `UpdateSpaceInput`.
-- `mcp`: the MCP channel (stdio and Streamable HTTP). With `wiki` also on, the
-  wiki tools join the MCP tool router.
+- `mcp`: the MCP channel (stdio and Streamable HTTP). With `wiki` / `autonomous`
+  also on, their tools join the MCP tool router.
 - `experiments`: trusted isolated runs, snapshots, business time, cost receipts,
   forced Recall-budget creation and bounded evaluator-only procedure audits.
   The audit is not an execution permit; unsupported MIB learning conditions
   must remain explicitly refused until their actual host bindings exist.
   Enables the sibling Nexus `simulation` feature only for host lifecycle tests.
   No serialized clock override or automatic learning is exposed.
-- `learning`: trusted contracts/evaluator, native record adapters and persistent
-  host trial runtime. Explicit registration and executor/observer bindings are
-  required; do not widen model mutation permissions or auto-adopt candidates.
+- `learning`: enables `autonomous` plus trusted contracts/evaluator, native
+  record adapters and persistent host trial runtime. Explicit registration and
+  executor/observer bindings are required; do not widen model mutation
+  permissions or auto-adopt candidates.
 
-The `anda_brain` binary declares `required-features = ["mcp", "wiki"]`: it is
-the full product, so every build of it must pass `--features mcp,wiki`. Cargo
-silently skips the binary when they are absent.
+The `anda_brain` binary declares `required-features = ["mcp", "wiki"]`:
+it builds the core memory + wiki + MCP service by default, and adds the
+autonomous runtime HTTP/MCP routes and `--runtime-config` support when built
+with `--features mcp,wiki,autonomous` (or `--all-features`). Cargo silently
+skips the binary when `mcp` or `wiki` are absent.
 
 When adding code that touches the wiki or MCP, gate it with
 `#[cfg(feature = "…")]` rather than widening the default surface, and keep the

@@ -93,12 +93,36 @@ pub struct UtilityRuntime {
     learning: Option<std::sync::Weak<crate::learning::LearningRuntime>>,
 }
 impl UtilityRuntime {
+    #[cfg(test)]
     pub(crate) fn new(
         nexus: Arc<CognitiveNexus>,
         store: Arc<dyn object_store::ObjectStore>,
         receipts: Arc<RecallReceipts>,
         config: Option<UtilityConfig>,
         automatic: bool,
+        #[cfg(feature = "learning")] learning: Option<
+            std::sync::Weak<crate::learning::LearningRuntime>,
+        >,
+    ) -> Arc<Self> {
+        Self::new_with_tasks(
+            nexus,
+            store,
+            receipts,
+            config,
+            automatic,
+            Default::default(),
+            #[cfg(feature = "learning")]
+            learning,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_tasks(
+        nexus: Arc<CognitiveNexus>,
+        store: Arc<dyn object_store::ObjectStore>,
+        receipts: Arc<RecallReceipts>,
+        config: Option<UtilityConfig>,
+        automatic: bool,
+        tasks: crate::runtime::DurableTasks,
         #[cfg(feature = "learning")] learning: Option<
             std::sync::Weak<crate::learning::LearningRuntime>,
         >,
@@ -118,13 +142,17 @@ impl UtilityRuntime {
             config,
             automatic,
             gate: Mutex::new(()),
-            tasks: Default::default(),
+            tasks,
             running: AtomicBool::new(false),
             last_error: Default::default(),
             consequences: Default::default(),
             #[cfg(feature = "learning")]
             learning,
         })
+    }
+    #[cfg(test)]
+    pub(crate) async fn shutdown(&self) {
+        self.tasks.shutdown().await;
     }
     fn key(&self, lane: &str, id: &str) -> Result<String, BoxError> {
         crate::runtime_api::key(&self.receipts.scope, &format!("utility-{lane}"), id)
@@ -147,12 +175,6 @@ impl UtilityRuntime {
             },
         }
     }
-    pub(crate) fn is_busy(&self) -> bool {
-        self.tasks.is_busy()
-    }
-    pub(crate) async fn shutdown(&self) {
-        self.tasks.shutdown().await;
-    }
     pub(crate) fn bind_consequences(&self, c: std::sync::Weak<ConsequenceRuntime>) {
         *self.consequences.write() = Some(c);
     }
@@ -168,14 +190,7 @@ impl UtilityRuntime {
         key: &str,
         value: &T,
     ) -> Result<(), BoxError> {
-        let old = self.directory.read::<T>(key).await?;
-        self.directory
-            .put(
-                key,
-                value,
-                old.map_or(PutMode::Create, |r| PutMode::Update(r.version)),
-            )
-            .await
+        self.directory.upsert(key, value).await
     }
     async fn register(&self) -> Result<(), BoxError> {
         let config = self.config.as_ref().ok_or("utility is not configured")?;

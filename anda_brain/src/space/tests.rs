@@ -36,26 +36,11 @@ mod forget;
 mod product;
 mod vocabulary;
 
-#[derive(Debug)]
-struct FinalCompleter;
-
-impl CompletionFeaturesDyn for FinalCompleter {
-    fn model_name(&self) -> String {
-        "final-test-model".to_string()
-    }
-
-    fn completion(&self, req: CompletionRequest) -> BoxPinFut<Result<AgentOutput, BoxError>> {
-        Box::pin(async move {
-            Ok(AgentOutput {
-                content: "done".to_string(),
-                chat_history: vec![Message {
-                    role: "assistant".to_string(),
-                    content: vec![format!("processed: {}", req.prompt).into()],
-                    ..Default::default()
-                }],
-                ..Default::default()
-            })
-        })
+fn final_completer() -> crate::testkit::StaticCompleter {
+    crate::testkit::StaticCompleter {
+        model: "final-test-model",
+        content: "done",
+        history_prefix: Some("processed"),
     }
 }
 
@@ -145,7 +130,7 @@ fn test_app_state(name: &str) -> AppState {
 
 fn test_app_state_with_final_model(name: &str) -> AppState {
     let models = Models::default();
-    models.set_model(Model::with_completer(Arc::new(FinalCompleter)));
+    models.set_model(Model::with_completer(Arc::new(final_completer())));
     test_app_state_with_models(name, Arc::new(models))
 }
 
@@ -1680,24 +1665,31 @@ async fn element_version(space: &Space, id: &str) -> u64 {
 }
 
 async fn runtime_work(space: &Space, operation: &str, id: &str) -> serde_json::Value {
-    crate::cognitive::MemoryRuntimeTool::new(space.memory.clone(), space.attention())
-        .execute(
-            crate::cognitive::RuntimeArgs {
-                operation: operation.into(),
-                target_ref: Some(id.into()),
-                expected_version: Some(element_version(space, id).await),
-                content: None,
-            },
-            true,
-        )
-        .await
-        .unwrap()
+    crate::cognitive::MemoryRuntimeTool::new(
+        space.memory.clone(),
+        #[cfg(feature = "autonomous")]
+        space.attention(),
+    )
+    .execute(
+        crate::cognitive::RuntimeArgs {
+            operation: operation.into(),
+            target_ref: Some(id.into()),
+            expected_version: Some(element_version(space, id).await),
+            content: None,
+        },
+        true,
+    )
+    .await
+    .unwrap()
 }
 
 // Cross-layer regressions cover durable attention, action dispatch and runtime APIs.
 // Watch generations must survive actual eviction and cold reload.
+#[cfg(feature = "autonomous")]
 mod action;
+#[cfg(feature = "autonomous")]
 mod attention;
+#[cfg(feature = "autonomous")]
 pub(crate) mod runtime_api;
 
 #[tokio::test]

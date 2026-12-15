@@ -17,29 +17,13 @@ impl AppState {
         {
             return Err("global and per-Space action adapters cannot both be installed".into());
         }
-        if Arc::strong_count(&self.spaces) != 1
-            || !self
-                .spaces
-                .try_read()
-                .map_err(|_| "host is in use")?
-                .is_empty()
-        {
-            return Err("configure actions before sharing the host or loading a Space".into());
-        }
+        self.ensure_unshared("configure actions before sharing the host or loading a Space")?;
         self.action_bindings = Some(Arc::new(bindings));
         Ok(self)
     }
     pub fn with_attention_policy(mut self, policy: AttentionPolicy) -> Result<Self, BoxError> {
         policy.validate()?;
-        if Arc::strong_count(&self.spaces) != 1
-            || !self
-                .spaces
-                .try_read()
-                .map_err(|_| "host is in use")?
-                .is_empty()
-        {
-            return Err("configure attention before sharing the host or loading a Space".into());
-        }
+        self.ensure_unshared("configure attention before sharing the host or loading a Space")?;
         self.attention_policy = policy;
         Ok(self)
     }

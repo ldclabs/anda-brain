@@ -1226,6 +1226,7 @@ pub struct MemoryCitation {
 /// assert, hedge, or ask.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct RecallOutput {
+    #[cfg(feature = "autonomous")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recall_receipt: Option<crate::recall_receipt::RecallReceiptRef>,
     /// The synthesized answer, or the complete JSON memory packet in budget mode.

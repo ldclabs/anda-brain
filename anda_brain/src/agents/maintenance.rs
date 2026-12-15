@@ -1,6 +1,6 @@
 use anda_core::{
-    Agent, AgentContext, AgentOutput, BoxError, CompletionRequest, Document, Documents, Message,
-    Resource, StateFeatures,
+    Agent, AgentContext, AgentOutput, BoxError, CompletionRequest, Document, Message, Resource,
+    StateFeatures,
 };
 use anda_db::{collection::Collection, schema::DocumentId};
 use anda_engine::{
@@ -11,7 +11,6 @@ use anda_engine::{
     unix_ms,
 };
 use parking_lot::RwLock;
-use serde::Deserialize;
 use serde_json::json;
 use std::{
     collections::VecDeque,
@@ -405,18 +404,10 @@ impl MaintenanceAgent {
             ctx.base
                 .set_state(crate::product::control::ProcessingEpoch(control.epoch()));
         }
-        let prompt = match conversation
-            .messages
-            .first()
-            .and_then(|v| Message::deserialize(v).ok())
-            .and_then(|v| v.text())
-        {
-            Some(p) => p,
-            None => {
-                self.mark_conversation_failed(conversation, "No prompt found".to_string())
-                    .await;
-                return;
-            }
+        let Some(prompt) = super::extract_conversation_prompt(conversation) else {
+            self.mark_conversation_failed(conversation, "No prompt found".to_string())
+                .await;
+            return;
         };
 
         let now_ms = unix_ms();
@@ -425,31 +416,11 @@ impl MaintenanceAgent {
             .get_or_refresh(&self.memory)
             .await
             .unwrap_or_default();
-        let chat_history: Vec<Document> = if self
-            .product_control
-            .as_ref()
-            .is_some_and(|control| control.epoch() > 0)
-        {
-            vec![]
-        } else {
-            self.history.read().iter().cloned().collect()
-        };
-
-        let chat_history = if chat_history.is_empty() {
-            vec![]
-        } else {
-            vec![Message {
-                role: "user".into(),
-                content: vec![
-                    Documents::new("history_maintenance".to_string(), chat_history)
-                        .to_string()
-                        .into(),
-                ],
-                name: Some("$system".into()),
-                timestamp: Some(now_ms),
-                ..Default::default()
-            }]
-        };
+        let chat_history = super::history_context_message(
+            "history_maintenance",
+            super::context_history_docs(&self.history, self.product_control.as_ref()),
+            now_ms,
+        );
         super::install_note_index(ctx);
         let mut runner = ctx.clone().completion_iter(
             CompletionRequest {
@@ -540,27 +511,24 @@ mod tests {
         atomic::{AtomicBool, Ordering},
     };
 
-    #[derive(Debug)]
-    struct FinalCompleter;
-
-    impl CompletionFeaturesDyn for FinalCompleter {
-        fn model_name(&self) -> String {
-            "maintenance-final-test-model".to_string()
+    fn final_completer() -> crate::testkit::StaticCompleter {
+        crate::testkit::StaticCompleter {
+            model: "maintenance-final-test-model",
+            content: "maintained",
+            history_prefix: Some("maintained"),
         }
+    }
 
-        fn completion(&self, req: CompletionRequest) -> BoxPinFut<Result<AgentOutput, BoxError>> {
-            Box::pin(async move {
-                Ok(AgentOutput {
-                    content: "maintained".to_string(),
-                    chat_history: vec![Message {
-                        role: "assistant".to_string(),
-                        content: vec![format!("maintained: {}", req.prompt).into()],
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                })
-            })
+    fn failed_reason_completer() -> crate::testkit::FailedReasonCompleter {
+        crate::testkit::FailedReasonCompleter {
+            model: "maintenance-failed-reason-test-model",
+            reason: "maintenance failed",
+            message: "maintenance failure",
         }
+    }
+
+    fn error_completer() -> crate::testkit::ErrorCompleter {
+        crate::testkit::ErrorCompleter("maintenance-error-test-model")
     }
 
     /// Records each request and finishes on the first turn.
@@ -582,42 +550,6 @@ mod tests {
                     ..Default::default()
                 })
             })
-        }
-    }
-
-    #[derive(Debug)]
-    struct FailedReasonCompleter;
-
-    impl CompletionFeaturesDyn for FailedReasonCompleter {
-        fn model_name(&self) -> String {
-            "maintenance-failed-reason-test-model".to_string()
-        }
-
-        fn completion(&self, _req: CompletionRequest) -> BoxPinFut<Result<AgentOutput, BoxError>> {
-            Box::pin(async move {
-                Ok(AgentOutput {
-                    failed_reason: Some("maintenance failed".to_string()),
-                    chat_history: vec![Message {
-                        role: "assistant".to_string(),
-                        content: vec!["maintenance failure".to_string().into()],
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                })
-            })
-        }
-    }
-
-    #[derive(Debug)]
-    struct ErrorCompleter;
-
-    impl CompletionFeaturesDyn for ErrorCompleter {
-        fn model_name(&self) -> String {
-            "maintenance-error-test-model".to_string()
-        }
-
-        fn completion(&self, _req: CompletionRequest) -> BoxPinFut<Result<AgentOutput, BoxError>> {
-            Box::pin(async move { Err("model error".into()) })
         }
     }
 
@@ -800,7 +732,7 @@ mod tests {
 
     #[tokio::test]
     async fn maintenance_agent_trait_metadata_and_processed_markers() {
-        let app = test_app_state_with_completer("maintenance_trait", FinalCompleter);
+        let app = test_app_state_with_completer("maintenance_trait", final_completer());
         let space = create_loaded_space(&app, "maintenance_trait").await;
         let maintenance = space.maintenance_for_test();
 
@@ -828,7 +760,7 @@ mod tests {
 
     #[tokio::test]
     async fn init_restores_history_in_oldest_first_order() {
-        let app = test_app_state_with_completer("maintenance_init_order", FinalCompleter);
+        let app = test_app_state_with_completer("maintenance_init_order", final_completer());
         let space = create_loaded_space(&app, "maintenance_init_order").await;
         let maintenance = space.maintenance_for_test();
 
@@ -861,7 +793,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_rejects_invalid_maintenance_input_before_processing() {
-        let app = test_app_state_with_completer("maintenance_invalid_input", FinalCompleter);
+        let app = test_app_state_with_completer("maintenance_invalid_input", final_completer());
         let space = create_loaded_space(&app, "maintenance_invalid_input").await;
         let maintenance = space.maintenance_for_test();
         let ctx = space
@@ -1014,7 +946,7 @@ mod tests {
 
     #[tokio::test]
     async fn mark_conversation_failed_persists_status_and_reason() {
-        let app = test_app_state_with_completer("maintenance_mark_failed", FinalCompleter);
+        let app = test_app_state_with_completer("maintenance_mark_failed", final_completer());
         let space = create_loaded_space(&app, "maintenance_mark_failed").await;
         let maintenance = space.maintenance_for_test();
         let mut conversation = stored_conversation(&maintenance, vec![]).await;
@@ -1036,7 +968,7 @@ mod tests {
 
     #[tokio::test]
     async fn process_one_marks_missing_prompt_and_completion_errors() {
-        let app = test_app_state_with_completer("maintenance_no_prompt", FinalCompleter);
+        let app = test_app_state_with_completer("maintenance_no_prompt", final_completer());
         let space = create_loaded_space(&app, "maintenance_no_prompt").await;
         let maintenance = space.maintenance_for_test();
         let ctx = space
@@ -1049,7 +981,7 @@ mod tests {
         assert_eq!(no_prompt.status, ConversationStatus::Failed);
         assert_eq!(no_prompt.failed_reason.as_deref(), Some("No prompt found"));
 
-        let app = test_app_state_with_completer("maintenance_model_error", ErrorCompleter);
+        let app = test_app_state_with_completer("maintenance_model_error", error_completer());
         let space = create_loaded_space(&app, "maintenance_model_error").await;
         let maintenance = space.maintenance_for_test();
         let ctx = space
@@ -1130,7 +1062,7 @@ mod tests {
 
     #[tokio::test]
     async fn process_one_uses_history_and_persists_failed_reason() {
-        let app = test_app_state_with_completer("maintenance_history", FinalCompleter);
+        let app = test_app_state_with_completer("maintenance_history", final_completer());
         let space = create_loaded_space(&app, "maintenance_history").await;
         let maintenance = space.maintenance_for_test();
         let ctx = space
@@ -1161,7 +1093,8 @@ mod tests {
         maintenance.process_one(&ctx, &mut second).await;
         assert_eq!(second.status, ConversationStatus::Completed);
 
-        let app = test_app_state_with_completer("maintenance_failed_reason", FailedReasonCompleter);
+        let app =
+            test_app_state_with_completer("maintenance_failed_reason", failed_reason_completer());
         let space = create_loaded_space(&app, "maintenance_failed_reason").await;
         let maintenance = space.maintenance_for_test();
         let ctx = space

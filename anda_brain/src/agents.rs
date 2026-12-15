@@ -124,6 +124,60 @@ impl PrimerCache {
     }
 }
 
+/// First text prompt stored in a persisted conversation, if present.
+pub(crate) fn extract_conversation_prompt(conversation: &Conversation) -> Option<String> {
+    conversation
+        .messages
+        .first()
+        .and_then(|v| Message::deserialize(v).ok())
+        .and_then(|v| v.text())
+}
+
+/// Deserializes stored JSON conversation rows into typed `Message`s, skipping
+/// malformed entries.
+pub(crate) fn deserialize_messages(messages: &[Json]) -> Vec<Message> {
+    messages
+        .iter()
+        .filter_map(|m| Message::deserialize(m).ok())
+        .collect()
+}
+
+/// Returns the bounded history ring unless a managed product change fenced
+/// older history out of agent context.
+pub(crate) fn context_history_docs(
+    history: &RwLock<VecDeque<Document>>,
+    product_control: Option<&Arc<crate::product::control::Control>>,
+) -> Vec<Document> {
+    if product_control.is_some_and(|control| control.epoch() > 0) {
+        vec![]
+    } else {
+        history.read().iter().cloned().collect()
+    }
+}
+
+/// Wraps completed-history documents into the single `$system` context message
+/// shared by Formation, Recall and Maintenance.
+pub(crate) fn history_context_message(
+    label: &str,
+    docs: Vec<Document>,
+    now_ms: u64,
+) -> Vec<Message> {
+    if docs.is_empty() {
+        return vec![];
+    }
+    vec![Message {
+        role: "user".into(),
+        content: vec![
+            anda_core::Documents::new(label.to_string(), docs)
+                .to_string()
+                .into(),
+        ],
+        name: Some("$system".into()),
+        timestamp: Some(now_ms),
+        ..Default::default()
+    }]
+}
+
 /// Reads the Person Concept a counterparty handle keys.
 ///
 /// The handle is the Concept's `key`, not its `name`: a key is immutable

@@ -1,7 +1,6 @@
 use anda_core::{
-    Agent, AgentContext, AgentOutput, BoxError, CompletionRequest, Document, Documents,
-    FunctionDefinition, Json, Message, ModelEffort, Resource, StateFeatures, Tool, ToolOutput,
-    estimate_tokens,
+    Agent, AgentContext, AgentOutput, BoxError, CompletionRequest, Document, FunctionDefinition,
+    Json, Message, ModelEffort, Resource, StateFeatures, Tool, ToolOutput, estimate_tokens,
 };
 use anda_db::collection::Collection;
 use anda_engine::{
@@ -126,6 +125,7 @@ pub struct TimedMemoryReadonly {
     memory: Arc<MemoryManagement>,
     timeout: Duration,
     clock: Arc<crate::runtime::BusinessClock>,
+    #[cfg(feature = "autonomous")]
     attention: Option<Arc<crate::attention::AttentionRuntime>>,
 }
 
@@ -143,6 +143,7 @@ impl TimedMemoryReadonly {
             product_control: None,
             timeout: READONLY_KIP_TIMEOUT,
             clock: Arc::new(crate::runtime::BusinessClock::default()),
+            #[cfg(feature = "autonomous")]
             attention: None,
         }
     }
@@ -150,6 +151,7 @@ impl TimedMemoryReadonly {
         self.clock = clock;
         self
     }
+    #[cfg(feature = "autonomous")]
     pub(crate) fn with_attention(
         mut self,
         attention: Arc<crate::attention::AttentionRuntime>,
@@ -224,6 +226,7 @@ impl Tool<BaseCtx> for TimedMemoryReadonly {
             )),
         };
 
+        #[cfg(feature = "autonomous")]
         if let Some(attention) = &self.attention {
             attention.notice_read(&request, &res);
         }
@@ -254,7 +257,9 @@ pub type MemoryPolicyReader = Arc<dyn Fn() -> MemoryPolicy + Send + Sync>;
 #[derive(Clone)]
 pub struct RecallAgent {
     product_control: Option<Arc<crate::product::control::Control>>,
+    #[cfg(feature = "autonomous")]
     utility: Option<std::sync::Weak<crate::consequence::utility::UtilityRuntime>>,
+    #[cfg(feature = "autonomous")]
     receipts: Option<Arc<crate::recall_receipt::RecallReceipts>>,
     prompt: Arc<str>,
     pub conversations: Conversations,
@@ -291,7 +296,9 @@ impl RecallAgent {
         Self {
             product_control: None,
             prompt: super::prompts::active_prompt(super::prompts::PromptTarget::Recall),
+            #[cfg(feature = "autonomous")]
             receipts: None,
+            #[cfg(feature = "autonomous")]
             utility: None,
             clock: Arc::new(crate::runtime::BusinessClock::default()),
             primer_cache: Arc::new(super::PrimerCache::default()),
@@ -305,6 +312,7 @@ impl RecallAgent {
         }
     }
 
+    #[cfg(feature = "autonomous")]
     pub(crate) fn with_receipts(
         mut self,
         receipts: Arc<crate::recall_receipt::RecallReceipts>,
@@ -312,6 +320,7 @@ impl RecallAgent {
         self.receipts = Some(receipts);
         self
     }
+    #[cfg(feature = "autonomous")]
     pub(crate) fn with_utility(
         mut self,
         utility: std::sync::Weak<crate::consequence::utility::UtilityRuntime>,
@@ -338,15 +347,7 @@ impl RecallAgent {
     }
 
     fn context_history(&self) -> Vec<Document> {
-        if self
-            .product_control
-            .as_ref()
-            .is_some_and(|control| control.epoch() > 0)
-        {
-            vec![]
-        } else {
-            self.history.read().iter().cloned().collect()
-        }
+        super::context_history_docs(&self.history, self.product_control.as_ref())
     }
 
     pub(crate) fn with_prompt(mut self, prompt: Arc<str>) -> Self {
@@ -534,6 +535,7 @@ impl RecallAgent {
 
         let mut output = last_output.unwrap_or_default();
         output.conversation = Some(conversation._id);
+        #[cfg(feature = "autonomous")]
         if let Some(receipts) = &self.receipts
             && let Err(error) = receipts
                 .issue_legacy(
@@ -683,23 +685,8 @@ impl RecallAgent {
 
         // add bounded history conversations to provide context without bloating
         // every recall request.
-        let chat_history = self.context_history();
-
-        let chat_history = if chat_history.is_empty() {
-            vec![]
-        } else {
-            vec![Message {
-                role: "user".into(),
-                content: vec![
-                    Documents::new("history_recall".to_string(), chat_history)
-                        .to_string()
-                        .into(),
-                ],
-                name: Some("$system".into()),
-                timestamp: Some(now_ms),
-                ..Default::default()
-            }]
-        };
+        let chat_history =
+            super::history_context_message("history_recall", self.context_history(), now_ms);
 
         let mut runner = ctx.clone().completion_iter(
             CompletionRequest {
@@ -871,6 +858,7 @@ impl RecallAgent {
             .on_conversation_end(Self::NAME, &conversation)
             .await;
         let output = last_output.ok_or("completion runner returned no output")?;
+        #[cfg(feature = "autonomous")]
         if let Some(receipts) = &self.receipts {
             receipts
                 .issue_legacy(
@@ -893,9 +881,7 @@ mod tests {
         testkit::{app_state_core, create_loaded_space, models_with_configured_completer},
         types::{InputContext, RecallInput},
     };
-    use anda_core::{
-        Agent, AgentOutput, BoxError, BoxPinFut, CompletionRequest, Message, ToolCall, Usage,
-    };
+    use anda_core::{Agent, AgentOutput, BoxError, BoxPinFut, CompletionRequest, ToolCall, Usage};
     use anda_engine::{
         context::AgentCtx,
         memory::ConversationStatus,
@@ -906,63 +892,24 @@ mod tests {
         atomic::{AtomicU64, Ordering},
     };
 
-    #[derive(Debug)]
-    struct FinalCompleter;
-
-    impl CompletionFeaturesDyn for FinalCompleter {
-        fn model_name(&self) -> String {
-            "recall-final-test-model".to_string()
-        }
-
-        fn completion(&self, req: CompletionRequest) -> BoxPinFut<Result<AgentOutput, BoxError>> {
-            Box::pin(async move {
-                Ok(AgentOutput {
-                    content: "answer".to_string(),
-                    chat_history: vec![Message {
-                        role: "assistant".to_string(),
-                        content: vec![format!("answered: {}", req.prompt).into()],
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                })
-            })
+    fn final_completer() -> crate::testkit::StaticCompleter {
+        crate::testkit::StaticCompleter {
+            model: "recall-final-test-model",
+            content: "answer",
+            history_prefix: Some("answered"),
         }
     }
 
-    #[derive(Debug)]
-    struct FailedReasonCompleter;
-
-    impl CompletionFeaturesDyn for FailedReasonCompleter {
-        fn model_name(&self) -> String {
-            "recall-failed-reason-test-model".to_string()
-        }
-
-        fn completion(&self, _req: CompletionRequest) -> BoxPinFut<Result<AgentOutput, BoxError>> {
-            Box::pin(async move {
-                Ok(AgentOutput {
-                    failed_reason: Some("recall failed".to_string()),
-                    chat_history: vec![Message {
-                        role: "assistant".to_string(),
-                        content: vec!["recall failure".to_string().into()],
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                })
-            })
+    fn failed_reason_completer() -> crate::testkit::FailedReasonCompleter {
+        crate::testkit::FailedReasonCompleter {
+            model: "recall-failed-reason-test-model",
+            reason: "recall failed",
+            message: "recall failure",
         }
     }
 
-    #[derive(Debug)]
-    struct ErrorCompleter;
-
-    impl CompletionFeaturesDyn for ErrorCompleter {
-        fn model_name(&self) -> String {
-            "recall-error-test-model".to_string()
-        }
-
-        fn completion(&self, _req: CompletionRequest) -> BoxPinFut<Result<AgentOutput, BoxError>> {
-            Box::pin(async move { Err("model error".into()) })
-        }
+    fn error_completer() -> crate::testkit::ErrorCompleter {
+        crate::testkit::ErrorCompleter("recall-error-test-model")
     }
 
     #[derive(Debug)]
@@ -1143,7 +1090,7 @@ mod tests {
 
     #[tokio::test]
     async fn recall_agent_trait_metadata_matches_function_definition() {
-        let app = test_app_state_with_completer("recall_trait_metadata", FinalCompleter);
+        let app = test_app_state_with_completer("recall_trait_metadata", final_completer());
         let space = create_loaded_space(&app, "recall_trait_metadata").await;
 
         assert_eq!(
@@ -1173,7 +1120,7 @@ mod tests {
 
     #[tokio::test]
     async fn recall_run_uses_history_and_tolerates_missing_counterparty_profile() {
-        let app = test_app_state_with_completer("recall_history", FinalCompleter);
+        let app = test_app_state_with_completer("recall_history", final_completer());
         let space = create_loaded_space(&app, "recall_history").await;
         let ctx = space.ctx_for_test(SELF_USER_ID, RecallAgent::NAME).unwrap();
 
@@ -1206,7 +1153,7 @@ mod tests {
 
     #[tokio::test]
     async fn recall_run_persists_model_failed_reason_and_model_errors() {
-        let app = test_app_state_with_completer("recall_failed_reason", FailedReasonCompleter);
+        let app = test_app_state_with_completer("recall_failed_reason", failed_reason_completer());
         let space = create_loaded_space(&app, "recall_failed_reason").await;
         let ctx = space.ctx_for_test(SELF_USER_ID, RecallAgent::NAME).unwrap();
         let output = Agent::<AgentCtx>::run(
@@ -1225,7 +1172,7 @@ mod tests {
         assert_eq!(stored.status, ConversationStatus::Failed);
         assert_eq!(stored.failed_reason.as_deref(), Some("recall failed"));
 
-        let app = test_app_state_with_completer("recall_model_error", ErrorCompleter);
+        let app = test_app_state_with_completer("recall_model_error", error_completer());
         let space = create_loaded_space(&app, "recall_model_error").await;
         let ctx = space.ctx_for_test(SELF_USER_ID, RecallAgent::NAME).unwrap();
         let err = Agent::<AgentCtx>::run(
@@ -1278,7 +1225,7 @@ mod tests {
 
     #[tokio::test]
     async fn recall_run_rejects_oversized_input_before_persisting() {
-        let app = test_app_state_with_completer("recall_input_too_large", FinalCompleter);
+        let app = test_app_state_with_completer("recall_input_too_large", final_completer());
         let space = create_loaded_space(&app, "recall_input_too_large").await;
         let ctx = space.ctx_for_test(SELF_USER_ID, RecallAgent::NAME).unwrap();
         let prompt = "x ".repeat(1_000_000);

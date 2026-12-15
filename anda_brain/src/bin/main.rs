@@ -28,7 +28,10 @@ use tower_http::{
 use anda_brain::{
     agents::SELF_USER_ID,
     handler::*,
-    mcp::{McpHttpServerConfig, McpServerConfig, build_streamable_http_service, run_stdio_server},
+    mcp::{
+        McpHttpServerConfig, McpServerConfig, build_streamable_http_service,
+        normalize_mcp_path_prefix, run_stdio_server,
+    },
     parse_ed25519_pubkeys,
     payload::AppError,
     space::AppState,
@@ -284,20 +287,9 @@ fn split_csv_values(input: &str) -> Vec<String> {
         .collect()
 }
 
-fn normalize_http_path_prefix(prefix: &str) -> String {
-    let trimmed = prefix.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
-        "/mcp".to_string()
-    } else if trimmed.starts_with('/') {
-        trimmed.to_string()
-    } else {
-        format!("/{trimmed}")
-    }
-}
-
 fn mcp_http_config_from_cli(cli: &Cli) -> McpHttpServerConfig {
     McpHttpServerConfig {
-        path_prefix: normalize_http_path_prefix(&cli.mcp_http_path_prefix),
+        path_prefix: normalize_mcp_path_prefix(&cli.mcp_http_path_prefix),
         auto_create_space: cli.mcp_http_auto_create_space,
         auto_create_tier: cli.mcp_http_auto_create_tier,
         allowed_hosts: split_csv_values(&cli.mcp_http_allowed_hosts),
@@ -399,6 +391,7 @@ fn build_router(
         StatusCode::TOO_MANY_REQUESTS,
     );
 
+    #[allow(unused_mut)]
     let mut router = Router::new()
         .route("/favicon.ico", routing::get(favicon))
         .route("/apple-touch-icon.webp", routing::get(apple_touch_icon))
@@ -406,16 +399,6 @@ fn build_router(
         .route("/SKILL.md", routing::get(get_skill))
         .route("/v1/{space_id}/info", routing::get(get_info))
         .route("/v1/{space_id}/status", routing::get(get_info))
-        .route("/v1/{space_id}/attention", routing::get(get_attention))
-        .route(
-            "/v1/{space_id}/attention/{id}/responses",
-            routing::post(post_attention_response),
-        )
-        .route("/v1/{space_id}/outcomes", routing::post(post_outcome))
-        .route(
-            "/v1/{space_id}/runtime/status",
-            routing::get(get_runtime_status),
-        )
         .route(
             "/v1/{space_id}/formation_status",
             routing::get(get_formation_status),
@@ -550,10 +533,24 @@ fn build_router(
             routing::post(update_space_tier),
         )
         .route("/admin/create_space", routing::post(create_space))
-        .merge(llm_router)
-        // Error bodies are always JSON; only success bodies follow the
-        // Accept header (content negotiation happens in `AppResponse`).
-        .layer(CompressionLayer::new());
+        .merge(llm_router);
+    #[cfg(feature = "autonomous")]
+    {
+        router = router
+            .route("/v1/{space_id}/attention", routing::get(get_attention))
+            .route(
+                "/v1/{space_id}/attention/{id}/responses",
+                routing::post(post_attention_response),
+            )
+            .route("/v1/{space_id}/outcomes", routing::post(post_outcome))
+            .route(
+                "/v1/{space_id}/runtime/status",
+                routing::get(get_runtime_status),
+            );
+    }
+    // Error bodies are always JSON; only success bodies follow the
+    // Accept header (content negotiation happens in `AppResponse`).
+    let mut router = router.layer(CompressionLayer::new());
 
     if cli.mcp_http_enabled {
         let mcp_config = mcp_http_config_from_cli(cli);
@@ -685,6 +682,7 @@ fn build_app_state(cli: &Cli) -> Result<(AppState, String), BoxError> {
     // LLM tools (HTTP and stdio alike) drain this same semaphore.
     .with_llm_concurrency(cli.llm_max_concurrency);
 
+    #[cfg(feature = "autonomous")]
     let app_state = if let Some(path) = &cli.runtime_config {
         let metadata = std::fs::metadata(path)?;
         if metadata.len() > 1_048_576 {
@@ -699,6 +697,14 @@ fn build_app_state(cli: &Cli) -> Result<(AppState, String), BoxError> {
     } else {
         app_state
     };
+    #[cfg(not(feature = "autonomous"))]
+    if cli.runtime_config.is_some() {
+        return Err(
+            "BRAIN_RUNTIME_CONFIG / --runtime-config requires the `autonomous` Cargo feature; \
+             rebuild with `--features mcp,wiki,autonomous`"
+                .into(),
+        );
+    }
 
     Ok((app_state, db_type))
 }
@@ -925,7 +931,7 @@ mod tests {
     use super::{
         AnyHost, Cli, Commands, StorageCommand, build_cors, build_http_client, build_router,
         build_service_runtime, create_reuse_port_listener, default_db_config, join_service_tasks,
-        mcp_http_config_from_cli, model_config_from_cli, normalize_http_path_prefix,
+        mcp_http_config_from_cli, model_config_from_cli, normalize_mcp_path_prefix,
         object_store_from_command, parse_ed25519_pubkeys, parse_managers, run_service,
         split_csv_values, with_concurrency_limit,
     };
@@ -1008,7 +1014,7 @@ mod tests {
         // Only separators and whitespace is a configuration mistake too.
         assert!(build_cors(",").is_err());
 
-        assert_eq!(normalize_http_path_prefix("mcp/"), "/mcp");
+        assert_eq!(normalize_mcp_path_prefix("mcp/"), "/mcp");
         assert_eq!(
             split_csv_values("localhost, brain.example.com, "),
             vec!["localhost", "brain.example.com"]
@@ -1046,6 +1052,7 @@ mod tests {
         assert!(build_service_runtime(&invalid_addr, CancellationToken::new()).is_err());
     }
 
+    #[cfg(feature = "autonomous")]
     #[tokio::test]
     async fn r4_startup_configuration_installs_the_compiled_adapter_and_rejects_unknowns() {
         let path =

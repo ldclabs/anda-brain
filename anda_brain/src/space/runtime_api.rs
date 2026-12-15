@@ -7,15 +7,7 @@ impl AppState {
         bindings: MemoryRuntimeBindings,
     ) -> Result<Self, BoxError> {
         bindings.validate()?;
-        if Arc::strong_count(&self.spaces) != 1
-            || !self
-                .spaces
-                .try_read()
-                .map_err(|_| "host is in use")?
-                .is_empty()
-        {
-            return Err("configure runtime bindings before sharing/loading Spaces".into());
-        }
+        self.ensure_unshared("configure runtime bindings before sharing/loading Spaces")?;
         if self.action_bindings.is_some()
             && bindings
                 .spaces

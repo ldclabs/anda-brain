@@ -171,12 +171,16 @@ impl AppState {
     pub fn fork_with_store(&self, object_store: Arc<dyn ObjectStore>) -> AppState {
         AppState {
             spaces: Arc::new(RwLock::new(BTreeMap::new())),
+            #[cfg(feature = "autonomous")]
             attention_directory: crate::attention::Directory::new(
                 object_store.clone(),
                 self.sharding,
             ),
+            #[cfg(feature = "autonomous")]
             attention_policy: self.attention_policy.clone(),
+            #[cfg(feature = "autonomous")]
             action_bindings: None,
+            #[cfg(feature = "autonomous")]
             memory_runtime_bindings: Arc::new(Default::default()),
             object_store,
             db_config: self.db_config.clone(),

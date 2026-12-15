@@ -26,9 +26,31 @@ use anda_kip::{
     execute_request, transition_state,
 };
 use jiff::{SignedDuration, civil::DateTime, fmt::strtime::BrokenDownTime, tz::Offset};
-use std::num::TryFromIntError;
 
 const UNIX_EPOCH: DateTime = jiff::civil::datetime(1970, 1, 1, 0, 0, 0, 0);
+
+/// True for a canonical lowercase `"sha256:<64 hex>"` digest.
+#[cfg(any(feature = "autonomous", feature = "experiments"))]
+pub(crate) fn is_sha256_digest(value: &str) -> bool {
+    value.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+/// True for a non-system, non-anonymous KIP principal identifier.
+#[cfg(feature = "autonomous")]
+pub(crate) fn is_valid_principal(value: &str) -> bool {
+    value.starts_with("kip:principal:")
+        && value.len() > 14
+        && value.len() <= 256
+        && !value.chars().any(char::is_control)
+        && value.trim() == value
+        && value != anda_cognitive_nexus::governance::SYSTEM_PRINCIPAL
+        && value != anda_cognitive_nexus::governance::ANONYMOUS_PRINCIPAL
+}
 
 /// Builds a single-operation request from one command string.
 pub fn request(command: impl Into<String>) -> Request {
@@ -38,6 +60,7 @@ pub fn request(command: impl Into<String>) -> Request {
 /// Renders a KIP string literal with backslashes and quotes escaped.
 /// The crate's single escaping implementation — reuse it instead of
 /// inlining `.replace()` chains that can drift apart.
+#[cfg(any(test, feature = "autonomous"))]
 pub fn string_literal(value: &str) -> String {
     format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
 }
@@ -104,7 +127,8 @@ pub(crate) fn time_ms(value: &str) -> Option<u64> {
 }
 
 /// Converts a parsed, millisecond-precision KIP UTC datetime to Unix milliseconds.
-pub(crate) fn unix_time_ms(utc: DateTime) -> Result<u64, TryFromIntError> {
+#[cfg(feature = "autonomous")]
+pub(crate) fn unix_time_ms(utc: DateTime) -> Result<u64, std::num::TryFromIntError> {
     u64::try_from(utc.duration_since(UNIX_EPOCH).as_millis())
 }
 
@@ -270,6 +294,29 @@ pub fn transitioned(response: &Response, to: &str) -> u64 {
     })
 }
 
+/// Canonical KQL WHERE-clause pattern selecting one element by `:id`.
+pub(crate) fn element_id_pattern(kind: anda_kip::ElementKind) -> &'static str {
+    match kind {
+        anda_kip::ElementKind::Concept => "?e CONCEPT {id: :id}",
+        anda_kip::ElementKind::Proposition => "?e PROPOSITION (id: :id)",
+        anda_kip::ElementKind::Assertion => "?e ASSERTION {id: :id}",
+        anda_kip::ElementKind::Evidence => "?e EVIDENCE {id: :id}",
+        anda_kip::ElementKind::Activity => "?e ACTIVITY {id: :id}",
+    }
+}
+
+/// Every element id that a committed `PURGE` response erased.
+pub(crate) fn purged_ids(response: &Response) -> std::collections::BTreeSet<String> {
+    ok_result(response)
+        .and_then(|result| result.get("changes"))
+        .and_then(Json::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|change| change["op"] == "purge")
+        .filter_map(|change| change["id"].as_str().map(str::to_string))
+        .collect()
+}
+
 /// The Change Envelope entries of the first result that match.
 fn count_changes(response: &Response, matches: impl Fn(&Json) -> bool) -> u64 {
     let Some(result) = ok_result(response) else {
@@ -364,7 +411,7 @@ pub(crate) fn observation_manifest(ingest: &IngestContext) -> String {
 /// observed, and flattening four turns into one payload would leave a later
 /// reader unable to tell the user's words from the assistant's — which is the
 /// distinction an attributed claim rests on.
-fn evidence_class(role: &str) -> &'static str {
+pub(crate) fn evidence_class(role: &str) -> &'static str {
     match role {
         "user" => "user_statement",
         "assistant" => "agent_statement",

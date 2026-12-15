@@ -16,15 +16,23 @@ doctest = false
 [[bin]]
 name = "anda_brain"
 path = "src/bin/main.rs"
-# The service binary is the full product: it serves the wiki routes and the
-# MCP endpoint, so it cannot be built from the lean default library.
+# The service binary serves the core memory, wiki and MCP endpoints; enable
+# `autonomous` (or `learning`) as well for runtime inbox/outcome/governance routes.
 required-features = ["mcp", "wiki"]
+
+[[test]]
+name = "attention_contracts"
+required-features = ["autonomous"]
 
 [features]
 default = []
+# Optional autonomous governance runtime: persistent Watch/wake scheduling,
+# semantic Watch evaluation, four-way action gate, authenticated runtime API,
+# off-graph Recall receipts and independent consequence/utility/trust loops.
+autonomous = []
 # Trusted trial/settlement/review runtime and read-only Recall applicability.
 # Explicit host bindings are required; compilation installs no production scheduler.
-learning = []
+learning = ["autonomous"]
 # Isolated host-only experiment controls; no HTTP clock override or learning enablement.
 experiments = ["dep:sha2", "anda_cognitive_nexus/simulation"]
 # Structured wiki: documents, versions, ACL-scoped reads, OKF import/export,

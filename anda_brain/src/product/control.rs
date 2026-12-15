@@ -87,7 +87,10 @@ pub(crate) struct Control {
     pub tasks: crate::runtime::DurableTasks,
 }
 impl Control {
-    pub async fn connect(db: Arc<AndaDB>) -> Result<Arc<Self>, BoxError> {
+    pub async fn connect(
+        db: Arc<AndaDB>,
+        tasks: crate::runtime::DurableTasks,
+    ) -> Result<Arc<Self>, BoxError> {
         let journal = crate::journal::Journal::new(db.object_store(), "memory-product/v1".into());
         let state = match journal.read::<ControlState>("state").await? {
             Some(state) => state.value,
@@ -105,7 +108,7 @@ impl Control {
             vocabulary_gate: Arc::new(tokio::sync::Mutex::new(())),
             journal,
             state: parking_lot::RwLock::new(state),
-            tasks: Default::default(),
+            tasks,
         }))
     }
     pub fn epoch(&self) -> u64 {

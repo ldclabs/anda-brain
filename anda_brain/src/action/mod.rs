@@ -298,13 +298,7 @@ pub struct ActionStatus {
     pub operator_retries: u32,
 }
 
-fn digest_valid(value: &str) -> bool {
-    value.strip_prefix("sha256:").is_some_and(|v| {
-        v.len() == 64
-            && v.bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    })
-}
+use crate::kip::{is_sha256_digest as digest_valid, is_valid_principal as principal_valid};
 fn dispatch_reference(scope: &RuntimeScope, attempt_id: &str) -> Result<String, BoxError> {
     Ok(format!(
         "dispatch/v1/{}",
@@ -312,10 +306,4 @@ fn dispatch_reference(scope: &RuntimeScope, attempt_id: &str) -> Result<String, 
             &serde_json::json!({"scope":scope,"attempt_id":attempt_id})
         )?[7..]
     ))
-}
-fn principal_valid(value: &str) -> bool {
-    value.starts_with("kip:principal:")
-        && value.len() <= 256
-        && value != anda_cognitive_nexus::governance::SYSTEM_PRINCIPAL
-        && value != anda_cognitive_nexus::governance::ANONYMOUS_PRINCIPAL
 }

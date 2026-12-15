@@ -1056,6 +1056,7 @@ impl RecallAgent {
         self.hook
             .on_conversation_end(Self::NAME, conversation)
             .await;
+        #[cfg(feature = "autonomous")]
         if let Some(receipts) = &self.receipts {
             receipts
                 .issue_packet(
@@ -1079,35 +1080,43 @@ impl RecallAgent {
         })
     }
     async fn utility_ranks(&self, items: &[MemoryItem]) -> BTreeMap<String, f64> {
-        let Some(utility) = self.utility.as_ref().and_then(|u| u.upgrade()) else {
-            return BTreeMap::new();
-        };
-        let mut slots = BTreeMap::new();
-        let mut pins = Vec::new();
-        for item in items {
-            let mut found = Vec::new();
-            crate::assess::collect_entity_objects(&item.content, &mut |_, row| {
-                if let Ok(p) = crate::recall_receipt::pin(&json!(row)) {
-                    found.push(p);
-                }
-            });
-            found.sort_by(|a, b| a.id.cmp(&b.id));
-            found.dedup();
-            if found.len() == 1 && found[0].id.starts_with("C-") {
-                slots.insert(item.id.clone(), found[0].id.clone());
-                pins.push(found.remove(0));
-            }
+        #[cfg(not(feature = "autonomous"))]
+        {
+            let _ = items;
+            BTreeMap::new()
         }
-        // Optional ranking must not hold up or broaden required Recall reads.
-        let ranks = tokio::time::timeout(Duration::from_millis(500), utility.rank(&pins))
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or_default();
-        slots
-            .into_iter()
-            .filter_map(|(slot, id)| ranks.get(&id).map(|v| (slot, *v)))
-            .collect()
+        #[cfg(feature = "autonomous")]
+        {
+            let Some(utility) = self.utility.as_ref().and_then(|u| u.upgrade()) else {
+                return BTreeMap::new();
+            };
+            let mut slots = BTreeMap::new();
+            let mut pins = Vec::new();
+            for item in items {
+                let mut found = Vec::new();
+                crate::assess::collect_entity_objects(&item.content, &mut |_, row| {
+                    if let Ok(p) = crate::recall_receipt::pin(&json!(row)) {
+                        found.push(p);
+                    }
+                });
+                found.sort_by(|a, b| a.id.cmp(&b.id));
+                found.dedup();
+                if found.len() == 1 && found[0].id.starts_with("C-") {
+                    slots.insert(item.id.clone(), found[0].id.clone());
+                    pins.push(found.remove(0));
+                }
+            }
+            // Optional ranking must not hold up or broaden required Recall reads.
+            let ranks = tokio::time::timeout(Duration::from_millis(500), utility.rank(&pins))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+            slots
+                .into_iter()
+                .filter_map(|(slot, id)| ranks.get(&id).map(|v| (slot, *v)))
+                .collect()
+        }
     }
 }
 

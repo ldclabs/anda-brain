@@ -116,6 +116,7 @@ impl ActionRuntime {
         directory: Arc<crate::attention::Directory>,
         bindings: Arc<ActionBindings>,
         automatic: bool,
+        tasks: crate::runtime::DurableTasks,
         evaluator: Option<RuntimePin>,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -126,18 +127,12 @@ impl ActionRuntime {
             bindings,
             automatic,
             gate: Mutex::new(()),
-            tasks: Default::default(),
+            tasks,
             resume_bindings: Default::default(),
         })
     }
-    pub(crate) fn is_busy(&self) -> bool {
-        self.tasks.is_busy()
-    }
     pub(crate) fn bind_receipts(&self, receipts: Arc<crate::recall_receipt::RecallReceipts>) {
         *self.receipts.write() = Some(receipts);
-    }
-    pub(crate) async fn shutdown(&self) {
-        self.tasks.shutdown().await;
     }
     pub(crate) fn per_pass(&self) -> usize {
         self.bindings.limits.per_pass

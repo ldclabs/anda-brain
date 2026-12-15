@@ -92,6 +92,22 @@ impl Journal {
         .await
     }
 
+    #[cfg(feature = "autonomous")]
+    pub(crate) async fn upsert<T: Serialize + DeserializeOwned>(
+        &self,
+        key: &str,
+        value: &T,
+    ) -> Result<(), BoxError> {
+        crate::persisted::upsert(
+            self.store.as_ref(),
+            &self.path(key),
+            value,
+            MAX_BYTES as u64,
+            "learning journal",
+        )
+        .await
+    }
+
     /// One-time import of the v1 catalog, which admitted at most 32 jobs.
     /// Overflow is an error, never a claim of complete discovery.
     #[cfg(feature = "learning")]

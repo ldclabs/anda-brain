@@ -780,6 +780,7 @@ async fn structured_and_markdown_surfaces_share_one_budgeted_semantic_packet() {
     space.close().await.unwrap();
 }
 
+#[cfg(feature = "autonomous")]
 #[tokio::test]
 async fn r6_recall_delivery_receipts_bind_actual_versions_without_graph_writes() {
     let (_app, space, _) = setup(

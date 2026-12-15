@@ -74,6 +74,20 @@ impl Directory {
         )
         .await
     }
+    pub(crate) async fn upsert<T: Serialize + DeserializeOwned>(
+        &self,
+        key: &str,
+        value: &T,
+    ) -> Result<(), BoxError> {
+        crate::persisted::upsert(
+            self.store.as_ref(),
+            &self.path(key),
+            value,
+            MAX_BYTES,
+            "attention",
+        )
+        .await
+    }
     async fn root(&self) -> Result<Versioned<Root>, BoxError> {
         if self.read::<Root>("root").await?.is_none() {
             self.put(
