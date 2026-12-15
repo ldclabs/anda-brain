@@ -20,7 +20,7 @@ var (
 	timeoutSec int
 )
 
-const Version = "0.13.8"
+const Version = "0.14.0"
 
 func newClient() *api.Client {
 	client := api.NewClient(baseURL, spaceID, token)

@@ -3,7 +3,7 @@
 **[English](TRUST_RUNTIME.md) | [中文](TRUST_RUNTIME_cn.md)**
 
 The trust runtime produces governed source-calibration proposals and optionally applies them through
-Nexus 0.13.1's atomic trust/proposal/audit API. It is available in the lean library.
+Nexus 0.13.1's atomic trust/proposal/audit API. It requires the `autonomous` Cargo feature.
 Nothing is enabled by default; startup configuration never grants `manage_trust`.
 This is a source-weight policy, not Assertion confidence, factual truth, utility,
 Skill standing, or execution authority. The legacy `source_reliability` correction

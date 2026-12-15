@@ -13,7 +13,7 @@ Watch 版本和布防代次。未配置时保持 blocked；模型完成调用或
 完整 Chat Completions endpoint，并提供环境变量密钥；使用固定版本的模型部署，
 响应 `model` 必须与配置完全一致；实际 HTTP 客户端发送前还会核对请求 pin，
 修改配置副本不能重新标记旧客户端/endpoint。不会回退到 BYOK、Recall、Formation 或 Maintenance
-的模型；精简库可用，不依赖 `learning` feature。
+的模型；需要 `autonomous` Cargo feature，不依赖 `learning` feature。
 
 编译适配器使用单次非流式 JSON 请求、固定提示词、完整页面、temperature=0 和输出上限，
 不给模型工具。除 loopback 外要求 HTTPS，禁止跳转。提供商报错、拒答、模型替换、

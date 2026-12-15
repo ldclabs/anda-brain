@@ -7,7 +7,7 @@ description: |
   asks to use Anda Brain. Observer ingestion, runtime installation and trust
   governance require separate trusted-host authority.
 metadata:
-  version: 0.13.8
+  version: 0.14.0
   url: https://github.com/ldclabs/anda-brain/blob/main/skills/anda-brain/SKILL.md
   keywords:
     - long-term memory
@@ -729,6 +729,7 @@ promotes a draft onto an installed symbol: `POST /v1/{space_id}/schema/promote`
 with `{kind, from, to}`.
 
 These routes use structured JSON/CBOR POST bodies and JSON/CBOR/Markdown responses.
+They require the `autonomous` Cargo feature (included in release binaries and Docker).
 Runtime credentials are mandatory even on public/local Spaces. Configuration is
 installed before loading Spaces via `BRAIN_RUNTIME_CONFIG` or trusted Rust builders.
 The compiled `attention_inbox_v1` adapter persists a delivery; it does not prove
@@ -895,6 +896,9 @@ The service is configured via CLI arguments and environment variables:
 | AWS S3 | `cargo run -p anda_brain --features mcp,wiki -- aws` | `AWS_BUCKET`, `AWS_REGION` |
 | MCP HTTP | `cargo run -p anda_brain --features mcp,wiki -- local` then connect `/mcp/{space_id}` | `MCP_HTTP_ALLOWED_HOSTS`, bearer token |
 | MCP stdio | `cargo run -p anda_brain --features mcp,wiki -- mcp --space-id my_space_001 local` | `MCP_AUTH_TOKEN`, `LOCAL_DB_PATH` |
+
+Add `,autonomous` (`--features mcp,wiki,autonomous`) to match release binaries and
+Docker when enabling `BRAIN_RUNTIME_CONFIG`, runtime routes or runtime MCP tools.
 
 Maintenance parameters override the space policy for that run.
 `memory_strength_decay_factor` is accepted but ignored: decay is computed at read

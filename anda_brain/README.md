@@ -813,10 +813,13 @@ is [deploy/quick_start.md](../deploy/quick_start.md).
 
 ```toml
 # Memory only
-anda_brain = "0.13"
+anda_brain = "0.14"
 
-# The full surface
-anda_brain = { version = "0.13", features = ["mcp", "wiki"] }
+# Core service (memory + wiki + MCP)
+anda_brain = { version = "0.14", features = ["mcp", "wiki"] }
+
+# Full service (+ autonomous runtime)
+anda_brain = { version = "0.14", features = ["mcp", "wiki", "autonomous"] }
 ```
 
 `AppState` owns the Spaces, model configuration and background tasks; the binary in

@@ -24,13 +24,16 @@ jobs:
         run: cargo fmt --check
       - name: Run clippy
         run: cargo clippy --locked -p anda_brain --all-targets --all-features -- -D warnings
-      - name: Check library feature surfaces
+      - name: Check library and binary feature surfaces
         run: |
           cargo check --locked -p anda_brain --lib --no-default-features
           cargo check --locked -p anda_brain --lib --no-default-features --features wiki
           cargo check --locked -p anda_brain --lib --no-default-features --features mcp
+          cargo check --locked -p anda_brain --lib --no-default-features --features autonomous
           cargo check --locked -p anda_brain --lib --no-default-features --features experiments
           cargo check --locked -p anda_brain --lib --no-default-features --features learning,experiments
+          cargo check --locked -p anda_brain --all-targets --features mcp,wiki
+          cargo check --locked -p anda_brain --all-targets --features mcp,wiki,autonomous
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

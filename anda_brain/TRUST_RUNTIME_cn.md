@@ -3,7 +3,7 @@
 **[English](TRUST_RUNTIME.md) | [中文](TRUST_RUNTIME_cn.md)**
 
 信任运行时可生成受控的来源校准建议，并通过 Nexus 0.13.1 的原子 trust/提案/治理审计接口
-应用。精简库也可使用，默认关闭；启动配置绝不自动授予 `manage_trust`。它调整的是
+应用。需要 `autonomous` Cargo feature，默认关闭；启动配置绝不自动授予 `manage_trust`。它调整的是
 限定域内的来源权重，不是 Assertion confidence、事实真假、utility、Skill standing
 或执行权限。旧 `source_reliability` 更正计数继续是诊断，不用于校准。
 

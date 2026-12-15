@@ -18,7 +18,7 @@ versioned model deployment. The response's `model` must exactly match the config
 identifier. The resolved HTTP client also verifies the request pin before sending;
 changing a cloned binding cannot relabel an old client or endpoint. BYOK, Recall,
 Formation and Maintenance models are not fallback evaluators.
-This adapter is available in the lean library; it does not require `learning`.
+This adapter requires the `autonomous` Cargo feature; it does not require `learning`.
 
 The compiled `OpenAiWatchConfig` adapter sends one non-streaming JSON-only request
 with no tools, temperature 0, a fixed prompt, a complete immutable page and an output

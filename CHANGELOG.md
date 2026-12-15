@@ -4,16 +4,13 @@ All notable changes to the Anda Brain project.
 
 ## [Unreleased]
 
-- Entity briefings on Rust and Worker page distinct Propositions by their newest
-  in-scope Assertion. A new task can recall general memory on its first read.
-  Compact summaries label the belief status of the facts that fit the budget.
-  Insufficient belief keeps an action briefing ineligible, and even an empty
-  entity briefing retains its projection basis for expansion.
-- The Worker's Node.js version requirement now matches Vitest 5.
-- Rust dependencies move to `anda_core` 0.18, `anda_engine` 0.20, `cose2` 1,
-  `ic_auth_types` 0.11, `serde-saphyr` 3 and `cbor2` 1.3. CBOR responses are
-  encoded straight into their body buffer instead of through the generic
-  `std::io::Write` adapter; the wire format is unchanged.
+## [0.14.0] — 2026-12-15
+
+The Rust service, Go CLI and integration skill share version 0.14.0. The
+Cloudflare Worker package stays at 0.1.4.
+
+### Changed
+
 - The autonomous governance runtime (attention, action gate, runtime API and
   MCP runtime tools, Recall receipts, consequence/utility/trust) is behind a new
   `autonomous` Cargo feature; `learning` enables it. Release binaries and the
@@ -26,11 +23,27 @@ All notable changes to the Anda Brain project.
 - Each Space's AndaDB storage cache is capped at 256 MiB by default
   (`DB_CACHE_MAX_BYTES`). Load-shed responses carry the JSON error envelope.
   A failed Formation pass is retried after 10 seconds instead of 60.
+
+### Fixed
+
+- Entity briefings on Rust and Worker page distinct Propositions by their newest
+  in-scope Assertion. A new task can recall general memory on its first read.
+  Compact summaries label the belief status of the facts that fit the budget.
+  Insufficient belief keeps an action briefing ineligible, and even an empty
+  entity briefing retains its projection basis for expansion.
 - The `experiments` feature builds independently. Memory Interface briefings
   discard live search hits from a different snapshot. Space-token counts stay
   consistent during flush, and eviction retries run independently of Watch ticks.
 - Wiki neighbor expansion reads each immutable version once. Wiki batch writes
   and shutdown reconciliation finish in-flight writes before returning errors.
+
+### Dependencies
+
+- Rust dependencies move to `anda_core` 0.18, `anda_engine` 0.20, `cose2` 1,
+  `ic_auth_types` 0.11, `serde-saphyr` 3 and `cbor2` 1.3. CBOR responses are
+  encoded straight into their body buffer instead of through the generic
+  `std::io::Write` adapter; the wire format is unchanged.
+- The Worker's Node.js version requirement now matches Vitest 5.
 
 ## [0.13.8] — 2026-12-02
 

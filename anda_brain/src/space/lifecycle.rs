@@ -3,9 +3,10 @@ use super::*;
 
 impl AppState {
     /// Starts background maintenance tasks:
-    /// - Runs attention ticks and retries any previously failed evictions.
-    /// - Flushes active space databases every 5 minutes and evicts idle spaces
-    ///   (over 9 minutes) concurrently, without stalling the attention loop.
+    /// - Runs attention ticks (when the `autonomous` feature is enabled).
+    /// - Flushes active space databases every 5 minutes, evicts idle spaces
+    ///   (over 9 minutes), and retries previously failed evictions every 5
+    ///   seconds without stalling the attention loop.
     pub async fn start_background_tasks(&self, cancel_token: CancellationToken) {
         let flush_interval = Duration::from_secs(5 * 60);
         let idle_timeout_ms: u64 = 9 * 60 * 1000;
