@@ -1910,6 +1910,66 @@ async fn close_waits_for_memory_interface_work() {
 }
 
 #[tokio::test]
+async fn oversized_recall_keeps_the_typed_read_for_citations_and_usage() {
+    use crate::{agents::deserialize_messages, assess::RecallTrace, payload::StringOr};
+
+    let f = fixture("mi_large_read").await;
+    let created = anda_kip::execute_request(
+        f.space.memory.nexus().as_ref(),
+        &crate::kip::request_with(
+            r#"CREATE CONCEPT ?rule { TYPE "Insight" NAME "Release rule" SET ATTRIBUTES {summary: :summary, insight_class: "constraint"} }"#,
+            crate::kip::param("summary", "发布规则".repeat(1024)),
+        ),
+    )
+    .await;
+    let id = crate::kip::ok_result(&created).unwrap()["handles"]["rule"]
+        .as_str()
+        .unwrap();
+    let find = format!(r#"FIND(?c) WHERE {{ ?c CONCEPT {{id: "{id}"}} }} LIMIT 1"#);
+    // The first reply exceeds even the runner's generic cap. A second call
+    // puts that preview in an earlier, already appended history message.
+    f.script
+        .push(Step::Read(json!({"operations": vec![find; 12]})));
+    f.script.read("DESCRIBE PRIMER");
+    f.script.done();
+    let output = f
+        .space
+        .query(SELF_USER_ID, StringOr::String("Which rule?".into()))
+        .await
+        .unwrap();
+    let read = output.tool_calls[0].result.as_ref().unwrap();
+    assert!(read.is_error.is_none(), "{}", read.output["error"]);
+    assert!(read.output.to_string().len() > 128 * 1024);
+    let view = read.model_output.as_ref().unwrap();
+    assert!(view.text.len() <= 64 * 1024 && view.text.contains("LIMIT"));
+    let stored = f
+        .space
+        .recall
+        .conversations
+        .get_conversation(output.conversation.unwrap())
+        .await
+        .unwrap();
+    for messages in [
+        &output.chat_history,
+        &deserialize_messages(&stored.messages),
+    ] {
+        let trace = RecallTrace::from_messages(messages);
+        assert_eq!(trace.tools.len(), 2);
+        assert_eq!(trace.tools[0].call_id, output.tool_calls[0].call_id);
+        assert!(trace.tools[0].output.as_ref() == Some(&read.output));
+        assert_eq!(
+            crate::assess::extract_memory_citations(&trace)[0].entity,
+            id
+        );
+    }
+    assert_eq!(
+        f.space.ledger.get(id).await.unwrap().unwrap().recall_count,
+        1
+    );
+    f.space.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn recall_and_expansion_keep_the_snapshot_while_memory_changes() {
     let f = fixture("mi_snapshot").await;
     let nexus = f.space.memory.nexus();

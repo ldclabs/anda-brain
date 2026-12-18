@@ -5,13 +5,13 @@ pub mod prompts;
 mod recall;
 
 use anda_core::{
-    BoxError, ContentPart, Document, FunctionDefinition, Json, Message, Principal, Resource, Tool,
-    ToolGroupInfo, ToolOutput, Usage,
+    AgentOutput, BoxError, ContentPart, Document, FunctionDefinition, Json, Message, Principal,
+    Resource, Tool, ToolGroupInfo, ToolOutput, ToolPresentation, Usage,
 };
 use anda_db::{query::Fv, schema::DocumentId};
 use anda_engine::{
     context::{AgentCtx, BaseCtx, COMPACTION_CONTINUE_PROMPT, CompletionRunner},
-    extension::note::NoteContextConfig,
+    extension::{note::NoteContextConfig, shell::preview_output},
     memory::{Conversation, ConversationStatus, KipArgs, MemoryManagement, PrunedMessage},
     unix_ms,
 };
@@ -333,7 +333,7 @@ impl Tool<BaseCtx> for GuardedMemory {
         // rather than failing the pass.
         let mut request = match args.into_request() {
             Ok(request) => request,
-            Err(err) => return Ok(error_output(Response::from(err))),
+            Err(err) => return Ok(kip_output(Response::from(err))),
         };
         let mut commands = match request
             .operations
@@ -343,7 +343,7 @@ impl Tool<BaseCtx> for GuardedMemory {
         {
             Ok(commands) => commands,
             Err(err) => {
-                return Ok(error_output(
+                return Ok(kip_output(
                     Response::from(err).with_request_id(request.request_id.clone()),
                 ));
             }
@@ -357,7 +357,7 @@ impl Tool<BaseCtx> for GuardedMemory {
         if let Err(error) =
             kip::attach_host_bindings_for(&mut request, &commands, self.clock.now_ms())
         {
-            return Ok(error_output(Response::from(
+            return Ok(kip_output(Response::from(
                 anda_kip::KipError::not_authorized(error),
             )));
         }
@@ -369,7 +369,7 @@ impl Tool<BaseCtx> for GuardedMemory {
             && let Some(Observation(Some(observation))) = ctx.get_state::<Observation>()
             && let Err(error) = kip::attach_observation_for(&mut request, &commands, &observation)
         {
-            return Ok(error_output(Response::from(
+            return Ok(kip_output(Response::from(
                 anda_kip::KipError::not_authorized(error),
             )));
         }
@@ -384,14 +384,14 @@ impl Tool<BaseCtx> for GuardedMemory {
         };
         if let Some(intent) = &intent {
             if let Some(refusal) = intent.refusal_for(&commands) {
-                return Ok(error_output(Response::from(
+                return Ok(kip_output(Response::from(
                     anda_kip::KipError::not_authorized(refusal),
                 )));
             }
             if let Err(error) =
                 kip::attach_intent_bindings_for(&mut request, &commands, intent.bindings())
             {
-                return Ok(error_output(Response::from(
+                return Ok(kip_output(Response::from(
                     anda_kip::KipError::not_authorized(error),
                 )));
             }
@@ -399,7 +399,7 @@ impl Tool<BaseCtx> for GuardedMemory {
         let nexus = self.memory.nexus();
         let nexus = nexus.as_ref();
         if !formation {
-            return Ok(error_output(
+            return Ok(kip_output(
                 kip::execute_maintenance_commands(nexus, &request, &commands).await,
             ));
         }
@@ -416,7 +416,7 @@ impl Tool<BaseCtx> for GuardedMemory {
         };
         if !defines.is_empty() {
             if let Err(error) = crate::vocabulary::check_define_budget(nexus, defines.len()).await {
-                return Ok(error_output(Response::from(
+                return Ok(kip_output(Response::from(
                     anda_kip::KipError::constraint_violation(error),
                 )));
             }
@@ -429,20 +429,31 @@ impl Tool<BaseCtx> for GuardedMemory {
         if let Some(trace) = ctx.get_state::<crate::memory_interface::FormationTrace>() {
             trace.0.lock().record_with(&commands, &response);
         }
-        Ok(error_output(response))
+        Ok(kip_output(response))
     }
 }
 
-/// Wraps a KIP response as a tool output.
-///
-/// Anything short of `succeeded` is flagged as an error, `partial` included: a
-/// batch where one operation failed is not a clean result, and the
-/// per-operation detail the model needs to tell which is already in the
-/// payload.
-fn error_output(res: Response) -> ToolOutput<Response> {
+/// Match the engine's KIP preview budget for the guarded tools, which run
+/// through Brain's own execution gates instead of MemoryManagement::call.
+const KIP_PREVIEW_BYTES: usize = 64 * 1024;
+
+fn kip_output(res: Response) -> ToolOutput<Response> {
+    // Partial batches can contain durable writes. Preserve both levels of
+    // status for the host and flag every non-success for the model.
     let is_error = (!kip::succeeded(&res)).then_some(true);
     let mut output = ToolOutput::new(res);
     output.is_error = is_error;
+    if let Ok(text) = serde_json::to_string(&output.output)
+        && text.len() > KIP_PREVIEW_BYTES
+    {
+        const HINT: &str = "\n[KIP response truncated. Narrow reads with LIMIT or specific fields. Verify committed writes before retrying.]";
+        let mut preview = preview_output(&text, KIP_PREVIEW_BYTES - HINT.len()).text;
+        preview.push_str(HINT);
+        output.model_output = Some(ToolPresentation {
+            text: preview,
+            media: vec![],
+        });
+    }
     output
 }
 
@@ -515,17 +526,9 @@ pub(super) fn install_note_index(ctx: &AgentCtx) {
     });
 }
 
-/// Control flow returned by [`RunnerHost::after_turn`].
-pub(super) enum RunnerFlow {
-    /// Keep looping (the host may have queued a follow-up).
-    Continue,
-    /// The conversation converged; leave the runner loop cleanly.
-    Break,
-}
-
 /// Per-agent seams of the shared formation/maintenance runner loop
 /// ([`drive_runner_loop`]). Everything else — budget guards, the compaction
-/// arm, turn accounting, `append_runner_history`, the status three-state, the
+/// arm, turn accounting, `RunnerHistory`, the status three-state, the
 /// persistence throttle, the single failure exit with usage backfill and the
 /// tail Working flush — is identical between the two agents and lives in the
 /// driver. recall deliberately does not use this skeleton: its timeout
@@ -544,21 +547,13 @@ pub(super) trait RunnerHost {
     /// Marks the conversation Failed with `reason` and persists it.
     async fn mark_failed(&self, conversation: &mut Conversation, reason: String);
 
-    /// Host-specific convergence predicate for the current turn (formation
-    /// also treats an idle runner as done once the review pass has run).
-    fn turn_is_done(&self, runner: &CompletionRunner) -> bool;
-
     /// Runs on every successful (non-failed) turn, before the completed
     /// history push (formation clears `failed_reason` so the Failed-retry
     /// path converges to a clean snapshot; maintenance leaves it untouched).
     fn on_turn_success(&self, conversation: &mut Conversation);
 
-    /// Runs at the end of every non-terminal turn, after persistence. The
-    /// host decides whether the loop ends now (formation injects the pending
-    /// review follow-up when the runner idles and otherwise breaks as soon as
-    /// it is done) or defers to the runner's own `Ok(None)` exit on the next
-    /// iteration (maintenance).
-    fn after_turn(&mut self, runner: &mut CompletionRunner, is_done: bool) -> RunnerFlow;
+    /// Formation keeps its first pass open for a review of large inputs.
+    fn on_idle(&mut self, _runner: &mut CompletionRunner) {}
 }
 
 /// Shared runner loop driving one formation/maintenance conversation to a
@@ -570,8 +565,7 @@ pub(super) async fn drive_runner_loop<H: RunnerHost>(
     conversation: &mut Conversation,
 ) {
     let started_at_ms = unix_ms();
-    let mut replace_initial_input = true;
-    let mut persisted_runner_history_len = 0;
+    let mut history = RunnerHistory::default();
     let mut total_model_turns = 0usize;
     let mut accounted_runner_turns = 0usize;
     let mut unpersisted_turns = 0usize;
@@ -598,14 +592,12 @@ pub(super) async fn drive_runner_loop<H: RunnerHost>(
                 ));
             }
 
-            match compact_runner_if_needed(runner).await {
+            match history.compact_if_needed(runner, conversation).await {
                 Ok(true) => {
                     // The compaction handoff consumed one model turn, and the
                     // replacement runner restarts its own turn counter.
                     total_model_turns = total_model_turns.saturating_add(1);
                     accounted_runner_turns = runner.turns();
-                    persisted_runner_history_len = 0;
-                    replace_initial_input = false;
                 }
                 Ok(false) => {}
                 Err(err) => break 'run Some(format!("CompletionRunner error: {err:?}")),
@@ -620,21 +612,16 @@ pub(super) async fn drive_runner_loop<H: RunnerHost>(
             }
             match runner.next().await {
                 Ok(None) => break 'run None,
-                Ok(Some(res)) => {
+                Ok(Some(mut res)) => {
                     let runner_turns = runner.turns();
                     total_model_turns = total_model_turns
                         .saturating_add(runner_turns.saturating_sub(accounted_runner_turns));
                     accounted_runner_turns = runner_turns;
 
                     let now_ms = unix_ms();
-                    let is_done = host.turn_is_done(runner);
+                    let is_done = runner.is_done();
 
-                    append_runner_history(
-                        conversation,
-                        &res.chat_history,
-                        &mut persisted_runner_history_len,
-                        &mut replace_initial_input,
-                    );
+                    history.append(conversation, &mut res);
 
                     conversation.status = if res.failed_reason.is_some() {
                         ConversationStatus::Failed
@@ -665,15 +652,11 @@ pub(super) async fn drive_runner_loop<H: RunnerHost>(
                         unpersisted_turns = 0;
                     }
 
-                    // The assignment above only produces Failed/Completed/
-                    // Working; there is no in-flight cancellation path, so
-                    // Failed is the only terminal state to check here.
-                    if conversation.status == ConversationStatus::Failed {
+                    if conversation.status != ConversationStatus::Working {
                         break 'run None;
                     }
-
-                    if let RunnerFlow::Break = host.after_turn(runner, is_done) {
-                        break 'run None;
+                    if runner.is_idle() {
+                        host.on_idle(runner);
                     }
                 }
                 Err(err) => break 'run Some(format!("CompletionRunner error: {err:?}")),
@@ -775,51 +758,131 @@ fn queued_runner_tokens(runner: &CompletionRunner) -> u64 {
         .sum()
 }
 
-pub(super) async fn compact_runner_if_needed(
-    runner: &mut CompletionRunner,
-) -> Result<bool, BoxError> {
-    // A finished runner must never be handed off: finalize() rejects it with
-    // "completion already finalized", and surfacing that as a loop failure
-    // would flip an already-persisted Completed conversation to Failed with
-    // zeroed usage. Bound-mode hosts (maintenance) reach this arm on the
-    // iteration right after convergence, before `runner.next()` returns
-    // `Ok(None)`.
-    if runner.is_done() {
-        return Ok(false);
-    }
-    if !runner.needs_compaction_with(|| queued_runner_tokens(runner)) {
-        return Ok(false);
+/// Each runner returns cumulative history until a handoff starts a new segment.
+/// The first segment replaces the submitted input. Later segments append.
+#[derive(Default)]
+struct RunnerHistory {
+    started: bool,
+    appended: usize,
+}
+
+impl RunnerHistory {
+    fn append(&mut self, conversation: &mut Conversation, output: &mut AgentOutput) {
+        if output.chat_history.is_empty() {
+            return;
+        }
+        if !self.started {
+            conversation.messages.clear();
+            self.started = true;
+        }
+
+        // Only finalized outputs (including handoffs) carry executed calls.
+        // Replace previews in the host copy, never in the runner's next input.
+        if output.tool_calls.iter().any(|call| {
+            call.result
+                .as_ref()
+                .is_some_and(|r| r.model_output.is_some())
+        }) {
+            let start = conversation.messages.len() - self.appended;
+            Self::restore_kip_results(output, &mut conversation.messages[start..]);
+        }
+        let history = &output.chat_history;
+        let new_messages = history.get(self.appended..).unwrap_or(history);
+        conversation.append_messages(new_messages.to_vec());
+        self.appended = history.len();
     }
 
-    // handoff()'s internal finalize mem::takes total_usage/tools_usage into an
-    // output that handoff drops when the summarization turn itself fails
-    // (refusal, cancellation, empty summary), which would make the caller's
-    // failure-exit backfill record zero. Early handoff errors leave the totals
-    // untouched, so restore only when they were actually drained.
-    let pre_usage = runner.total_usage().clone();
-    let pre_tools_usage = runner.tools_usage().clone();
-    match runner.handoff(None).await {
-        Ok((mut compacted, output)) => {
-            compacted.accumulate(&output.usage);
-            compacted.accumulate_tools_usage(&output.tools_usage);
-            // handoff() already resumes a task it interrupted (a tool round
-            // folded into the summary), and queued input such as Formation's
-            // review moves the task on by itself. Only a runner left with
-            // nothing to send needs the prompt, or two would share one turn.
-            if compacted.is_idle() {
-                compacted.follow_up(COMPACTION_CONTINUE_PROMPT.to_string());
+    fn restore_kip_results(output: &mut AgentOutput, recorded: &mut [Json]) {
+        // The engine preserves request order even for parallel, idless calls.
+        let mut calls = output.tool_calls.iter();
+        for (index, message) in output.chat_history.iter_mut().enumerate() {
+            let mut restored = false;
+            for part in &mut message.content {
+                if let ContentPart::ToolOutput {
+                    name,
+                    call_id,
+                    output,
+                    ..
+                } = part
+                    && let Some(call) = calls.next()
+                    && call.name == *name
+                    && call.call_id == *call_id
+                    && let Some(result) = &call.result
+                    && let Some(view) = &result.model_output
+                    && result.output["kip"] == anda_kip::KIP_VERSION
+                    && ToolPresentation::from_output(output).as_ref() == Some(view)
+                {
+                    output.clone_from(&result.output);
+                    restored = true;
+                }
             }
-            *runner = compacted;
-            Ok(true)
+            if restored && let Some(previous) = recorded.get_mut(index) {
+                *previous = serde_json::json!(message);
+            }
         }
-        Err(err) => {
-            if usage_is_empty(runner.total_usage()) {
-                runner.accumulate(&pre_usage);
+    }
+
+    async fn compact_if_needed(
+        &mut self,
+        runner: &mut CompletionRunner,
+        conversation: &mut Conversation,
+    ) -> Result<bool, BoxError> {
+        // A finished runner must never be handed off: finalize() rejects it with
+        // "completion already finalized", and surfacing that as a loop failure
+        // would flip an already-persisted Completed conversation to Failed with
+        // zeroed usage.
+        if runner.is_done() {
+            return Ok(false);
+        }
+        if !runner.needs_compaction_with(|| queued_runner_tokens(runner)) {
+            return Ok(false);
+        }
+
+        // handoff()'s internal finalize mem::takes total_usage/tools_usage into an
+        // output that handoff drops when the summarization turn itself fails
+        // (refusal, cancellation, empty summary), which would make the caller's
+        // failure-exit backfill record zero. Early handoff errors leave the totals
+        // untouched, so restore only when they were actually drained.
+        let pre_usage = runner.total_usage().clone();
+        let pre_tools_usage = runner.tools_usage().clone();
+        let previous_len = runner.chat_history().len();
+        match runner.handoff(None).await {
+            Ok((mut compacted, mut output)) => {
+                // A handoff executes pending calls before summarizing. Save their
+                // replies with the old segment, excluding the internal summary
+                // prompt and answer. The new segment starts with that answer.
+                let replies = output
+                    .chat_history
+                    .iter()
+                    .skip(previous_len)
+                    .take_while(|message| message.role == "tool")
+                    .count();
+                output.chat_history.truncate(previous_len + replies);
+                // Keep the original input if the adapter omitted turn history.
+                self.started = true;
+                self.append(conversation, &mut output);
+                self.appended = 0;
+                compacted.accumulate(&output.usage);
+                compacted.accumulate_tools_usage(&output.tools_usage);
+                // handoff() already resumes a task it interrupted (a tool round
+                // folded into the summary), and queued input such as Formation's
+                // review moves the task on by itself. Only a runner left with
+                // nothing to send needs the prompt, or two would share one turn.
+                if compacted.is_idle() {
+                    compacted.follow_up(COMPACTION_CONTINUE_PROMPT.to_string());
+                }
+                *runner = compacted;
+                Ok(true)
             }
-            if runner.tools_usage().is_empty() {
-                runner.accumulate_tools_usage(&pre_tools_usage);
+            Err(err) => {
+                if usage_is_empty(runner.total_usage()) {
+                    runner.accumulate(&pre_usage);
+                }
+                if runner.tools_usage().is_empty() {
+                    runner.accumulate_tools_usage(&pre_tools_usage);
+                }
+                Err(err)
             }
-            Err(err)
         }
     }
 }
@@ -957,40 +1020,13 @@ pub(super) fn push_completed_history(
     }
 }
 
-pub(super) fn append_runner_history(
-    conversation: &mut Conversation,
-    chat_history: &[Message],
-    persisted_runner_history_len: &mut usize,
-    replace_existing: &mut bool,
-) {
-    if chat_history.is_empty() {
-        return;
-    }
-
-    if *replace_existing {
-        conversation.messages.clear();
-        *replace_existing = false;
-    }
-
-    // Runner output is cumulative only within the current runner. After compaction,
-    // the new runner starts from the handoff summary rather than the old full history.
-    let incoming_len = chat_history.len();
-    let new_messages = if incoming_len >= *persisted_runner_history_len {
-        chat_history[*persisted_runner_history_len..].to_vec()
-    } else {
-        chat_history.to_vec()
-    };
-    conversation.append_messages(new_messages);
-    *persisted_runner_history_len = incoming_len;
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        HISTORY_DOCUMENT_MAX_BYTES, TRUNCATED_MARKER, append_runner_history, history_document,
+        HISTORY_DOCUMENT_MAX_BYTES, RunnerHistory, TRUNCATED_MARKER, history_document,
         push_completed_history, runner_history_is_complete,
     };
-    use anda_core::Message;
+    use anda_core::{AgentOutput, Message};
     use anda_engine::memory::{Conversation, ConversationStatus};
     use parking_lot::RwLock;
     use serde_json::json;
@@ -1150,38 +1186,22 @@ mod tests {
     #[test]
     fn append_runner_history_appends_after_runner_reset_without_clearing() {
         let mut conversation = Conversation::default();
-        let mut persisted_runner_history_len = 0;
-        let mut replace_existing = true;
-        conversation.append_messages(vec![Message {
-            role: "user".to_string(),
-            content: vec!["original input".to_string().into()],
-            ..Default::default()
-        }]);
+        let mut history = RunnerHistory::default();
+        conversation.messages.push(json!("original input"));
 
-        append_runner_history(
-            &mut conversation,
-            &[Message {
-                role: "assistant".to_string(),
-                content: vec!["first runner draft".to_string().into()],
-                ..Default::default()
-            }],
-            &mut persisted_runner_history_len,
-            &mut replace_existing,
-        );
+        let mut output = AgentOutput::default();
+        output.chat_history.push(Message {
+            role: "assistant".into(),
+            content: vec!["first runner draft".to_string().into()],
+            ..Default::default()
+        });
+        history.append(&mut conversation, &mut output);
+        history.append(&mut conversation, &mut output);
         assert_eq!(conversation.messages.len(), 1);
 
-        persisted_runner_history_len = 0;
-        replace_existing = false;
-        append_runner_history(
-            &mut conversation,
-            &[Message {
-                role: "assistant".to_string(),
-                content: vec!["compacted runner summary".to_string().into()],
-                ..Default::default()
-            }],
-            &mut persisted_runner_history_len,
-            &mut replace_existing,
-        );
+        history.appended = 0;
+        output.chat_history[0].content = vec!["compacted runner summary".to_string().into()];
+        history.append(&mut conversation, &mut output);
 
         let messages = serde_json::to_string(&conversation.messages).unwrap();
         assert!(messages.contains("first runner draft"));

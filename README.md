@@ -177,8 +177,9 @@ those belong to explicit, authorized paths.
 
 **Memory**
 
-- Natural-language Formation and Recall; structured Recall with citations and a
-  `found` flag; optional hard token **budgets** for Recall packets.
+- Natural-language Formation and Recall. Structured Recall returns a `found`
+  flag and citations from the full read trace even when the model receives a
+  preview. Recall packets support optional hard token **budgets**.
 - Model-free **probe** ("do I know anything about this?") with a negative cache.
 - **Attention recall**: fired Watches and due Commitments, ordered and cursor-paged.
 - **Pinning**, explicit **forgetting** with dry runs, and governed erasure plans.

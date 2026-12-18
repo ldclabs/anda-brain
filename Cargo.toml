@@ -34,7 +34,7 @@ axum = { version = "0.8", features = [
   "query",
 ], default-features = true }
 anda_core = "0.18"
-anda_engine = "0.20"
+anda_engine = "0.21"
 anda_object_store = "0.14"
 anda_db = { version = "0.14", features = ["full"] }
 anda_db_tfs = { version = "0.14", features = ["full"] }
@@ -69,7 +69,7 @@ tiktoken-rs = "0.12.1"
 # 0.1.49 made mimalloc v3 the default (the `v3` feature is gone; `v2` opts back).
 mimalloc = { version = "0.1.52" }
 rand = "0.10"
-rmcp = { version = "3.12", features = [
+rmcp = { version = "3.16", features = [
   "macros",
   "schemars",
   "server",

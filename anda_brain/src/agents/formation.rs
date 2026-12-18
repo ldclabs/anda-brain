@@ -24,7 +24,7 @@ use std::{
     },
 };
 
-use super::{BrainHook, PERSON_BY_KEY, RunnerFlow, RunnerHost, drive_runner_loop, first_row};
+use super::{BrainHook, PERSON_BY_KEY, RunnerHost, drive_runner_loop, first_row};
 use crate::types::FormationInput;
 
 const REVIEW_INSTRUCTIONS: &str = include_str!("../../assets/BrainFormationReview.md");
@@ -741,7 +741,12 @@ impl FormationAgent {
             },
             vec![],
         );
-        runner.set_unbound(true);
+        // Keep the first pass open only when a review needs it. Otherwise
+        // finalize at convergence so the host gets the executed tool results.
+        runner.set_unbound(review_prompt.is_some());
+        if review_prompt.is_none() {
+            runner.set_stale_tool_output_pruning(Some(Default::default()));
+        }
 
         let mut host = FormationRunnerHost {
             agent: self,
@@ -783,10 +788,6 @@ impl RunnerHost for FormationRunnerHost<'_> {
             .await;
     }
 
-    fn turn_is_done(&self, runner: &CompletionRunner) -> bool {
-        runner.is_done() || runner.is_idle() && self.review_prompt.is_none()
-    }
-
     fn on_turn_success(&self, conversation: &mut Conversation) {
         // Clears a previous attempt's failure so the process_loop Failed
         // retry converges to a clean Completed snapshot.
@@ -794,21 +795,12 @@ impl RunnerHost for FormationRunnerHost<'_> {
         self.trace.persist_into(conversation);
     }
 
-    fn after_turn(&mut self, runner: &mut CompletionRunner, is_done: bool) -> RunnerFlow {
-        if runner.is_idle()
-            && let Some(prompt) = self.review_prompt.take()
-        {
+    fn on_idle(&mut self, runner: &mut CompletionRunner) {
+        if let Some(prompt) = self.review_prompt.take() {
             // Keep the write receipts, bound ids and readbacks the review needs.
-            // The shared loop compacts when necessary; pruning all tool results
-            // here would discard the very evidence this follow-up must inspect.
+            // This pass skips stale-output pruning even before the review.
+            runner.set_unbound(false);
             runner.follow_up(prompt);
-            return RunnerFlow::Continue;
-        }
-
-        if is_done {
-            RunnerFlow::Break
-        } else {
-            RunnerFlow::Continue
         }
     }
 }
@@ -2745,6 +2737,15 @@ mod tests {
         space.formation.process_one(&ctx, &mut conversation).await;
 
         assert_eq!(conversation.status, ConversationStatus::Completed);
+        let trace = crate::assess::RecallTrace::from_messages(
+            &crate::agents::deserialize_messages(&conversation.messages),
+        );
+        assert_eq!(trace.tools.len(), 1);
+        assert_eq!(trace.tools[0].call_id.as_deref(), Some("primer"));
+        assert_eq!(
+            trace.tools[0].output.as_ref().unwrap()["status"],
+            "succeeded"
+        );
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), 3, "{requests:#?}");
         assert!(requests[1].contains(COMPACTION_PROMPT.trim()));

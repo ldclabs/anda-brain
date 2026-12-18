@@ -4,6 +4,27 @@ All notable changes to the Anda Brain project.
 
 ## [Unreleased]
 
+## [0.14.1] — 2026-12-18
+
+The Rust service, Go CLI and integration skill share version 0.14.1. The
+Cloudflare Worker package stays at 0.1.4.
+
+### Changed
+
+- The Rust service uses `anda_engine` 0.21.0 and `rmcp` 3.16. Guarded KIP tools
+  show the model at most 64 KiB per response. Oversized Wiki reads retain a
+  continuous byte range, and large searches return complete citation references.
+- Maintenance and Formation passes without a review let the engine fold older
+  tool outputs as context fills. Formation reviews retain the receipts they need.
+- Recall budget limits and reference offsets are checked at runtime. Tool
+  schemas describe the ranges without numeric keywords that prevent strict
+  decoding.
+
+### Fixed
+
+- Completed conversations retain structured KIP results for citations, scope
+  checks and usage accounting, including calls executed during a context handoff.
+
 ## [0.14.0] — 2026-12-15
 
 The Rust service, Go CLI and integration skill share version 0.14.0. The

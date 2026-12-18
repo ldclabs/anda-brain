@@ -1,5 +1,5 @@
 //! Per-host model-call permits, independent of HTTP/MCP request admission.
-use anda_core::{AgentOutput, BoxError, BoxPinFut, CompletionRequest, Json};
+use anda_core::{AgentOutput, BoxError, BoxPinFut, CompletionRequest, Json, ModelEffort};
 use anda_engine::model::{CompletionFeaturesDyn, Model, Models};
 use std::{collections::BTreeSet, sync::Arc};
 use tokio::sync::Semaphore;
@@ -39,6 +39,21 @@ impl CompletionFeaturesDyn for LimitedCompletion {
     }
     fn prune_tool_interactions(&self, history: &mut Vec<Json>) {
         self.inner.prune_tool_interactions(history);
+    }
+    fn prune_inline_media(&self, history: &mut Vec<Json>) {
+        self.inner.prune_inline_media(history);
+    }
+    fn prune_stale_tool_outputs(
+        &self,
+        history: &mut Vec<Json>,
+        keep_recent: usize,
+        min_bytes: usize,
+    ) -> usize {
+        self.inner
+            .prune_stale_tool_outputs(history, keep_recent, min_bytes)
+    }
+    fn supports_tool_additions(&self, effort: Option<ModelEffort>) -> bool {
+        self.inner.supports_tool_additions(effort)
     }
 }
 
@@ -109,6 +124,37 @@ mod tests {
                 })
             })
         }
+        fn prune_inline_media(&self, history: &mut Vec<Json>) {
+            history.clear();
+        }
+        fn prune_stale_tool_outputs(
+            &self,
+            history: &mut Vec<Json>,
+            keep_recent: usize,
+            min_bytes: usize,
+        ) -> usize {
+            history.push(serde_json::json!([keep_recent, min_bytes]));
+            1
+        }
+        fn supports_tool_additions(&self, effort: Option<ModelEffort>) -> bool {
+            matches!(effort, Some(ModelEffort::Low))
+        }
+    }
+
+    #[test]
+    fn limiting_model_calls_preserves_provider_history_and_tool_capabilities() {
+        let model = limit(
+            Model::with_completer(Arc::new(Echo("custom"))),
+            &Arc::new(Semaphore::new(1)),
+            &CancellationToken::new(),
+        );
+        let mut history = vec![];
+        assert_eq!(model.prune_stale_tool_outputs(&mut history, 3, 8192), 1);
+        assert_eq!(history, [serde_json::json!([3, 8192])]);
+        model.prune_inline_media(&mut history);
+        assert!(history.is_empty());
+        assert!(model.supports_tool_additions(Some(ModelEffort::Low)));
+        assert!(!model.supports_tool_additions(None));
     }
 
     #[tokio::test]

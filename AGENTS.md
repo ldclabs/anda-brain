@@ -33,7 +33,7 @@ write KIP directly.
 The service tracks KIP `70ba8f8` and `kip://profiles/cognitive-memory@2.0.0`
 (content digest `sha256:d9ac14b9…`; the draft rewrote 2.0.0 in place, so only the
 digest names a revision). It uses AndaDB 0.14, KIP and Cognitive Nexus 0.16,
-`anda_core` 0.17.4 and `anda_engine` 0.19 from crates.io. The engine's
+`anda_core` 0.18 and `anda_engine` 0.21 from crates.io. The engine's
 `tool_call` returns the tool output and `handoff` queues its own continuation
 prompt. The reference supplement is generated from the locked `anda_kip`.
 `scripts/sync-kip-reference.mjs` checks the source against `Cargo.lock`.

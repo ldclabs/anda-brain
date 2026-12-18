@@ -295,7 +295,7 @@ static DEFINITION: LazyLock<FunctionDefinition> = LazyLock::new(|| {
     "parameters":{"type":"object","additionalProperties":false,"properties":{
         "document":{"type":"string","description":"Exact registry ID; use index to discover IDs. No paths or URLs."},
         "section":{"type":["string","null"],"description":"Exact heading, syntax topic alias, index, or null."},
-        "offset":{"type":"integer","minimum":0,"description":"UTF-8 byte offset within the selected text, initially 0; then use next_offset."}
+        "offset":{"type":"integer","description":"Nonnegative UTF-8 byte offset within the selected text. Start at 0 and continue with next_offset."}
     },"required":["document","section","offset"]}
 })).unwrap()
 });
@@ -422,6 +422,17 @@ mod tests {
 
     #[test]
     fn invalid_identifiers_and_offsets_fail_closed() {
+        assert!(
+            DEFINITION.parameters["properties"]["offset"]
+                .get("minimum")
+                .is_none()
+        );
+        assert!(
+            serde_json::from_value::<ReferenceArgs>(
+                json!({"document":"syntax","section":null,"offset":-1})
+            )
+            .is_err()
+        );
         for document in ["../SPECIFICATION.md", "https://example.com", "unknown"] {
             assert!(
                 KipReferenceTool::execute(ReferenceArgs {

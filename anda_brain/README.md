@@ -16,7 +16,8 @@ language over REST or MCP; they never write KIP.
 
 This checkout tracks KIP `70ba8f8` and `kip://profiles/cognitive-memory@2.0.0`
 (content digest `sha256:d9ac14b9…`). It uses AndaDB 0.14, KIP and Cognitive
-Nexus 0.16, and `anda_engine` 0.19. `Cargo.lock` records the resolved versions.
+Nexus 0.16, `anda_core` 0.18, `anda_engine` 0.21 and `rmcp` 3.16. `Cargo.lock`
+records the resolved versions.
 
 For a known Concept, send `input: {"target_ref":"C-1","mode":"answer"}` with no query. The host reads incoming and outgoing claims in one bounded plan, with final belief and visible Evidence. It honors `scope`, `time`, and `after` without a planning model call.
 
@@ -93,6 +94,18 @@ Every model call carries the complete, version-pinned KIP 2.0 syntax, the Cognit
 Memory Profile, the applicable role cards and the deployment contract in its system
 prompt (see [Prompts and the KIP reference](#prompts-and-the-kip-reference)). The
 model writes KIP; the host decides what it is allowed to write.
+
+The runner limits individual tool responses to 128 KiB of model-facing text.
+The guarded KIP tools use a tighter 64 KiB preview and suggest narrower reads.
+The host keeps the full structured KIP results when a run finishes or hands off
+to a fresh context. Structured Recall citations identify retrieved records,
+including records that may fall outside a preview. Budgeted Recall has its own
+[packet and planning limits](API.md#recall-budget-contract).
+
+At 60% context use, Maintenance and Formation runs without a review can replace
+older tool outputs of at least 4 KiB with placeholders in subsequent requests.
+The four most recent outputs stay in the request history. Formation runs with a
+review skip this pruning so the review can inspect earlier write receipts.
 
 ### Formation — encoding (`formation_memory`)
 
@@ -535,6 +548,9 @@ The wiki is a Space's versioned reference memory — policies, manuals, SOPs, AP
   ACL checks and content selection use one document snapshot.
 - The TOC follows ATX headings independently of retrieval chunks; reads are capped at
   256 KiB and continue by byte range. Citations are verifiable `wiki://` URIs.
+  When a page exceeds the model's tool limit, `wiki_read` shortens the page and
+  reports the visible byte range. `wiki_search` can return citation excerpts and
+  source ranges so the model can fetch the matching text at the same version.
 - OKF import/export round-trips unknown YAML values.
 - **WikiDigest** (disabled by default) extracts graph claims from documents. It keeps
   per-document pending state, skips unchanged bodies, and withdraws an old claim only

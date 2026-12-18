@@ -4,8 +4,11 @@
 //! wiki evidence — the whole point of the subsystem is answers that can
 //! name their source.
 
-use anda_core::{BoxError, FunctionDefinition, Resource, Tool, ToolOutput};
-use anda_engine::{context::BaseCtx, unix_ms};
+use anda_core::{BoxError, FunctionDefinition, Resource, Tool, ToolOutput, ToolPresentation};
+use anda_engine::{
+    context::{BaseCtx, DEFAULT_MAX_TOOL_OUTPUT_BYTES},
+    unix_ms,
+};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -20,6 +23,76 @@ use super::{
 /// (public space, where the recall endpoint is world-reachable and its
 /// tools must not surface labeled documents — PRD §8.2).
 pub type WikiToolScope = Arc<dyn Fn() -> Option<Vec<String>> + Send + Sync>;
+
+// The runner's generic head/tail preview can split a citation or make a
+// byte_range skip the middle of a page. Keep the host result unchanged and
+// give the model a complete, smaller JSON value when necessary.
+fn wiki_output<T: serde::Serialize>(
+    result: T,
+    mut len: usize,
+    preview: impl Fn(&T, usize) -> serde_json::Value,
+) -> Result<ToolOutput<T>, BoxError> {
+    let mut out = ToolOutput::new(result);
+    if serde_json::to_vec(&out.output)?.len() <= DEFAULT_MAX_TOOL_OUTPUT_BYTES {
+        return Ok(out);
+    }
+    // Measure the encoded page, including JSON escapes. The zero-length
+    // fallback contains only fixed metadata and a direction for the next read.
+    loop {
+        let text = preview(&out.output, len).to_string();
+        if text.len() <= DEFAULT_MAX_TOOL_OUTPUT_BYTES {
+            out.model_output = Some(ToolPresentation {
+                text,
+                media: vec![],
+            });
+            return Ok(out);
+        }
+        if len == 0 {
+            return Err("wiki preview metadata exceeds tool output limit".into());
+        }
+        len /= 2;
+    }
+}
+
+fn search_output(result: WikiSearchOutput) -> Result<ToolOutput<WikiSearchOutput>, BoxError> {
+    let len = result.hits.len();
+    wiki_output(result, len, |result, count| {
+        let citations: Vec<_> = result.hits[..count]
+            .iter()
+            .map(|hit| {
+                let c = &hit.citation;
+                json!({"uri": c.uri, "doc_id": c.doc_id, "version_id": c.version_id,
+                   "byte_range": c.byte_range, "quote": c.quote})
+            })
+            .collect();
+        json!({
+            "truncated": true, "total_docs_matched": result.total_docs_matched,
+            "citations": citations, "hint": "Use wiki_read with the cited version and byte range."
+        })
+    })
+}
+
+fn read_output(result: WikiReadOutput) -> Result<ToolOutput<WikiReadOutput>, BoxError> {
+    let len = result
+        .content
+        .as_ref()
+        .map_or_else(|| result.toc.as_ref().map_or(0, Vec::len), String::len);
+    wiki_output(result, len, |page, len| {
+        let mut view = json!({
+            "doc_id": page.doc_id, "version_id": page.version_id, "size": page.size,
+            "is_current": page.is_current, "truncated": true,
+            "hint": "Continue with wiki_read range at the same version."
+        });
+        if let (Some((start, _)), Some(content)) = (page.byte_range, &page.content) {
+            let end = content.floor_char_boundary(len);
+            view["content"] = json!(&content[..end]);
+            view["byte_range"] = json!([start, start + end as u64]);
+        } else if let Some(entries) = &page.toc {
+            view["toc"] = json!(&entries[..len]);
+        }
+        view
+    })
+}
 
 #[derive(Clone)]
 pub struct WikiSearchTool {
@@ -108,7 +181,7 @@ impl Tool<BaseCtx> for WikiSearchTool {
     ) -> Result<ToolOutput<Self::Output>, BoxError> {
         let view = (self.scope)();
         let output = self.wiki.search_view(args, view.as_deref()).await?;
-        Ok(ToolOutput::new(output))
+        search_output(output)
     }
 }
 
@@ -137,7 +210,8 @@ impl Tool<BaseCtx> for WikiReadTool {
     fn description(&self) -> String {
         "Reads a wiki document progressively: 'toc' lists sections with anchors, 'section' \
          returns a heading and its descendants, 'range' slices exact bytes, 'full' returns the whole \
-         document. All text reads are capped at 256 KiB; use the returned byte range and truncated flag to continue. Prefer toc → section over full for long documents. Pass a version \
+         document when it fits. If truncated, continue with range from the returned byte_range end \
+         at the same version. Prefer toc → section over full for long documents. Pass a version \
          id to read history."
             .to_string()
     }
@@ -182,7 +256,7 @@ impl Tool<BaseCtx> for WikiReadTool {
     ) -> Result<ToolOutput<Self::Output>, BoxError> {
         let view = (self.scope)();
         let output = self.wiki.read_view(args, view.as_deref()).await?;
-        Ok(ToolOutput::new(output))
+        read_output(output)
     }
 }
 
@@ -259,6 +333,75 @@ impl Tool<BaseCtx> for WikiCommitTool {
 mod tests {
     use super::*;
     use crate::wiki::{WikiSearchMode, WikiSelector};
+
+    #[test]
+    fn large_wiki_pages_continue_at_the_last_visible_utf8_byte() {
+        let content = "文档\n\"🧠".repeat(18_000);
+        let start = 73;
+        let end = start + content.len() as u64;
+        let page = WikiReadOutput {
+            doc_id: 3,
+            version_id: 7,
+            is_current: true,
+            title: "Guide".into(),
+            status: "active".into(),
+            checksum: "hash".into(),
+            size: end,
+            toc: None,
+            content: Some(content.clone()),
+            byte_range: Some((start, end)),
+            truncated: false,
+        };
+        let out = read_output(page).unwrap();
+        assert!(!out.output.truncated);
+        assert_eq!(out.output.byte_range, Some((start, end)));
+        let text = out.model_output.unwrap().text;
+        assert!(text.len() <= DEFAULT_MAX_TOOL_OUTPUT_BYTES);
+        let view: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(view["version_id"], 7);
+        assert_eq!(view["truncated"], true);
+        let visible = view["content"].as_str().unwrap();
+        assert!(!visible.is_empty() && content.starts_with(visible));
+        assert_eq!(
+            view["byte_range"],
+            json!([start, start + visible.len() as u64])
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_wiki_search_keeps_whole_citations() {
+        use crate::wiki::tests::{commit_input, test_wiki};
+        let wiki = test_wiki("wiki_search_preview").await;
+        wiki.commit(
+            "alice".into(),
+            commit_input("Guide", "Widgets are blue."),
+            1000,
+        )
+        .await
+        .unwrap();
+        let mut result = wiki
+            .search(WikiSearchInput::from_query("Widgets".into()))
+            .await
+            .unwrap();
+        assert!(
+            search_output(result.clone())
+                .unwrap()
+                .model_output
+                .is_none()
+        );
+        let hit = &mut result.hits[0];
+        hit.doc_title = "长".repeat(DEFAULT_MAX_TOOL_OUTPUT_BYTES / 2);
+        let out = search_output(result).unwrap();
+        let text = out.model_output.unwrap().text;
+        assert!(text.len() <= DEFAULT_MAX_TOOL_OUTPUT_BYTES);
+        let view: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let citation = &out.output.hits[0].citation;
+        assert_eq!(view["citations"][0]["uri"], citation.uri);
+        assert_eq!(
+            view["citations"][0]["byte_range"],
+            json!(citation.byte_range)
+        );
+    }
 
     // The strict tool schemas force the model to send every key and declare
     // the optional ones nullable, so each Args type must accept explicit

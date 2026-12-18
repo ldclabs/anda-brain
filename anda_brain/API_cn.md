@@ -327,6 +327,10 @@ conformance 适配器的真实模型运行未作为证据记录。
 - 响应（JSON/CBOR）：`RpcResponse<RecallOutput>`
 - 响应（Markdown）：纯文本 `RecallOutput.answer`
 
+自由回答模式下，引用标识成功检索到的记录。单次 KIP 结果超过 64 KiB 时，模型收到预览，
+宿主仍用完整的结构化结果提取引用并检查作用域。仅凭引用无法判断模型是否看到了所有字段，
+或是否在回答中使用了该记录。直接调用只读 KIP 接口时，响应格式和限制保持不变。
+
 <a id="recall-budget-contract"></a>
 
 ### Recall 预算合同

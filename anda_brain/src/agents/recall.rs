@@ -27,10 +27,7 @@ use anda_kip::{KipError, KipErrorCode, Response};
 
 use crate::kip;
 
-use super::{
-    BrainHook, SELF_USER_ID, append_runner_history, compact_runner_if_needed,
-    push_completed_history,
-};
+use super::{BrainHook, RunnerHistory, SELF_USER_ID, kip_output, push_completed_history};
 use crate::types::{MemoryPolicy, RecallInput};
 mod budgeted;
 #[cfg(feature = "wiki")]
@@ -57,8 +54,8 @@ pub static FUNCTION_DEFINITION: LazyLock<FunctionDefinition> = LazyLock::new(|| 
                 "description": "Optional hard-budget memory packet mode. The host returns selected authorized items and coverage, not a free-form answer. A Space policy may enforce tighter limits. Null preserves the policy/default behavior.",
                 "properties": {
                     "tokenizer": {"type":"string","enum":[crate::recall_budget::TOKENIZER]},
-                    "max_tokens": {"type":"integer","minimum":1,"maximum":65536},
-                    "context_tokens": {"type":"integer","minimum":1,"maximum":131072}
+                    "max_tokens": {"type":"integer","description":"Packet token limit, 1 to 65536 inclusive."},
+                    "context_tokens": {"type":"integer","description":"Cumulative planning input token limit, 1 to 131072 inclusive."}
                 },
                 "required": ["tokenizer","max_tokens","context_tokens"],
                 "additionalProperties": false
@@ -188,12 +185,12 @@ impl Tool<BaseCtx> for TimedMemoryReadonly {
     ) -> Result<ToolOutput<Self::Output>, BoxError> {
         let mut request = match args.into_readonly_request() {
             Ok(request) => request,
-            Err(err) => return Ok(error_output(Response::from(err))),
+            Err(err) => return Ok(kip_output(Response::from(err))),
         };
         let mut commands = match request.parse_operations() {
             Ok(commands) => commands,
             Err(err) => {
-                return Ok(error_output(
+                return Ok(kip_output(
                     Response::from(err).with_request_id(request.request_id.clone()),
                 ));
             }
@@ -230,21 +227,8 @@ impl Tool<BaseCtx> for TimedMemoryReadonly {
         if let Some(attention) = &self.attention {
             attention.notice_read(&request, &res);
         }
-        Ok(error_output(res))
+        Ok(kip_output(res))
     }
-}
-
-/// Wraps a KIP response as a tool output.
-///
-/// Anything short of `succeeded` is flagged as an error, `partial` included: a
-/// batch where one operation failed is not a clean result, and the
-/// per-operation detail the model needs to tell which is already in the
-/// payload.
-fn error_output(res: Response) -> ToolOutput<Response> {
-    let is_error = (!kip::succeeded(&res)).then_some(true);
-    let mut output = ToolOutput::new(res);
-    output.is_error = is_error;
-    output
 }
 
 /// Reads the owning space's current [`MemoryPolicy`].
@@ -713,8 +697,7 @@ impl RecallAgent {
 
         let max_model_turns = self.max_model_turns();
         let started_at = now_ms;
-        let mut replace_initial_input = true;
-        let mut persisted_runner_history_len = 0;
+        let mut history = RunnerHistory::default();
         let mut last_output: Option<AgentOutput> = None;
         let mut total_model_turns = 0usize;
         let mut accounted_runner_turns = 0usize;
@@ -731,13 +714,16 @@ impl RecallAgent {
                     break 'run Some(RecallFailure::Timeout);
                 };
 
-                match timeout(remaining, compact_runner_if_needed(&mut runner)).await {
+                match timeout(
+                    remaining,
+                    history.compact_if_needed(&mut runner, &mut conversation),
+                )
+                .await
+                {
                     Ok(Ok(true)) => {
                         // Compaction is billed and consumes the same turn budget.
                         total_model_turns = total_model_turns.saturating_add(1);
                         accounted_runner_turns = runner.turns();
-                        persisted_runner_history_len = 0;
-                        replace_initial_input = false;
                     }
                     Ok(Ok(false)) => {}
                     Ok(Err(err)) => break 'run Some(RecallFailure::Runner(err)),
@@ -762,12 +748,7 @@ impl RecallAgent {
                         accounted_runner_turns = runner_turns;
 
                         let is_done = runner.is_done();
-                        append_runner_history(
-                            &mut conversation,
-                            &output.chat_history,
-                            &mut persisted_runner_history_len,
-                            &mut replace_initial_input,
-                        );
+                        history.append(&mut conversation, &mut output);
                         conversation.status = if output.failed_reason.is_some() {
                             ConversationStatus::Failed
                         } else if is_done {
@@ -1066,6 +1047,19 @@ mod tests {
         assert_eq!(RecallAgent::NAME, "recall_memory");
         assert_eq!(FUNCTION_DEFINITION.name, RecallAgent::NAME);
         assert_eq!(FUNCTION_DEFINITION.strict, Some(true));
+        // Strict decoders reject numeric bounds. RecallBudget enforces them
+        // after deserialization, including for requests from non-strict models.
+        let budget = &FUNCTION_DEFINITION.parameters["properties"]["budget"]["properties"];
+        for (field, maximum) in [("max_tokens", 65_536), ("context_tokens", 131_072)] {
+            assert_eq!(budget[field]["type"], "integer");
+            assert!(budget[field].get("minimum").is_none());
+            assert!(budget[field].get("maximum").is_none());
+            for value in [0, maximum + 1] {
+                let request: crate::recall_budget::RecallBudget =
+                    serde_json::from_value(serde_json::json!({(field): value})).unwrap();
+                assert!(request.validate().is_err());
+            }
+        }
         assert_eq!(
             FUNCTION_DEFINITION
                 .parameters

@@ -381,6 +381,12 @@ inline; the conformance adapter's real-model run is not recorded as evidence.
 - Response (JSON/CBOR): `RpcResponse<RecallOutput>`
 - Response (Markdown): plain `RecallOutput.answer`
 
+In free-form Recall, citations identify records retrieved by successful reads.
+For a KIP result over 64 KiB the model receives a preview, while the host uses
+the full structured result for citations and scope checks. A citation alone
+does not establish that the model saw every field or used it in the answer.
+Direct read-only KIP responses keep their existing format and limits.
+
 <a id="recall-budget-contract"></a>
 
 ### Recall budget contract

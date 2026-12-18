@@ -4,7 +4,7 @@ use anda_core::{
 };
 use anda_db::{collection::Collection, schema::DocumentId};
 use anda_engine::{
-    context::{AgentCtx, CompletionRunner},
+    context::AgentCtx,
     extension::note::NoteTool,
     local_date_hour,
     memory::{Conversation, ConversationRef, ConversationStatus, Conversations, MemoryManagement},
@@ -20,7 +20,7 @@ use std::{
     },
 };
 
-use super::{BrainHook, RunnerFlow, RunnerHost, SELF_USER_ID, drive_runner_loop};
+use super::{BrainHook, RunnerHost, SELF_USER_ID, drive_runner_loop};
 use crate::types::{MaintenanceAt, MaintenanceInput, MaintenanceScope};
 
 /// Resets the AtomicBool to false on drop (panic guard for processing flag).
@@ -442,16 +442,13 @@ impl MaintenanceAgent {
             vec![],
         );
 
+        runner.set_stale_tool_output_pruning(Some(Default::default()));
         let mut host = MaintenanceRunnerHost { agent: self };
         drive_runner_loop(&mut host, &mut runner, conversation).await;
     }
 }
 
-/// Maintenance's seams of the shared runner loop (`drive_runner_loop`).
-/// Unlike formation there is no review pass and no immediate break on a done
-/// turn: the loop terminates through the runner's own `Ok(None)` exit on the
-/// next iteration, and a successful turn never touches `failed_reason`
-/// (maintenance conversations are created fresh per cycle and never retried).
+/// Maintenance creates a fresh conversation per cycle and has no review pass.
 struct MaintenanceRunnerHost<'a> {
     agent: &'a MaintenanceAgent,
 }
@@ -475,15 +472,7 @@ impl RunnerHost for MaintenanceRunnerHost<'_> {
             .await;
     }
 
-    fn turn_is_done(&self, runner: &CompletionRunner) -> bool {
-        runner.is_done()
-    }
-
     fn on_turn_success(&self, _conversation: &mut Conversation) {}
-
-    fn after_turn(&mut self, _runner: &mut CompletionRunner, _is_done: bool) -> RunnerFlow {
-        RunnerFlow::Continue
-    }
 }
 
 #[cfg(test)]
@@ -554,8 +543,7 @@ mod tests {
     }
 
     /// Converges on the first turn (final answer, no tool calls) while
-    /// reporting input-token usage far above the compaction threshold, so the
-    /// loop iteration right after convergence sees `needs_compaction`.
+    /// reporting input-token usage far above the compaction threshold.
     #[derive(Debug)]
     struct HugeUsageFinalCompleter;
 
@@ -870,9 +858,7 @@ mod tests {
 
     #[tokio::test]
     async fn process_one_convergence_survives_pending_compaction_check() {
-        // Regression: maintenance runs the runner in bound mode and
-        // `after_turn` keeps looping after convergence, so the next loop
-        // iteration runs the compaction check against a finished runner.
+        // A completed turn can already be over the compaction threshold.
         // Handing it off would flip the persisted Completed conversation to
         // Failed ("completion already finalized") and zero its usage.
         let app =
@@ -910,7 +896,7 @@ mod tests {
         // Regression: handoff()'s internal finalize mem::takes the runner's
         // total usage into an output that handoff drops when the
         // summarization turn produces an empty summary. Without the restore
-        // in compact_runner_if_needed the failure exit would backfill zero
+        // in compact_if_needed the failure exit would backfill zero
         // usage over the tokens already paid for.
         let app =
             test_app_state_with_completer("maintenance_compact_failed", CompactionFailingCompleter);
