@@ -23,6 +23,36 @@ impl Hooks {
     }
 }
 
+/// Formations a scope waits after a cycle that did not complete.
+const MAINTENANCE_RETRY_AFTER: u64 = 21;
+
+/// The deepest maintenance scope due at a Formation watermark.
+///
+/// Only a completed cycle moves a scope's processed marker, so a scope whose
+/// cycle keeps failing stays due. Retried after every formation it would spend
+/// a whole model cycle each time and keep the cheaper scopes from running;
+/// it waits [`MAINTENANCE_RETRY_AFTER`] formations instead, and the next due
+/// scope takes the slot meanwhile.
+fn due_scope(
+    formation_id: DocumentId,
+    at: &crate::types::MaintenanceAt,
+    attempted: impl Fn(MaintenanceScope) -> DocumentId,
+) -> Option<MaintenanceScope> {
+    let quick = at.quick.max(at.full);
+    [
+        (MaintenanceScope::Full, at.full, 168),
+        (MaintenanceScope::Quick, quick, 42),
+        (MaintenanceScope::Daydream, at.daydream.max(quick), 21),
+    ]
+    .into_iter()
+    .find(|(scope, processed, every)| {
+        let attempted = attempted(*scope);
+        formation_id >= processed + every
+            && (attempted <= *processed || formation_id >= attempted + MAINTENANCE_RETRY_AFTER)
+    })
+    .map(|(scope, ..)| scope)
+}
+
 // grcov-excl-start: async_trait rewrites this impl into generated futures; behavior is covered by hook and agent scheduling tests.
 #[async_trait::async_trait]
 impl BrainHook for Hooks {
@@ -84,36 +114,18 @@ impl BrainHook for Hooks {
         }
         match agent_name {
             "recall_memory" => {
-                let _ = self
-                    .db
-                    .set_extension_from_with("recall_usage".to_string(), |v| {
-                        let mut usage: Usage = v.unwrap_or_default();
-                        usage.accumulate(&conversation.usage);
-                        Some(usage)
-                    });
-                // Usage-ledger writeback (plan M1): record which memories
-                // this completed recall surfaced. Local collection writes —
-                // cheap enough to run inline, which also guarantees a
-                // maintenance cycle right after a recall sees its usage.
+                Space::accumulate_usage(&self.db, "recall_usage", &conversation.usage);
+                // Usage ledger (plan M1): count which memories this completed
+                // recall surfaced. Counted in memory and visible at once; the
+                // periodic flush writes it.
                 if conversation.status == ConversationStatus::Completed
                     && let Some(space) = self.space()
-                    && let Err(err) = space.record_recall_usage(&conversation.messages).await
                 {
-                    log::warn!(
-                        target: "brain",
-                        space_id = space.id;
-                        "recall usage ledger writeback failed: {err:?}"
-                    );
+                    space.record_recall_usage(&conversation.messages);
                 }
             }
             "maintenance_memory" => {
-                let _ = self
-                    .db
-                    .set_extension_from_with("maintenance_usage".to_string(), |v| {
-                        let mut usage: Usage = v.unwrap_or_default();
-                        usage.accumulate(&conversation.usage);
-                        Some(usage)
-                    });
+                Space::accumulate_usage(&self.db, "maintenance_usage", &conversation.usage);
                 // A completed model call does not attest a consumed change page.
                 // Per-Watch progress is retained by Nexus in WatchState.
                 // Dream self-test (plan M7): after the sleep cycle ends, probe
@@ -125,26 +137,14 @@ impl BrainHook for Hooks {
                     // Maintenance re-encodes and merges graph memory, so a
                     // probe miss cached before the cycle could now be
                     // answerable (plan M5 invalidation).
-                    if let Err(err) = space.miss_cache.clear().await {
-                        log::warn!(
-                            target: "brain",
-                            space_id = space.id;
-                            "negative-knowledge cache clear after maintenance failed: {err:?}"
-                        );
-                    }
+                    space.miss_cache.clear();
                     if space.automatic && !space.engine.is_cancelled() {
                         space.kick_memory_self_test();
                     }
                 }
             }
             "formation_memory" => {
-                let _ = self
-                    .db
-                    .set_extension_from_with("formation_usage".to_string(), |v| {
-                        let mut usage: Usage = v.unwrap_or_default();
-                        usage.accumulate(&conversation.usage);
-                        Some(usage)
-                    });
+                Space::accumulate_usage(&self.db, "formation_usage", &conversation.usage);
                 // A Memory Interface receipt settles as soon as its pass
                 // ends, so a misrecording is repaired without waiting for a
                 // reader (MI §5).
@@ -164,13 +164,8 @@ impl BrainHook for Hooks {
                 // negative-knowledge cache (plan M5 invalidation).
                 if conversation.status == ConversationStatus::Completed
                     && let Some(space) = self.space()
-                    && let Err(err) = space.miss_cache.clear().await
                 {
-                    log::warn!(
-                        target: "brain",
-                        space_id = space.id;
-                        "negative-knowledge cache clear failed: {err:?}"
-                    );
+                    space.miss_cache.clear();
                 }
             }
             _ => {}
@@ -225,16 +220,11 @@ impl BrainHook for Hooks {
         if !space.automatic || space.engine.is_cancelled() {
             return None;
         }
-        let at = space.maintenance.get_processed_at();
-        let scope = if formation_id >= at.full + 168 {
-            MaintenanceScope::Full
-        } else if formation_id >= at.quick.max(at.full) + 42 {
-            MaintenanceScope::Quick
-        } else if formation_id >= at.daydream.max(at.quick).max(at.full) + 21 {
-            MaintenanceScope::Daydream
-        } else {
-            return None;
-        };
+        let scope = due_scope(
+            formation_id,
+            &space.maintenance.get_processed_at(),
+            |scope| space.maintenance.get_attempted_at(scope),
+        )?;
 
         let input = MaintenanceInput {
             trigger: "scheduled".to_string(),
@@ -257,3 +247,54 @@ impl BrainHook for Hooks {
     }
 }
 // grcov-excl-stop
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::MaintenanceAt;
+
+    #[test]
+    fn a_failed_scope_backs_off_without_blocking_cheaper_scopes() {
+        let at = MaintenanceAt::default();
+        let never = |_| 0;
+        assert_eq!(due_scope(20, &at, never), None);
+        assert_eq!(due_scope(21, &at, never), Some(MaintenanceScope::Daydream));
+        assert_eq!(due_scope(42, &at, never), Some(MaintenanceScope::Quick));
+        assert_eq!(due_scope(168, &at, never), Some(MaintenanceScope::Full));
+
+        // Full started at 168 and failed: Quick takes the slot, then nothing
+        // is due until Full has waited its turn.
+        let full_failed = |scope| match scope {
+            MaintenanceScope::Full => 168,
+            _ => 0,
+        };
+        let quick_due = MaintenanceAt {
+            quick: 126,
+            daydream: 147,
+            ..at.clone()
+        };
+        assert_eq!(
+            due_scope(169, &quick_due, full_failed),
+            Some(MaintenanceScope::Quick)
+        );
+        let settled = MaintenanceAt {
+            quick: 169,
+            ..quick_due
+        };
+        assert_eq!(due_scope(188, &settled, full_failed), None);
+        assert_eq!(
+            due_scope(189, &settled, full_failed),
+            Some(MaintenanceScope::Full)
+        );
+
+        // A completed cycle leaves no backoff behind.
+        let done = MaintenanceAt {
+            full: 168,
+            ..settled
+        };
+        assert_eq!(
+            due_scope(211, &done, full_failed),
+            Some(MaintenanceScope::Quick)
+        );
+    }
+}

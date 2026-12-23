@@ -867,6 +867,7 @@ The service is configured via CLI arguments and environment variables:
 | Env Variable | Default | Description |
 |--------------|---------|-------------|
 | `LISTEN_ADDR` | `127.0.0.1:8042` | Listen address |
+| `LISTEN_REUSE_PORT` | `false` | Let another process listen on the same address (`SO_REUSEPORT`); only for instances that serve different shards |
 | `ED25519_PUBKEYS` | — | Comma-separated Base64-encoded Ed25519 public keys; if empty, API authentication is disabled |
 | `MODEL_FAMILY` | `anthropic` | Model family to use for encoding and recall (e.g., `gemini`, `anthropic`, `openai`) |
 | `MODEL_API_KEY` | — | API key for the configured model provider |

@@ -31,7 +31,10 @@ impl AppState {
         // in-memory copies of the space, so concurrent retries would stack
         // copies until the process OOMs (and race the `shadow_report` write).
         let Ok(_shadow_guard) = space.shadow_lock.try_lock() else {
-            return Err("a shadow evaluation is already running for this space".into());
+            return Err(crate::unavailable::Unavailable::Busy(
+                "a shadow evaluation is already running for this space",
+            )
+            .into());
         };
         let now_ms = unix_ms();
         let sample = input

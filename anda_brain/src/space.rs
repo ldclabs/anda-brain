@@ -494,7 +494,10 @@ impl AppState {
         };
 
         if entry.closing.load(Ordering::Acquire) {
-            return Err("space is closing; retry after eviction completes".into());
+            return Err(crate::unavailable::Unavailable::Closing(
+                "space is closing; retry after eviction completes",
+            )
+            .into());
         }
 
         let space = entry
@@ -550,14 +553,10 @@ impl AppState {
             .discovered
             .get_or_try_init(|| space.attention.discover_existing())
             .await?;
-        // A Space idle for nine minutes is evicted, so the background pass
-        // above never sees the quietest ones at all — the next time anybody
-        // opens this Space is the only moment its overdue cycle can be
-        // noticed. `autostart: false` forks are excluded: a shadow copy must
-        // not burn model calls or mutate itself mid-replay.
+        // `autostart: false` forks are excluded: a shadow copy must not burn
+        // model calls or mutate itself mid-replay.
         if autostart {
-            space.start_background_recovery();
-            space.kick_scheduled_maintenance();
+            space.resume_background_work();
         }
         Ok(space)
     }
@@ -602,7 +601,7 @@ pub struct Space {
     models: Arc<Models>,
     llm_semaphore: Arc<tokio::sync::Semaphore>,
     model_cancel: CancellationToken,
-    maintenance: Arc<MaintenanceAgent>,
+    pub(crate) maintenance: Arc<MaintenanceAgent>,
     pinned: bool,
     automatic: bool,
     clock: Arc<crate::runtime::BusinessClock>,
@@ -776,7 +775,22 @@ impl Space {
         self.db.get_extension_as("byok")
     }
 
-    pub async fn update_byok(&self, model_config: ModelConfig) -> Result<(), BoxError> {
+    /// Installs the Space's own model. An `api_key` still in the masked form a
+    /// read returned keeps the stored key, but only for the provider it was
+    /// given to: a caller who cannot read the key must not be able to have it
+    /// sent somewhere else.
+    pub async fn update_byok(&self, mut model_config: ModelConfig) -> Result<(), BoxError> {
+        if let Some(stored) = self.get_byok()
+            && !stored.api_key.is_empty()
+            && model_config.api_key == stored.masked_key()
+        {
+            if model_config.family != stored.family || model_config.api_base != stored.api_base {
+                return Err(
+                    "api_key is masked; send the key itself to change family or api_base".into(),
+                );
+            }
+            model_config.api_key = stored.api_key;
+        }
         let engine_config: EngineModelConfig = model_config.clone().into();
         let model = engine_config.model(self.http_client.clone())?;
         self.db
@@ -936,7 +950,7 @@ impl Space {
             return Err(crate::product::SourceAdmissionError::Suppressed.into());
         }
         if self.engine.is_cancelled() {
-            return Err("space is closed".into());
+            return Err(crate::unavailable::Unavailable::CLOSED.into());
         }
         // Reject empty input up front (both HTTP and MCP funnel through
         // here): it would otherwise persist a garbage conversation and burn
@@ -1007,7 +1021,7 @@ impl Space {
         input: StringOr<RecallInput>,
     ) -> Result<(AgentOutput, Option<crate::recall_budget::RecallBudget>), BoxError> {
         if self.engine.is_cancelled() {
-            return Err("space is closed".into());
+            return Err(crate::unavailable::Unavailable::CLOSED.into());
         }
         // Same guard as `probe_memory`: an empty query must not start a
         // billed multi-turn LLM run (covers `query` and `query_structured`
@@ -1064,12 +1078,8 @@ impl Space {
         output.content = answer;
         // The final assistant message inside `chat_history` carries the raw
         // model output — strip the footer there too, or clients reading the
-        // history see the markup that `content` hides. Same for the failure
-        // diagnostic, which embeds the rendered conversation.
+        // history see the markup that `content` hides.
         strip_recall_meta_from_history(&mut output.chat_history);
-        if let Some(reason) = output.failed_reason.take() {
-            output.failed_reason = Some(assess::split_recall_meta(&reason).0);
-        }
         // Plain recalls feed the calibration counters exactly like
         // structured ones — else most production traffic is a blind spot.
         self.record_uncertainty(
@@ -1164,9 +1174,7 @@ impl Space {
             memories,
             conversation: output.conversation,
             usage: output.usage,
-            failed_reason: output
-                .failed_reason
-                .map(|reason| assess::split_recall_meta(&reason).0),
+            failed_reason: output.failed_reason,
             memory_budget: None,
         })
     }
@@ -1216,19 +1224,35 @@ impl Space {
 
     /// Records which graph entities a completed recall surfaced
     /// (plan M1). Called from the conversation-end hook, off the hot path.
-    async fn record_recall_usage(&self, messages: &[serde_json::Value]) -> Result<u64, BoxError> {
+    /// Writes the counted recalls. The ledger is diagnostics: a failure keeps
+    /// them for the next flush and never blocks a checkpoint or a close.
+    async fn flush_usage_ledger(&self) {
+        if let Err(err) = self.ledger.flush().await {
+            log::warn!(
+                target: "brain",
+                space_id = self.id;
+                "usage ledger flush failed: {err:?}"
+            );
+        }
+    }
+
+    /// Adds one pass's token usage to its agent's running total.
+    fn accumulate_usage(db: &AndaDB, key: &str, usage: &Usage) {
+        let _ = db.set_extension_from_with(key.to_string(), |total| {
+            let mut total: Usage = total.unwrap_or_default();
+            total.accumulate(usage);
+            Some(total)
+        });
+    }
+
+    fn record_recall_usage(&self, messages: &[serde_json::Value]) {
         let messages = crate::agents::deserialize_messages(messages);
         let entities = assess::RecallTrace::from_messages(&messages).entity_ids();
-        let touched = if entities.is_empty() {
-            0
-        } else {
-            self.ledger.record_recall(&entities, unix_ms()).await?
-        };
+        let touched = self.ledger.record_recall(&entities, unix_ms());
         self.bump_metrics(|metrics| {
             metrics.recalls_completed += 1;
             metrics.entities_recalled += touched;
         });
-        Ok(touched)
     }
 
     pub async fn maintenance(
@@ -1237,7 +1261,7 @@ impl Space {
         input: MaintenanceInput,
     ) -> Result<AgentOutput, BoxError> {
         if self.engine.is_cancelled() {
-            return Err("space is closed".into());
+            return Err(crate::unavailable::Unavailable::CLOSED.into());
         }
         // Caller-supplied parameters feed the KIP-writing maintenance prompt;
         // enforce the same bounds as `MemoryPolicy::validate` before anything
@@ -1250,10 +1274,11 @@ impl Space {
         // claim a formation cycle could start inside that window and write
         // the graph concurrently with the upcoming maintenance cycle. The
         // claim is transferred to `MaintenanceAgent::run_claimed`.
-        let claim = self
-            .maintenance
-            .try_claim_processing()
-            .ok_or("Formation or Maintenance is already in progress.")?;
+        let claim = self.maintenance.try_claim_processing().ok_or(
+            crate::unavailable::Unavailable::Busy(
+                "Formation or Maintenance is already in progress.",
+            ),
+        )?;
         self.maintenance_claimed(user, input, claim).await
     }
 
@@ -1368,7 +1393,7 @@ impl Space {
             return Err("probe query must not be empty".into());
         }
         let now_ms = unix_ms();
-        if self.miss_cache.is_fresh_miss(query, now_ms).await? {
+        if self.miss_cache.is_fresh_miss(query, now_ms) {
             self.bump_metrics(|metrics| metrics.negative_cache_hits += 1);
             return Ok(ProbeOutput {
                 found: false,
@@ -1408,7 +1433,7 @@ impl Space {
         // and remembering "nothing here" for the cache's whole window would
         // turn one truncated search into a stretch of confident wrong answers.
         if hits.is_empty() && exhaustive {
-            self.miss_cache.record_miss(query, now_ms).await?;
+            self.miss_cache.record_miss(query, now_ms);
         }
         self.bump_metrics(|metrics| {
             if hits.is_empty() {
@@ -1490,7 +1515,7 @@ impl Space {
         } else {
             let guard = self.product_control.gate.write().await;
             if !self.product_control.available() {
-                return Err("memory_change_pending".into());
+                return Err(crate::unavailable::Unavailable::MEMORY_CHANGE_PENDING.into());
             }
             Some(guard)
         };
@@ -1601,13 +1626,7 @@ impl Space {
             // Plan M6 cascade: cached probe-miss rows carry raw query text
             // that may reference the forgotten content; dropping the whole
             // (bounded) cache is the conservative fulfillment.
-            if let Err(err) = self.miss_cache.clear().await {
-                log::warn!(
-                    target: "brain",
-                    space_id = self.id;
-                    "negative-knowledge cache clear after forget failed: {err:?}"
-                );
-            }
+            self.miss_cache.clear();
         }
         Ok(report)
     }
@@ -1683,6 +1702,45 @@ impl Space {
         });
     }
 
+    /// Resumes the queues a Space was closed with and any overdue cycle.
+    ///
+    /// A Space idle for nine minutes is evicted, so the background tick never
+    /// sees the quietest ones at all: the next time somebody opens one is the
+    /// only moment its overdue cycle can be noticed. Opening is not enough,
+    /// though — a request refused afterwards must not have started model work,
+    /// so the request path calls this once it has admitted its caller.
+    pub(crate) fn resume_background_work(self: &Arc<Self>) {
+        self.start_background_recovery();
+        self.kick_scheduled_maintenance();
+    }
+
+    /// Resumes Formation when queued work has no worker; see
+    /// [`FormationAgent::resume_pending`](crate::agents::FormationAgent).
+    fn kick_pending_formation(self: &Arc<Self>) {
+        if !self.automatic || self.engine.is_cancelled() || self.is_processing() {
+            return;
+        }
+        let space = self.clone();
+        self.tasks.spawn(async move {
+            let resumed = match space.engine.ctx_with(
+                SELF_USER_ID,
+                "formation_memory",
+                "formation_memory",
+                Default::default(),
+            ) {
+                Ok(ctx) => space.formation.resume_pending(ctx).await,
+                Err(err) => Err(err),
+            };
+            if let Err(err) = resumed {
+                log::warn!(
+                    target: "brain",
+                    space_id = space.id;
+                    "pending formation was not resumed: {err}"
+                );
+            }
+        });
+    }
+
     /// WikiDigest is off by default (PRD §13): extraction writes to the
     /// graph, so spaces opt in explicitly via `update_space { wiki_digest }`.
     #[cfg(feature = "wiki")]
@@ -1721,13 +1779,7 @@ impl Space {
         // must invalidate the negative-knowledge cache itself (plan M5): a
         // probe miss cached before this digest could now be answerable.
         if rt.digested > 0 || rt.superseded > 0 {
-            if let Err(err) = self.miss_cache.clear().await {
-                log::warn!(
-                    target: "brain",
-                    space_id = self.id;
-                    "negative-knowledge cache clear after wiki digest failed: {err:?}"
-                );
-            }
+            self.miss_cache.clear();
             // The digest is what mints the `$self` Person, so this is the
             // first moment a fresh Space has one to designate. Doing it only
             // at open would leave the primer contradicting the prompts for the
@@ -1821,7 +1873,7 @@ impl Space {
         conversation: u64,
     ) -> Result<(), BoxError> {
         if self.engine.is_cancelled() {
-            return Err("space is closed".into());
+            return Err(crate::unavailable::Unavailable::CLOSED.into());
         }
         let ctx = self.engine.ctx_with(
             user,
@@ -1839,7 +1891,7 @@ impl Space {
     /// however the envelope labels it.
     pub async fn execute_kip_readonly(&self, mut req: Request) -> Result<Response, BoxError> {
         if self.engine.is_cancelled() {
-            return Err("space is closed".into());
+            return Err(crate::unavailable::Unavailable::CLOSED.into());
         }
         self.clock.bind_read(&mut req)?;
         let nexus = self.memory.nexus();
@@ -1938,6 +1990,7 @@ impl Space {
 
     async fn flush(&self) -> Result<(), BoxError> {
         self.flush_token_usage();
+        self.flush_usage_ledger().await;
         self.db.flush().await?;
         Ok(())
     }

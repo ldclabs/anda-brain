@@ -33,6 +33,7 @@ use crate::{
     payload::AppError,
     space::{AppState, Space},
     types::{CWToken, SpaceToken, TokenScope},
+    unavailable::Unavailable,
 };
 
 /// How an endpoint admits callers.
@@ -95,16 +96,21 @@ pub(crate) async fn runtime_credentials(
     if cwt.is_none() && !token.starts_with("ST") {
         return Err(RuntimeError::Unauthorized);
     }
-    let space = app.load_space(space_id, false).await.map_err(|e| {
-        if matches!(
-            e.downcast_ref::<anda_db::error::DBError>(),
-            Some(anda_db::error::DBError::NotFound { .. })
-        ) {
-            RuntimeError::NotFound
-        } else {
-            RuntimeError::Storage(e)
-        }
-    })?;
+    let space = app
+        .load_space_with(space_id, false, false)
+        .await
+        .map_err(|e| {
+            if matches!(
+                e.downcast_ref::<anda_db::error::DBError>(),
+                Some(anda_db::error::DBError::NotFound { .. })
+            ) {
+                RuntimeError::NotFound
+            } else if let Some(unavailable) = e.downcast_ref::<Unavailable>() {
+                RuntimeError::Unavailable(unavailable.to_string())
+            } else {
+                RuntimeError::Storage(e)
+            }
+        })?;
     let credential = if let Some(cwt) = cwt {
         RuntimeCredential::CwtSubject {
             subject: cwt.user.to_string(),
@@ -120,6 +126,7 @@ pub(crate) async fn runtime_credentials(
             digest: crate::runtime_api::credential_digest(token),
         }
     };
+    space.resume_background_work();
     Ok((space, credential))
 }
 
@@ -201,6 +208,8 @@ pub enum AuthzError {
         display: String,
         debug: String,
     },
+    /// The space exists but is closing; the next request opens it again.
+    Unavailable(anda_core::BoxError),
     /// The credential is valid but not allowed on this surface (e.g. a
     /// label-restricted token reaching an all-labels endpoint).
     Forbidden(&'static str),
@@ -232,6 +241,7 @@ impl From<AuthzError> for AppError {
                 log::warn!(target: "brain", space_id; "failed to load space: {debug}");
                 AppError::with_status(StatusCode::INTERNAL_SERVER_ERROR, "failed to load space")
             }
+            AuthzError::Unavailable(err) => AppError::service(err),
             AuthzError::Forbidden(message) => AppError::with_status(StatusCode::FORBIDDEN, message),
         }
     }
@@ -263,29 +273,44 @@ pub fn check_cwt(
 /// Loads a space, classifying the failure as [`AuthzError::SpaceNotFound`]
 /// or [`AuthzError::SpaceLoad`]. The raw error is rendered here (Display for
 /// the MCP message, Debug for the HTTP-side log) and dropped.
+///
+/// For callers already admitted: loading resumes the Space's background work.
 pub async fn load_space(app: &AppState, space_id: &str) -> Result<Arc<Space>, AuthzError> {
-    app.load_space(space_id, false).await.map_err(|err| {
-        let not_found = matches!(
-            err.downcast_ref::<anda_db::error::DBError>(),
-            Some(anda_db::error::DBError::NotFound { .. })
-        );
-        let space_id = space_id.to_string();
-        let display = err.to_string();
-        let debug = format!("{err:?}");
-        if not_found {
-            AuthzError::SpaceNotFound {
-                space_id,
-                display,
-                debug,
+    let space = open_space(app, space_id).await?;
+    space.resume_background_work();
+    Ok(space)
+}
+
+/// [`load_space`] for a caller whose credential the Space itself still has to
+/// verify. No model work starts for a request that may yet be refused.
+async fn open_space(app: &AppState, space_id: &str) -> Result<Arc<Space>, AuthzError> {
+    app.load_space_with(space_id, false, false)
+        .await
+        .map_err(|err| {
+            if err.is::<Unavailable>() {
+                return AuthzError::Unavailable(err);
             }
-        } else {
-            AuthzError::SpaceLoad {
-                space_id,
-                display,
-                debug,
+            let not_found = matches!(
+                err.downcast_ref::<anda_db::error::DBError>(),
+                Some(anda_db::error::DBError::NotFound { .. })
+            );
+            let space_id = space_id.to_string();
+            let display = err.to_string();
+            let debug = format!("{err:?}");
+            if not_found {
+                AuthzError::SpaceNotFound {
+                    space_id,
+                    display,
+                    debug,
+                }
+            } else {
+                AuthzError::SpaceLoad {
+                    space_id,
+                    display,
+                    debug,
+                }
             }
-        }
-    })
+        })
 }
 
 /// Admits a caller to a read endpoint whose result depends on who is asking
@@ -408,7 +433,7 @@ pub async fn authorize(
             .map_err(|_| AuthzError::Unauthorized(scope))?,
     };
 
-    let space = load_space(app, space_id).await?;
+    let space = open_space(app, space_id).await?;
 
     let st = match mode {
         AuthzMode::CwtOnly => None,
@@ -441,6 +466,7 @@ pub async fn authorize(
         }
     };
 
+    space.resume_background_work();
     Ok((space, Caller { cwt, st }))
 }
 

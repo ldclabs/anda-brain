@@ -236,14 +236,15 @@ source was already captured as Evidence. `decision_ref` / `attempt_ref` must be 
   closure (its tuple, every Assertion on it, their Evidence and recorded
   dependents), purges uncited Evidence or the named element, suppresses the
   sources so Formation never re-ingests them, and scrubs the host's copies: staged
-  bytes, Formation transcripts, Recall transcripts that quoted an erased element,
-  usage-ledger rows and the probe cache. Retained recall bases that delivered an
-  erased element are listed in `external_exports`.
+  bytes, the transcripts of every Formation, Maintenance and Recall pass that named
+  an erased element, usage-ledger rows and the probe cache. Retained recall bases
+  that delivered an erased element are listed in `external_exports`.
 
 The result is a `ForgetResult` (`status`, `plan_ref`, `summary`, `coverage_ref`).
 `completed` (with an `erased` disposition) is reported only after the Nexus
 validated the plan against its storage and every host surface was verified; a
-legal hold is `blocked`; a target whose sources cannot be enumerated is `partial`.
+legal hold is `blocked`; a target whose sources cannot be enumerated, or that a pass
+still running has named, is `partial`.
 A source target also covers narrative Concepts newly created by its processing
 trace (Events, Insights, Experiences, Commitments), without deleting shared
 identity/option Concepts. Missing ownership traces or unfinished processing make
@@ -317,8 +318,9 @@ export interface MemoryResponse {
 MCP exposes the same binding as `anda_brain_memory` (`{request}`),
 `anda_brain_stage_memory_source` and `anda_brain_memory_receipt`.
 
-Rust briefings pin host reads and retained elements to one snapshot; concurrent
-index changes are reported as incomplete search coverage. Summary validation
+Rust briefings pin host reads and retained elements to one snapshot: the Space as
+the Recall pass left it, or the request's `time.as_of_seq`. Later index changes are
+reported as incomplete search coverage. Summary validation
 includes Evidence reads and invalidated extractions, without adding provenance
 records to the memory usage ledger.
 
@@ -763,13 +765,13 @@ WikiDigest is disabled by default. When enabled, commit, archive, restore and AC
 
 ### GET `/v1/{space_id}/management/space_byok`
 - Purpose: Get BYOK (Bring Your Own Key) configuration, i.e., use custom model configuration
-- Auth: Must pass CWT `write` (user management-level auth; response includes provider credentials)
-- Response: `RpcResponse<ModelConfig>`
+- Auth: Must pass CWT `write` (user management-level auth)
+- Response: `RpcResponse<ModelConfig>` — `api_key` is masked: `****` and its last four characters, or only `****` for a key shorter than 12 characters
 
 ### PATCH `/v1/{space_id}/management/space_byok`
 - Purpose: Update BYOK (Bring Your Own Key) configuration, i.e., use custom model configuration
 - Auth: Must pass CWT `write` (user management-level auth)
-- Request body: `ModelConfig`
+- Request body: `ModelConfig`. An `api_key` sent back in its masked form keeps the stored key; changing `family` or `api_base` needs the key itself and is otherwise a `400`
 - Response: `RpcResponse<true>`
 
 ---
@@ -1095,6 +1097,8 @@ When `ED25519_PUBKEYS` is set, configure the remote MCP client with an `Authoriz
 - Invalid request/parameters: HTTP `400`, response body is `RpcError`; `RpcError.message` is plain human-readable text, not a quoted or debug rendering
 - Forbidden access: HTTP `403`; missing space or wiki document: HTTP `404`
 - Wiki commit conflicts: HTTP `409`, with the current version in `RpcError.data.current_version`; oversized wiki content: HTTP `413`
+- The Space is busy with work that runs one at a time (Formation or Maintenance, a memory change, a shadow evaluation, a wiki digest): HTTP `409`; the Space is closing: HTTP `503`. Both are safe to retry later
+- Storage failure: HTTP `500` with a generic message; the detail is only in the service log
 - LLM request load shedding: HTTP `429`; global HTTP load shedding: HTTP `503`. These middleware responses are plain text.
 - Success: HTTP `200`, response body is usually `RpcResponse<T>`
 - Handler errors are JSON even when `Accept` requests CBOR or Markdown. Unmatched routes and middleware errors may have a plain text or empty body. Only success bodies follow `Accept`.
@@ -1272,7 +1276,7 @@ export interface MemoryGraphCounters {
   concepts: number;
   propositions: number;
   unconsolidated?: number;
-  orphans?: number;
+  orphans?: number; // counted by the latest full Maintenance cycle
   predicate_types?: number;
   as_of?: number;
 }
@@ -1588,7 +1592,7 @@ export interface WikiDigestReport {
   facts: number; // claims retained in the processed ledgers, not an exhaustive inventory
   superseded: number; // owned Assertions retracted after review or source withdrawal
   skipped: number; // archived, labeled or evaluation documents handled without extraction
-  failed: number; // failed documents remain pending; another call retries them
+  failed: number; // failed documents remain pending; another call retries them, but after 3 failures in a row a document generation is tried once per 24 hours
   citations_checked: number;
   citations_invalid: number;
   usage: Usage;
@@ -1756,7 +1760,7 @@ export interface Conversation {
   resources: unknown[];
   artifacts: unknown[];
   status: ConversationStatus;
-  failed_reason?: string | null;
+  failed_reason?: string | null; // the reason alone; usage and trace are in their own fields
   period: number;
   created_at: number;
   updated_at: number;

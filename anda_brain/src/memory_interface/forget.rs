@@ -6,12 +6,13 @@
 //! memory and what was formed from it: a claim goes through the product
 //! deletion path — its tuple, every Assertion on it, their Evidence and their
 //! dependents, with the sources suppressed so Formation never re-ingests
-//! them — and the host then scrubs its own copies: staged source bytes,
-//! Formation transcripts, Recall transcripts that quoted the erased elements,
-//! usage-ledger rows and the probe miss cache. `completed` is reported only
-//! after the Nexus validated the plan's element and payload surfaces and the
-//! host verified its own; a legal hold is `blocked`; a target whose sources
-//! cannot be enumerated is `partial`. A semantic forget is the owner's
+//! them — and the host then scrubs its own copies: staged source bytes, the
+//! Formation transcripts of those sources, every other Formation, Maintenance
+//! and Recall transcript that named an erased element, usage-ledger rows and
+//! the probe miss cache. `completed` is reported only after the Nexus
+//! validated the plan's element and payload surfaces and the host verified its
+//! own; a legal hold is `blocked`; a target whose sources cannot be enumerated,
+//! or that a pass still running has read, is `partial`. A semantic forget is the owner's
 //! decision (MI §4, single-agent preset): a delegated Space token cannot ask
 //! for one.
 use super::*;
@@ -32,6 +33,9 @@ pub(crate) struct RetainedPlan {
     /// Host surfaces outside the Nexus: `(surface, ref, state)`.
     pub host_surfaces: Vec<(String, String, String)>,
 }
+
+/// How many stored records a forget reads at once while it looks for copies.
+const FORGET_SCAN_READS: usize = 8;
 
 fn target(reference: &str, surface: &str, state: &str) -> Json {
     json!({"ref": reference, "surface": surface, "state": state})
@@ -518,16 +522,11 @@ impl Space {
             host_surfaces.push(("replay".into(), format!("formation:{id}"), state.into()));
         }
         if !erased_ids.is_empty() {
-            let scrubbed = self.scrub_recall_transcripts(&erased_ids).await?;
-            host_surfaces.push((
-                "summary".into(),
-                format!("recall-transcripts:{scrubbed}"),
-                "erased".into(),
-            ));
+            host_surfaces.extend(self.scrub_transcripts(&erased_ids).await?);
             for id in &erased_ids {
                 let _ = self.ledger.forget_entity(id).await;
             }
-            let _ = self.miss_cache.clear().await;
+            self.miss_cache.clear();
             host_surfaces.push(("cache".into(), "usage-ledger".into(), "erased".into()));
         }
         let scope = match input.mode {
@@ -631,16 +630,23 @@ impl Space {
     /// Retained recall results that already delivered an erased element: the
     /// copies outside this Brain's guarantee (MI §4).
     async fn delivered_bases(&self, targets: &[Json]) -> Vec<String> {
-        use futures::TryStreamExt;
+        use futures::{StreamExt, TryStreamExt};
         let erased: BTreeSet<&str> = targets.iter().filter_map(|t| t["ref"].as_str()).collect();
         let mut found = Vec::new();
         let journal = &self.memory_interface.journal;
-        let mut keys = journal.keys("recalls/");
-        while let Ok(Some(key)) = keys.try_next().await {
+        let mut recalls = journal
+            .keys("recalls/")
+            .map_ok(|key| async move {
+                let retained = journal.read::<Json>(&key).await.ok().flatten();
+                Ok((key, retained))
+            })
+            .try_buffered(FORGET_SCAN_READS)
+            .boxed();
+        while let Ok(Some((key, retained))) = recalls.try_next().await {
             if found.len() >= 128 {
                 break;
             }
-            let Ok(Some(retained)) = journal.read::<Json>(&key).await else {
+            let Some(retained) = retained else {
                 continue;
             };
             let delivered = retained.value["items"]
@@ -717,16 +723,16 @@ impl Space {
     /// Captured Evidence and newly created narrative memory owned by this
     /// source. Shared identity/option Concepts and updates are not owned.
     async fn targets_of_source(&self, source_ref: &str) -> Result<SourceTargets, KipError> {
-        use futures::TryStreamExt;
+        use futures::{StreamExt, TryStreamExt};
         let journal = &self.memory_interface.journal;
         let mut found = SourceTargets::default();
-        let mut keys = journal.keys("receipts/");
-        while let Some(key) = keys.try_next().await.map_err(kip_error)? {
-            let Some(record) = journal
-                .read::<intake::IntakeRecord>(&key)
-                .await
-                .map_err(kip_error)?
-            else {
+        let mut records = journal
+            .keys("receipts/")
+            .map_ok(|key| async move { journal.read::<intake::IntakeRecord>(&key).await })
+            .try_buffer_unordered(FORGET_SCAN_READS)
+            .boxed();
+        while let Some(record) = records.try_next().await.map_err(kip_error)? {
+            let Some(record) = record else {
                 continue;
             };
             if record.value.source_ref.as_deref() != Some(source_ref) {
@@ -878,32 +884,109 @@ impl Space {
             .unwrap_or(false))
     }
 
-    /// Clears Recall transcripts that quoted an erased element. Returns how
-    /// many were scrubbed.
-    async fn scrub_recall_transcripts(&self, erased: &BTreeSet<String>) -> Result<u64, KipError> {
-        let collection = self.recall.conversations_collection.clone();
-        let mut scrubbed = 0;
-        for id in collection.ids() {
-            let Ok(conversation) = self.recall.conversations.get_conversation(id).await else {
-                continue;
-            };
-            let text = serde_json::to_string(&conversation.messages).unwrap_or_default();
-            if !erased
-                .iter()
-                .any(|element| text.contains(&format!("\"{element}\"")))
-            {
-                continue;
+    /// Clears what agent transcripts kept of the erased elements: a pass
+    /// records the rows it read, so any transcript that names one may hold its
+    /// content. Returns one host surface per collection.
+    ///
+    /// A Formation conversation opens with its own source. That is no copy of
+    /// the erased memory, and the claims formed from it are verified against
+    /// it, so only the pass recorded after it is cleared. A pass still running
+    /// would write its transcript back; it is reported and left alone, as is a
+    /// conversation that could not be read.
+    async fn scrub_transcripts(
+        &self,
+        erased: &BTreeSet<String>,
+    ) -> Result<Vec<(String, String, String)>, KipError> {
+        use anda_db::error::DBError;
+        use anda_engine::memory::{Conversation, ConversationStatus};
+        use futures::StreamExt;
+
+        // The next pass must not carry them over as context either.
+        self.formation.clear_history();
+        self.recall.clear_history();
+        self.maintenance.clear_history();
+
+        let mut surfaces = Vec::new();
+        for (name, collection, kept) in [
+            ("formation", &self.conversations, 1),
+            ("maintenance", &self.maintenance.conversations_collection, 0),
+            ("recall", &self.recall.conversations_collection, 0),
+        ] {
+            let mut naming = futures::stream::iter(collection.ids())
+                .map(|id| async move {
+                    let conversation: Conversation = match collection.get_as(id).await {
+                        Ok(conversation) => conversation,
+                        Err(DBError::NotFound { .. }) => return Ok(None),
+                        Err(err) => return Err(err),
+                    };
+                    let names = conversation
+                        .messages
+                        .iter()
+                        .skip(kept)
+                        .any(|message| names_any(message, erased));
+                    Ok(names.then_some(conversation))
+                })
+                .buffer_unordered(FORGET_SCAN_READS);
+            let (mut scrubbed, mut left) = (0u64, 0u64);
+            while let Some(conversation) = naming.next().await {
+                let mut conversation = match conversation {
+                    Ok(Some(conversation)) => conversation,
+                    Ok(None) => continue,
+                    Err(err) => {
+                        log::warn!(target: "brain", "forget could not read a {name} transcript: {err}");
+                        left += 1;
+                        continue;
+                    }
+                };
+                if conversation.status == ConversationStatus::Working {
+                    left += 1;
+                    continue;
+                }
+                conversation.messages.truncate(kept);
+                let messages = conversation
+                    .to_changes()
+                    .map_err(|e| KipError::internal_error(e.to_string()))?
+                    .remove("messages")
+                    .ok_or_else(|| KipError::internal_error("conversation has no messages"))?;
+                collection
+                    .update(
+                        conversation._id,
+                        std::collections::BTreeMap::from([("messages".to_string(), messages)]),
+                    )
+                    .await
+                    .map_err(|e| KipError::internal_error(e.to_string()))?;
+                scrubbed += 1;
             }
-            let mut changes = std::collections::BTreeMap::new();
-            changes.insert("messages".to_string(), anda_db::query::Fv::Array(vec![]));
-            self.recall
-                .conversations
-                .update_conversation(id, changes)
-                .await
-                .map_err(|e| KipError::internal_error(e.to_string()))?;
-            scrubbed += 1;
+            surfaces.push((
+                "summary".into(),
+                format!("{name}-transcripts:{scrubbed}"),
+                "erased".into(),
+            ));
+            if left > 0 {
+                surfaces.push((
+                    "summary".into(),
+                    format!("{name}-transcripts-left:{left}"),
+                    "pending".into(),
+                ));
+            }
         }
-        Ok(scrubbed)
+        Ok(surfaces)
+    }
+}
+
+/// Whether a stored message names one of the elements. Ids are compared whole,
+/// inside each string: a tool output may carry its rows as JSON text, and a
+/// model writes an id bare.
+fn names_any(value: &Json, ids: &BTreeSet<String>) -> bool {
+    match value {
+        Json::String(text) => text
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+            .any(|word| ids.contains(word)),
+        Json::Array(items) => items.iter().any(|item| names_any(item, ids)),
+        Json::Object(fields) => fields
+            .iter()
+            .any(|(key, value)| ids.contains(key) || names_any(value, ids)),
+        _ => false,
     }
 }
 

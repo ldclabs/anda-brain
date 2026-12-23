@@ -78,9 +78,12 @@ impl Space {
         };
         let rows = self
             .read_rows(kip::request_with(
+                // Two indexed classes in one read: every other Activity stays
+                // unread, and both classes answer at the same snapshot.
                 r#"FIND(?a.id, ?a._system.space_seq, ?a.activity_class) WHERE {
-  ?a ACTIVITY {}
-  FILTER((?a.activity_class == "watch_fire" || ?a.activity_class == "commitment_review") && ?a._system.space_seq >= :from)
+  ?a ACTIVITY {activity_class: "watch_fire"}
+  UNION { ?a ACTIVITY {activity_class: "commitment_review"} }
+  FILTER(?a._system.space_seq >= :from)
 } ORDER BY ?a._system.space_seq ASC LIMIT :limit"#,
                 serde_json::Map::from_iter([
                     ("from".to_string(), Json::from(from)),

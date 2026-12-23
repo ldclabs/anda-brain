@@ -81,6 +81,43 @@ pub async fn get_skill(State(_app): State<AppState>) -> impl IntoResponse {
     ContentType::Markdown(true).response(SKILL_MARKDOWN)
 }
 
+/// Parses a body that has to be an object. A bare string is a 400 saying
+/// `otherwise`.
+pub(crate) fn parse_object<T: serde::de::DeserializeOwned>(
+    ct: &PayloadFormat,
+    body: &[u8],
+    otherwise: &'static str,
+) -> Result<T, AppError> {
+    ct.parse_body(body)
+        .map_err(AppError::bad_request)?
+        .value()
+        .map_err(|_| AppError::bad_request(otherwise))
+}
+
+/// The Space, for a caller whose credential can write to it.
+async fn writable(
+    app: &AppState,
+    space_id: &str,
+    token: &str,
+    sharding: u32,
+) -> Result<Arc<Space>, AuthzError> {
+    let scope = TokenScope::Write;
+    let (space, _) = credentialed(app, space_id, token, sharding, scope, unix_ms()).await?;
+    Ok(space)
+}
+
+/// The Space, for a caller who manages it with a write CWT.
+async fn manageable(
+    app: &AppState,
+    space_id: &str,
+    token: &str,
+    sharding: u32,
+) -> Result<Arc<Space>, AuthzError> {
+    let scope = TokenScope::Write;
+    let (space, _) = cwt_only(app, space_id, token, sharding, scope, unix_ms()).await?;
+    Ok(space)
+}
+
 /// GET /v1/{space_id}/info
 pub async fn get_info(
     State(app): State<AppState>,
@@ -119,21 +156,13 @@ pub async fn post_formation(
 
     let input: StringOr<FormationInput> = ct.parse_body(&body).map_err(AppError::bad_request)?;
 
-    let (space, _caller) = credentialed(
-        &app,
-        &space_id,
-        &token,
-        sharding,
-        TokenScope::Write,
-        unix_ms(),
-    )
-    .await?;
+    let space = writable(&app, &space_id, &token, sharding).await?;
 
     // 使用匿名 caller 进行 ingestions 和 queries
     let rt = space
         .ingest(SELF_USER_ID, input)
         .await
-        .map_err(AppError::bad_request)?;
+        .map_err(AppError::service)?;
     match ct.response_type() {
         ContentType::Markdown(_) if !rt.content.is_empty() => {
             Ok(ct.response(rt.content).into_response())
@@ -183,7 +212,7 @@ pub async fn post_recall(
     let rt = space
         .query(SELF_USER_ID, input)
         .await
-        .map_err(AppError::bad_request)?;
+        .map_err(AppError::service)?;
     match ct.response_type() {
         // SKILL.md: `Accept: text/markdown` returns the result's content
         // directly, not the RPC envelope as pretty-printed JSON.
@@ -209,7 +238,7 @@ pub async fn post_recall_structured(
     let rt = space
         .query_structured(SELF_USER_ID, input)
         .await
-        .map_err(AppError::bad_request)?;
+        .map_err(AppError::service)?;
     match ct.response_type() {
         // Markdown negotiation returns the synthesized answer; the
         // structured provenance is JSON/CBOR-only by nature.
@@ -243,7 +272,7 @@ pub async fn post_probe(
     let rt = space
         .probe_memory(&input.query, input.limit)
         .await
-        .map_err(AppError::bad_request)?;
+        .map_err(AppError::service)?;
     Ok(ct.response(RpcResponse::success(rt)))
 }
 
@@ -260,25 +289,14 @@ pub async fn post_memory_pin(
 ) -> Result<impl IntoResponse, AppError> {
     ensure_sharding(&app, sharding)?;
 
-    let input: StringOr<MemoryPinInput> = ct.parse_body(&body).map_err(AppError::bad_request)?;
-    let input = input
-        .value()
-        .map_err(|_| AppError::bad_request("expected a JSON object body".to_string()))?;
+    let input: MemoryPinInput = parse_object(&ct, &body, "expected a JSON object body")?;
 
-    let (space, _caller) = credentialed(
-        &app,
-        &space_id,
-        &token,
-        sharding,
-        TokenScope::Write,
-        unix_ms(),
-    )
-    .await?;
+    let space = writable(&app, &space_id, &token, sharding).await?;
 
     let updated = space
         .pin_memory(&input.entity, input.pinned)
         .await
-        .map_err(AppError::bad_request)?;
+        .map_err(AppError::service)?;
     Ok(ct.response(RpcResponse::success(json!({
         "entity": input.entity,
         "pinned": input.pinned,
@@ -299,25 +317,14 @@ pub async fn post_memory_forget(
 ) -> Result<impl IntoResponse, AppError> {
     ensure_sharding(&app, sharding)?;
 
-    let input: StringOr<MemoryForgetInput> = ct.parse_body(&body).map_err(AppError::bad_request)?;
-    let input = input
-        .value()
-        .map_err(|_| AppError::bad_request("expected a JSON object body".to_string()))?;
+    let input: MemoryForgetInput = parse_object(&ct, &body, "expected a JSON object body")?;
 
-    let (space, _caller) = credentialed(
-        &app,
-        &space_id,
-        &token,
-        sharding,
-        TokenScope::Write,
-        unix_ms(),
-    )
-    .await?;
+    let space = writable(&app, &space_id, &token, sharding).await?;
 
     let rt = space
         .forget_memory(input)
         .await
-        .map_err(AppError::bad_request)?;
+        .map_err(AppError::service)?;
     Ok(ct.response(RpcResponse::success(rt)))
 }
 
@@ -354,7 +361,7 @@ pub async fn get_memory_attention(
     let rt = space
         .recall_attention(input)
         .await
-        .map_err(AppError::bad_request)?;
+        .map_err(AppError::service)?;
     Ok(ct.response(RpcResponse::success(rt)))
 }
 
@@ -369,7 +376,7 @@ pub async fn get_schema_drafts(
     HeaderVals(token, sharding): HeaderVals,
 ) -> Result<impl IntoResponse, AppError> {
     let space = read_lenient(&app, &space_id, &token, sharding, unix_ms()).await?;
-    let rt = space.schema_drafts().await.map_err(AppError::bad_request)?;
+    let rt = space.schema_drafts().await.map_err(AppError::service)?;
     Ok(ct.response(RpcResponse::success(rt)))
 }
 
@@ -391,7 +398,7 @@ pub async fn post_schema_promote(
     let rt = space
         .promote_draft_symbol(input)
         .await
-        .map_err(AppError::bad_request)?;
+        .map_err(AppError::service)?;
     Ok(ct.response(RpcResponse::success(rt)))
 }
 
@@ -415,16 +422,12 @@ pub async fn post_shadow_eval(
     // mapping), so only the management CWT gate applies.
     let _ = check_cwt(&app, &space_id, &token, TokenScope::Write, unix_ms())?;
 
-    let input: ShadowEvalInput = ct
-        .parse_body(&body)
-        .map_err(AppError::bad_request)?
-        .value()
-        .map_err(|_| AppError::bad_request("expected a JSON object body".to_string()))?;
+    let input: ShadowEvalInput = parse_object(&ct, &body, "expected a JSON object body")?;
 
     let rt = app
         .run_shadow_eval(&space_id, input)
         .await
-        .map_err(AppError::bad_request)?;
+        .map_err(AppError::service)?;
     Ok(ct.response(RpcResponse::success(rt)))
 }
 
@@ -835,20 +838,12 @@ pub async fn post_wiki_digest(
     Accept(ct, _): Accept,
     HeaderVals(token, sharding): HeaderVals,
 ) -> Result<impl IntoResponse, AppError> {
-    let (space, _caller) = credentialed(
-        &app,
-        &space_id,
-        &token,
-        sharding,
-        TokenScope::Write,
-        unix_ms(),
-    )
-    .await?;
+    let space = writable(&app, &space_id, &token, sharding).await?;
 
     let rt = space
         .run_wiki_digest(SELF_USER_ID)
         .await
-        .map_err(AppError::bad_request)?;
+        .map_err(AppError::service)?;
     Ok(ct.response(RpcResponse::success(rt)))
 }
 
@@ -862,20 +857,9 @@ pub async fn post_maintenance(
 ) -> Result<impl IntoResponse, AppError> {
     ensure_sharding(&app, sharding)?;
 
-    let input: StringOr<MaintenanceInput> = ct.parse_body(&body).map_err(AppError::bad_request)?;
-    let input = input
-        .value()
-        .map_err(|_| AppError::bad_request("invalid input"))?;
+    let input: MaintenanceInput = parse_object(&ct, &body, "invalid input")?;
 
-    let (space, _caller) = credentialed(
-        &app,
-        &space_id,
-        &token,
-        sharding,
-        TokenScope::Write,
-        unix_ms(),
-    )
-    .await?;
+    let space = writable(&app, &space_id, &token, sharding).await?;
 
     if space.is_processing() {
         return Err(AppError::bad_request(
@@ -886,7 +870,7 @@ pub async fn post_maintenance(
     let rt = space
         .maintenance(SELF_USER_ID, input)
         .await
-        .map_err(AppError::bad_request)?;
+        .map_err(AppError::service)?;
 
     Ok(ct.response(RpcResponse::success(rt)))
 }
@@ -921,7 +905,7 @@ pub async fn execute_kip_readonly(
     let rt = space
         .execute_kip_readonly(input)
         .await
-        .map_err(AppError::bad_request)?;
+        .map_err(AppError::service)?;
 
     Ok(ct.response(rt))
 }
@@ -936,28 +920,16 @@ pub async fn get_or_init_user(
 ) -> Result<impl IntoResponse, AppError> {
     ensure_sharding(&app, sharding)?;
 
-    let input: StringOr<GetOrInitUserInput> =
-        ct.parse_body(&body).map_err(AppError::bad_request)?;
-    let input = input
-        .value()
-        .map_err(|_| AppError::bad_request("invalid input"))?;
+    let input: GetOrInitUserInput = parse_object(&ct, &body, "invalid input")?;
 
-    let (space, _caller) = credentialed(
-        &app,
-        &space_id,
-        &token,
-        sharding,
-        TokenScope::Write,
-        unix_ms(),
-    )
-    .await?;
+    let space = writable(&app, &space_id, &token, sharding).await?;
 
     // anda_cognitive_nexus::entity::Concept
     let concept = space
         .formation
         .get_or_init_counterparty(input.user, input.name)
         .await
-        .map_err(AppError::bad_request)?;
+        .map_err(AppError::service)?;
 
     Ok(ct.response(RpcResponse::success(concept)))
 }
@@ -987,7 +959,7 @@ async fn load_authorized_conversation(
     space
         .get_conversation(collection, conversation_id)
         .await
-        .map_err(AppError::bad_request)
+        .map_err(AppError::service)
 }
 
 /// GET /v1/{space_id}/conversations/{conversation_id}
@@ -1051,7 +1023,7 @@ pub async fn list_conversations(
     let rt = space
         .list_conversations(pg.collection, pg.cursor, pg.limit)
         .await
-        .map_err(AppError::bad_request)?;
+        .map_err(AppError::service)?;
 
     Ok(ct.response(RpcResponse {
         result: Some(rt.0),
@@ -1069,15 +1041,7 @@ pub async fn list_space_tokens(
     Accept(ct, _): Accept,
     HeaderVals(token, sharding): HeaderVals,
 ) -> Result<impl IntoResponse, AppError> {
-    let (space, _caller) = cwt_only(
-        &app,
-        &space_id,
-        &token,
-        sharding,
-        TokenScope::Write,
-        unix_ms(),
-    )
-    .await?;
+    let space = manageable(&app, &space_id, &token, sharding).await?;
 
     let rt = space.list_space_tokens().map_err(AppError::bad_request)?;
     Ok(ct.response(RpcResponse::success(rt)))
@@ -1093,11 +1057,7 @@ pub async fn add_space_token(
 ) -> Result<impl IntoResponse, AppError> {
     ensure_sharding(&app, sharding)?;
 
-    let input: AddSpaceTokenInput = ct
-        .parse_body(&body)
-        .map_err(AppError::bad_request)?
-        .value()
-        .map_err(|_| AppError::bad_request("invalid input"))?;
+    let input: AddSpaceTokenInput = parse_object(&ct, &body, "invalid input")?;
 
     // Minting must not escalate: an All-scoped space token unlocks endpoints
     // (wiki export/import) that a Write CWT holder cannot call itself, so
@@ -1116,7 +1076,7 @@ pub async fn add_space_token(
     let rt = space
         .add_space_token(token.clone(), input, now_ms)
         .await
-        .map_err(AppError::bad_request)?;
+        .map_err(AppError::service)?;
     Ok(ct.response(RpcResponse::success(rt)))
 }
 
@@ -1138,11 +1098,7 @@ async fn cwt_write_prelude<T: serde::de::DeserializeOwned>(
 
     let _ = check_cwt(app, space_id, token, TokenScope::Write, now_ms)?;
 
-    let input: T = ct
-        .parse_body(body)
-        .map_err(AppError::bad_request)?
-        .value()
-        .map_err(|_| AppError::bad_request("invalid input"))?;
+    let input: T = parse_object(ct, body, "invalid input")?;
 
     let space = load_space(app, space_id).await?;
     Ok((space, input))
@@ -1166,11 +1122,11 @@ pub async fn revoke_space_token(
         Some(name) if !name.is_empty() && input.token.is_empty() => space
             .revoke_space_token_by_name(name)
             .await
-            .map_err(AppError::bad_request)?,
+            .map_err(AppError::service)?,
         _ => space
             .revoke_space_token(&input.token)
             .await
-            .map_err(AppError::bad_request)?,
+            .map_err(AppError::service)?,
     };
     Ok(ct.response(RpcResponse::success(rt)))
 }
@@ -1187,7 +1143,7 @@ pub async fn update_space(
     let (space, input): (_, UpdateSpaceInput) =
         cwt_write_prelude(&app, &space_id, &token, sharding, &ct, &body, now_ms).await?;
 
-    space.update(input).await.map_err(AppError::bad_request)?;
+    space.update(input).await.map_err(AppError::service)?;
     Ok(ct.response(RpcResponse::success(true)))
 }
 
@@ -1205,7 +1161,7 @@ pub async fn restart_formation(
     space
         .restart_formation(SELF_USER_ID, input.conversation)
         .await
-        .map_err(AppError::bad_request)?;
+        .map_err(AppError::service)?;
     Ok(ct.response(RpcResponse::success(true)))
 }
 
@@ -1216,17 +1172,9 @@ pub async fn get_byok(
     Accept(ct, _): Accept,
     HeaderVals(token, sharding): HeaderVals,
 ) -> Result<impl IntoResponse, AppError> {
-    let (space, _caller) = cwt_only(
-        &app,
-        &space_id,
-        &token,
-        sharding,
-        TokenScope::Write,
-        unix_ms(),
-    )
-    .await?;
+    let space = manageable(&app, &space_id, &token, sharding).await?;
 
-    let byok = space.get_byok();
+    let byok = space.get_byok().map(ModelConfig::masked);
     Ok(ct.response(RpcResponse::success(byok)))
 }
 
@@ -1241,10 +1189,7 @@ pub async fn update_byok(
     let (space, input): (_, ModelConfig) =
         cwt_write_prelude(&app, &space_id, &token, sharding, &ct, &body, unix_ms()).await?;
 
-    space
-        .update_byok(input)
-        .await
-        .map_err(AppError::bad_request)?;
+    space.update_byok(input).await.map_err(AppError::service)?;
     Ok(ct.response(RpcResponse::success(true)))
 }
 
@@ -1262,18 +1207,14 @@ pub async fn create_space(
         .check_admin(&token, "*", TokenScope::Write, now_ms)
         .map_err(|_| AppError::unauthorized())?;
 
-    let input: CreateOrUpdateSpaceInput = ct
-        .parse_body(&body)
-        .map_err(AppError::bad_request)?
-        .value()
-        .map_err(|_| AppError::bad_request("invalid input"))?;
+    let input: CreateOrUpdateSpaceInput = parse_object(&ct, &body, "invalid input")?;
 
     ensure_sharding(&app, sharding)?;
 
     let rt = app
         .admin_create_space(token.user, input.user, input.space_id, input.tier, now_ms)
         .await
-        .map_err(AppError::bad_request)?;
+        .map_err(AppError::service)?;
     Ok(ct.response(RpcResponse::success(rt)))
 }
 
@@ -1290,11 +1231,7 @@ pub async fn update_space_tier(
         .check_admin(&token, "*", TokenScope::Write, now_ms)
         .map_err(|_| AppError::unauthorized())?;
 
-    let input: CreateOrUpdateSpaceInput = ct
-        .parse_body(&body)
-        .map_err(AppError::bad_request)?
-        .value()
-        .map_err(|_| AppError::bad_request("invalid input"))?;
+    let input: CreateOrUpdateSpaceInput = parse_object(&ct, &body, "invalid input")?;
 
     ensure_sharding(&app, sharding)?;
 
@@ -1312,7 +1249,7 @@ pub async fn update_space_tier(
     let rt = space
         .admin_update_tier(input.tier, now_ms)
         .await
-        .map_err(AppError::bad_request)?;
+        .map_err(AppError::service)?;
     Ok(ct.response(RpcResponse::success(rt)))
 }
 
@@ -1852,7 +1789,7 @@ mod tests {
             .await,
         )
         .await;
-        assert_eq!(byok["result"]["api_key"], "handler-secret-key");
+        assert_eq!(byok["result"]["api_key"], "****-key");
 
         let tokens = ok_json(
             list_space_tokens(

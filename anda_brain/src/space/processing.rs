@@ -98,19 +98,23 @@ impl Space {
             // Register the notification listener before checking state so a
             // completion racing this check never loses its wakeup.
             let notified = self.processing_notify.notified();
-            let report = self.processing_report(kind, id).await?;
-            if report.is_terminal() {
-                return Ok(ProcessingWait {
-                    timed_out: false,
-                    report,
-                });
-            }
             let remaining = wait.saturating_sub(start.elapsed());
-            if remaining.is_zero() {
-                return Ok(ProcessingWait {
-                    timed_out: true,
-                    report,
-                });
+            // While a worker owns the conversation its state is Running, so a
+            // wait does not re-read a transcript that grows with every turn.
+            // The worker lets go shortly after its last notification, which is
+            // why the poll stays short.
+            let active = match kind {
+                ProcessingKind::Formation => self.formation.processing_id() == id,
+                ProcessingKind::Maintenance => self.maintenance.processing_id() == id,
+            };
+            if !active || remaining.is_zero() {
+                let report = self.processing_report(kind, id).await?;
+                if report.is_terminal() || remaining.is_zero() {
+                    return Ok(ProcessingWait {
+                        timed_out: !report.is_terminal(),
+                        report,
+                    });
+                }
             }
             let _ = tokio::time::timeout(Duration::from_millis(200).min(remaining), notified).await;
         }

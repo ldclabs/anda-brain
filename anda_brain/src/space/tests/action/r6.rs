@@ -237,9 +237,7 @@ async fn r6_retrieval_counts_and_missing_parameters_never_write_utility() {
     for _ in 0..4 {
         f.space
             .ledger
-            .record_recall(&[f.target.clone()].into(), unix_ms())
-            .await
-            .unwrap();
+            .record_recall(&[f.target.clone()].into(), unix_ms());
     }
     assert_eq!(value(&f, &f.target).await["facets"], before["facets"]);
     f.config.parameters = None;

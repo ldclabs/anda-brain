@@ -149,7 +149,6 @@ impl MaintenanceAgent {
         self
     }
 
-    #[cfg(feature = "experiments")]
     pub(crate) fn clear_history(&self) {
         self.history.write().clear();
     }
@@ -219,6 +218,15 @@ impl MaintenanceAgent {
             }
         });
         rt
+    }
+
+    /// The Formation watermark a scope's latest cycle started from, whether or
+    /// not it completed. Above the scope's processed marker it means that
+    /// cycle failed, was interrupted or is still running.
+    pub(crate) fn get_attempted_at(&self, scope: MaintenanceScope) -> DocumentId {
+        self.conversations_collection
+            .get_extension_as(&format!("{scope}_attempted"))
+            .unwrap_or_default()
     }
 
     /// Persists the start time of the latest maintenance task.
@@ -291,6 +299,11 @@ impl MaintenanceAgent {
         let MaintenanceClaim { guard, handoff } = claim;
         let caller = ctx.caller();
         let now_ms = unix_ms();
+        // Recorded in memory; the `start_at` write below persists both.
+        self.conversations_collection.set_extension_from(
+            format!("{}_attempted", maintenance_input.scope),
+            maintenance_input.formation_id,
+        );
         // Persistence failure must not block the maintenance cycle itself.
         if let Err(err) = self.set_start_at(self.clock.now_ms()).await {
             log::warn!(
@@ -374,7 +387,7 @@ use super::RUNNER_MAX_MODEL_TURNS as MAINTENANCE_MAX_MODEL_TURNS;
 impl MaintenanceAgent {
     async fn mark_conversation_failed(&self, conversation: &mut Conversation, reason: String) {
         super::mark_conversation_failed(
-            |id, changes| self.conversations.update_conversation(id, changes),
+            &self.conversations_collection,
             "maintenance",
             conversation,
             reason,
@@ -382,14 +395,12 @@ impl MaintenanceAgent {
         .await;
     }
 
-    /// Persists the current full conversation snapshot. A maintenance cycle
-    /// is not retried, so its `failed_reason` is left as it was written.
+    /// Persists the current full conversation snapshot.
     async fn persist_conversation_snapshot(&self, conversation: &Conversation) {
         super::persist_conversation_snapshot(
-            |id, changes| self.conversations.update_conversation(id, changes),
+            &self.conversations_collection,
             "maintenance",
             conversation,
-            false,
         )
         .await;
     }
@@ -416,23 +427,29 @@ impl MaintenanceAgent {
             .get_or_refresh(&self.memory)
             .await
             .unwrap_or_default();
-        let chat_history = super::history_context_message(
-            "history_maintenance",
-            super::context_history_docs(&self.history, self.product_control.as_ref()),
+        let chat_history = super::pass_context(
+            &[
+                ("`DESCRIBE PRIMER` Result", &primer.to_string()),
+                (
+                    "Current Datetime",
+                    &local_date_hour(self.clock.now_ms()).unwrap_or_default(),
+                ),
+            ],
+            super::history_context_message(
+                "history_maintenance",
+                super::context_history_docs(&self.history, self.product_control.as_ref()),
+                now_ms,
+            ),
             now_ms,
         );
         super::install_note_index(ctx);
         let mut runner = ctx.clone().completion_iter(
             CompletionRequest {
-                instructions: format!(
-                    "{}\n\n---\n\n# `DESCRIBE PRIMER` Result:\n{}\n\n---\n\n# Current Datetime: {}",
-                    super::prompts::system_prompt_str(
-                        super::prompts::PromptTarget::Maintenance,
-                        &self.prompt
-                    ),
-                    primer,
-                    local_date_hour(self.clock.now_ms()).unwrap_or_default()
-                ),
+                instructions: super::prompts::system_prompt_str(
+                    super::prompts::PromptTarget::Maintenance,
+                    &self.prompt,
+                )
+                .into_owned(),
                 prompt,
                 chat_history,
                 tools: ctx.tool_definitions(Some(&self.tool_dependencies())),
@@ -838,6 +855,18 @@ mod tests {
         assert_eq!(conversation.status, ConversationStatus::Completed);
         let first = requests.lock()[0].clone();
         assert!(!first.instructions.contains("NOTE_HEAD"));
+        // Live context follows the static prompt, so a provider can cache it.
+        assert_eq!(
+            first.instructions,
+            crate::agents::prompts::system_prompt_str(
+                crate::agents::prompts::PromptTarget::Maintenance,
+                crate::agents::prompts::MAINTENANCE_DEFAULT,
+            )
+        );
+        let context = first.chat_history[0].text().unwrap();
+        assert!(
+            context.contains("`DESCRIBE PRIMER` Result") && context.contains("Current Datetime")
+        );
         let index = first
             .chat_history
             .iter()

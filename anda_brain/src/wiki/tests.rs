@@ -503,8 +503,17 @@ async fn orphan_sweep_reclaims_crash_leftovers() {
         .await
         .unwrap();
     assert_eq!(rt.hits.len(), 1);
+    // A later sweep reads no version text again, and still sees new orphans.
+    let reads = wiki.versions.stats().get_count;
     let report = wiki.orphan_sweep(1000 + SENTINEL_TTL_MS + 2).await.unwrap();
     assert!(report.is_empty());
+    assert_eq!(wiki.versions.stats().get_count, reads);
+    let mut orphan = wiki.version_record(out.version.id).await.unwrap();
+    orphan._id = 0;
+    orphan.parent_version = Some(out.version.id);
+    wiki.versions.add_from(&orphan).await.unwrap();
+    let report = wiki.orphan_sweep(1000 + SENTINEL_TTL_MS + 3).await.unwrap();
+    assert_eq!(report.versions_removed, 1);
 }
 
 #[tokio::test]

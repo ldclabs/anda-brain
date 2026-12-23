@@ -48,7 +48,7 @@ impl Space {
     ///
     /// KIP 1.x stamped `metadata.self_tested_at` on each sampled link so the
     /// next pass would skip it. A Proposition is immutable and carries no
-    /// metadata, so coverage is paced by a Space-sequence cursor instead: each
+    /// metadata, so coverage is paced by a Proposition-id cursor instead: each
     /// pass reads the window after the last one and parks the cursor at its
     /// end, wrapping around once the horizon has passed. The bookkeeping that
     /// remains — which memories were tested, and how often — lives in the usage
@@ -68,66 +68,40 @@ impl Space {
             return Ok(None);
         }
 
-        // 1) Sample the next window of Propositions. Projecting the subject and
-        // object variables returns the whole Concept — name and type included —
-        // so a groundable query can be written without a second lookup per
-        // endpoint, which is what the 1.x pass spent most of its round trips on.
+        // 1) Sample the next window of Propositions, straight from the id
+        // index: a KQL window over the whole graph would load every tuple.
         let cursor: SelfTestCursor = self
             .db
             .get_extension_as("memory_self_test_cursor")
             .unwrap_or_default();
-        let window = budget * 4;
-        let response = self
-            .execute_kip_readonly(kip::request_with(
-                format!(
-                    r#"FIND(?p.id, ?p._system.space_seq, ?s, ?o)
-WHERE {{
-  ?p (?s, ?predicate, ?o)
-  FILTER(?p._system.space_seq > :after)
-}}
-ORDER BY ?p._system.space_seq
-LIMIT {window}"#
-                ),
-                kip::param("after", cursor.after),
-            ))
-            .await?;
-        if assess::single_read_result(&response).is_err() {
-            log::error!(
-                target: "brain",
-                space_id = self.id;
-                "self-test sampling scan failed — dream self-test is NOT running \
-                 (graph past the full-scan engine cap?): {}",
-                kip::error_message(&response)
-            );
-            return Ok(None);
-        }
-        let sampled = self_test_candidates(assess::single_read_result(&response)?);
+        let window = budget.saturating_mul(4);
+        let sampled = self.self_test_window(cursor.after_id, window).await?;
 
         // A short window means the cursor has reached the end of the graph.
         // Park it back at zero so coverage cycles — but only once the retest
         // horizon has passed, or a small graph would re-test the same handful
         // of memories on every cycle and burn its whole token budget doing it.
         let reached_end = sampled.len() < window;
-        let sampled_after = sampled.last().map(|c| c.seq).unwrap_or(cursor.after);
+        let sampled_after = sampled.last().copied().unwrap_or(cursor.after_id);
 
         // Prefer memories with no usage evidence at all: recalled ones are
         // proven groundable, already-tested ones had their chance.
         let mut candidates = Vec::new();
-        for candidate in sampled {
-            let usage = self.ledger.get(&candidate.id).await?;
+        for row_id in sampled {
+            let usage = self.ledger.get(&format!("P-{row_id}")).await?;
             if usage.as_ref().is_none_or(|row| {
                 row.recall_count == 0
                     && (row.self_test_count == 0
                         || now_ms.saturating_sub(row.last_self_test_at.unwrap_or(0))
                             >= SELF_TEST_RETEST_MS)
-            }) {
+            }) && let Some(candidate) = self.self_test_candidate(row_id).await?
+            {
                 candidates.push(candidate);
             }
             if candidates.len() >= budget {
                 break;
             }
         }
-        candidates.retain(|candidate| !candidate.subject_name.is_empty());
         if candidates.is_empty() {
             let wrap =
                 reached_end && now_ms.saturating_sub(cursor.cycled_at) >= SELF_TEST_RETEST_MS;
@@ -135,7 +109,7 @@ LIMIT {window}"#
                 .save_extension_from(
                     "memory_self_test_cursor".into(),
                     &SelfTestCursor {
-                        after: if wrap { 0 } else { sampled_after },
+                        after_id: if wrap { 0 } else { sampled_after },
                         cycled_at: if wrap { now_ms } else { cursor.cycled_at },
                     },
                 )
@@ -170,6 +144,8 @@ LIMIT {window}"#
         // subject or object concept for the generated query?
         let mut tested_entities = BTreeSet::new();
         for candidate in &candidates {
+            // A memory the model wrote no query for stays untested; it comes
+            // round again when the cursor wraps.
             let Some(query) = queries
                 .queries
                 .iter()
@@ -177,13 +153,11 @@ LIMIT {window}"#
                 .map(|query| query.query.trim())
                 .filter(|query| !query.is_empty())
             else {
-                return Err(
-                    "self-test query generation did not cover every selected candidate".into(),
-                );
+                continue;
             };
             let response = self
                 .execute_kip_readonly(kip::request_with(
-                    "SEARCH CONCEPT :query LIMIT 8",
+                    format!("SEARCH CONCEPT :query LIMIT {SELF_TEST_SEARCH_LIMIT}"),
                     kip::param("query", query),
                 ))
                 .await?;
@@ -195,10 +169,15 @@ LIMIT {window}"#
             });
             let grounded =
                 hit_ids.contains(&candidate.subject) || hit_ids.contains(&candidate.object);
-            if !grounded && observation.exhaustive != Some(true) {
-                return Err(
-                    "self-test grounding is unknown under incomplete search coverage".into(),
-                );
+            // The question is whether search surfaces the memory among its
+            // first hits. A full page without it answers that, however many
+            // hits follow; a short page from a search that did not cover the
+            // index does not, and leaves the memory untested.
+            if !grounded
+                && observation.hits.len() < SELF_TEST_SEARCH_LIMIT
+                && observation.exhaustive != Some(true)
+            {
+                continue;
             }
             report.tested += 1;
             tested_entities.insert(candidate.id.clone());
@@ -243,11 +222,19 @@ LIMIT {window}"#
             metrics.self_test_grounded += report.grounded;
             metrics.reencode_tasks += report.reencode_tasks;
         });
-        self.db
-            .set_extension_from("memory_self_test".to_string(), report.clone());
-        // Advance only past the batch actually generated and checked. Prompt
-        // budget truncation and failed/unknown probes must not skip candidates.
-        let next_after = candidates.last().map(|c| c.seq).unwrap_or(cursor.after);
+        // A pass that tested nothing keeps the last measured groundability.
+        if report.tested > 0 {
+            self.db
+                .set_extension_from("memory_self_test".to_string(), report.clone());
+        }
+        // Advance past the batch the model was asked about, and only that:
+        // candidates cut for the prompt budget were never checked. A probe
+        // that could not be judged must not hold the cursor, or every later
+        // cycle would pay for the same batch again.
+        let next_after = candidates
+            .last()
+            .map(|c| c.row_id)
+            .unwrap_or(cursor.after_id);
         let wrap = reached_end
             && next_after == sampled_after
             && now_ms.saturating_sub(cursor.cycled_at) >= SELF_TEST_RETEST_MS;
@@ -255,13 +242,104 @@ LIMIT {window}"#
             .save_extension_from(
                 "memory_self_test_cursor".into(),
                 &SelfTestCursor {
-                    after: if wrap { 0 } else { next_after },
+                    after_id: if wrap { 0 } else { next_after },
                     cycled_at: if wrap { now_ms } else { cursor.cycled_at },
                 },
             )
             .await?;
         self.db.flush_metadata().await?;
         Ok(Some(report))
+    }
+
+    /// The next `limit` active Propositions after `after_id`, by row id.
+    async fn self_test_window(&self, after_id: u64, limit: usize) -> Result<Vec<u64>, BoxError> {
+        use anda_db::query::{Filter, RangeQuery};
+        let field = |name: &str, value| Box::new(Filter::Field((name.to_string(), value)));
+        let space = anda_cognitive_nexus::nexus::DEFAULT_SPACE;
+        Ok(self
+            .memory
+            .nexus()
+            .store
+            .propositions()
+            .query_ids(
+                Filter::And(vec![
+                    field("_id", RangeQuery::Gt(Fv::U64(after_id))),
+                    field("space", RangeQuery::Eq(Fv::Text(space.to_string()))),
+                    field("state", RangeQuery::Eq(Fv::Text("active".to_string()))),
+                ]),
+                Some(limit),
+            )
+            .await?)
+    }
+
+    /// Reads one sampled Proposition with the names a query is written from.
+    /// `None` when it has no named active Concept as its subject.
+    async fn self_test_candidate(
+        &self,
+        row_id: u64,
+    ) -> Result<Option<SelfTestCandidate>, BoxError> {
+        let id = format!("P-{row_id}");
+        let row = self
+            .self_test_element(anda_kip::ElementKind::Proposition, &id)
+            .await?;
+        let endpoint = |canonical: &str, stored: &str| match &row[canonical] {
+            serde_json::Value::Null => row[stored].clone(),
+            value => value.clone(),
+        };
+        let subject = self
+            .self_test_endpoint(endpoint("canonical_subject", "subject"))
+            .await?;
+        let object = self
+            .self_test_endpoint(endpoint("canonical_object", "object"))
+            .await?;
+        let subject_name = element_field(&subject, "name");
+        Ok((!subject_name.is_empty()).then(|| SelfTestCandidate {
+            id,
+            row_id,
+            subject: element_field(&subject, "id"),
+            object: element_field(&object, "id"),
+            subject_type: assess::local_symbol_name(&element_field(&subject, "schema_ref"))
+                .to_string(),
+            subject_name,
+            object_name: element_label(&object),
+        }))
+    }
+
+    /// The active Concept an endpoint names, or the literal it holds. A
+    /// literal contributes its text and no id: it cannot be what a
+    /// `SEARCH CONCEPT` surfaces.
+    async fn self_test_endpoint(
+        &self,
+        endpoint: serde_json::Value,
+    ) -> Result<serde_json::Value, BoxError> {
+        let Some(id) = endpoint.get("id").and_then(serde_json::Value::as_str) else {
+            return Ok(endpoint);
+        };
+        let row = self
+            .self_test_element(anda_kip::ElementKind::Concept, id)
+            .await?;
+        Ok(if row["_system"]["state"] == "active" {
+            row
+        } else {
+            serde_json::Value::Null
+        })
+    }
+
+    async fn self_test_element(
+        &self,
+        kind: anda_kip::ElementKind,
+        id: &str,
+    ) -> Result<serde_json::Value, BoxError> {
+        let pattern = kip::element_id_pattern(kind);
+        let response = self
+            .execute_kip_readonly(kip::request_with(
+                format!("FIND(?e) WHERE {{ {pattern} }} LIMIT 1"),
+                kip::param("id", id),
+            ))
+            .await?;
+        Ok(crate::agents::first_row(
+            assess::single_read_result(&response)?.clone(),
+        ))
     }
 
     /// True when a pending SleepTask already covers this Concept.
@@ -322,15 +400,19 @@ fn self_test_request(
 /// so re-encoded memories eventually get their grounding re-verified.
 const SELF_TEST_RETEST_MS: u64 = 30 * 24 * 3_600 * 1_000;
 
+/// How many hits a generated query may bury its memory under.
+const SELF_TEST_SEARCH_LIMIT: usize = 8;
+
 /// Where the dream self-test's sampling window sits.
 ///
-/// A Space sequence coordinate, not a timestamp: it is the same monotonic
-/// counter the engine stamps on every element, so "the memories formed after
-/// the ones I last looked at" is exact rather than approximate.
+/// A Proposition row id: ids only grow and a Proposition is immutable, so
+/// "the memories formed after the ones I last looked at" is one range of the
+/// id index, and several memories of one commit are never skipped together.
 #[derive(Debug, Clone, Copy, Default, serde::Deserialize, serde::Serialize)]
 struct SelfTestCursor {
-    /// The highest `_system.space_seq` a previous pass already sampled.
-    after: u64,
+    /// The highest Proposition row id a previous pass already sampled.
+    #[serde(default)]
+    after_id: u64,
     /// When the cursor last wrapped back to the start of the graph.
     cycled_at: u64,
 }
@@ -341,44 +423,12 @@ struct SelfTestCursor {
 struct SelfTestCandidate {
     id: String,
     #[serde(skip)]
-    seq: u64,
+    row_id: u64,
     subject: String,
     object: String,
     subject_type: String,
     subject_name: String,
     object_name: String,
-}
-
-/// Reads the self-test sampling rows —
-/// `FIND(?p.id, ?p._system.space_seq, ?s, ?o)` — into candidates.
-///
-/// Projecting a bare element variable returns the whole rendered element, so
-/// the subject's type and name arrive with the row. An object that is a literal
-/// rather than an element contributes its text and no id, which is correct: a
-/// literal cannot be what a `SEARCH CONCEPT` surfaces.
-fn self_test_candidates(result: &serde_json::Value) -> Vec<SelfTestCandidate> {
-    let Some(rows) = result.as_array() else {
-        return Vec::new();
-    };
-    rows.iter()
-        .filter_map(|row| {
-            let columns = row.as_array()?;
-            let id = columns.first().and_then(serde_json::Value::as_str)?;
-            let seq = columns.get(1).and_then(serde_json::Value::as_u64)?;
-            let subject = columns.get(2)?;
-            let object = columns.get(3);
-            Some(SelfTestCandidate {
-                id: id.to_string(),
-                seq,
-                subject: element_field(subject, "id"),
-                object: object.map(|o| element_field(o, "id")).unwrap_or_default(),
-                subject_type: assess::local_symbol_name(&element_field(subject, "schema_ref"))
-                    .to_string(),
-                subject_name: element_field(subject, "name"),
-                object_name: object.map(element_label).unwrap_or_default(),
-            })
-        })
-        .collect()
 }
 
 /// Reads one string field out of a rendered element, or `""`.
@@ -480,7 +530,7 @@ mod tests {
     fn candidate(id: &str, name: String) -> SelfTestCandidate {
         SelfTestCandidate {
             id: id.into(),
-            seq: 1,
+            row_id: 1,
             subject: "C-1".into(),
             object: "C-2".into(),
             subject_type: "Person".into(),

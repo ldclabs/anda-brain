@@ -150,7 +150,8 @@ untrusted conversation. Other host rules:
 
 Formation processes a Space's queue sequentially and resumes after Maintenance. A
 conversation that fails three rounds over at least 30 minutes is given up so the
-queue can move on. Tools: `execute_kip`, `note`, `declare_memory_symbols`,
+queue can move on; the background tick starts those rounds 15 minutes apart when
+nothing else does. Tools: `execute_kip`, `note`, `declare_memory_symbols`,
 `memory_runtime`, `kip_reference`.
 
 ### Recall — retrieval (`recall_memory`)
@@ -192,7 +193,9 @@ id immediately. It runs at three scopes:
 | `full` | every 168 formed conversations, and when 24 hours have passed since the last cycle of a Space that has formed anything | All phases, plus the predicate census and retention expiry |
 
 The clock trigger fires from the background flush pass for resident Spaces and on load
-for evicted ones. `POST /v1/{space_id}/maintenance` runs one on demand.
+for evicted ones. A scope whose cycle did not complete waits 21 more formed
+conversations before it is tried again, and leaves its slot to the shallower scopes
+meanwhile. `POST /v1/{space_id}/maintenance` runs one on demand.
 
 **Settlement first.** Before the model runs, the host settles deterministically:
 newly superseded Assertions are recorded as corrections and tallied per asserting
@@ -226,9 +229,9 @@ generation; a fired Watch is attention, never permission. Tools: `execute_kip`,
 **Self-test.** After a cycle, the host samples recent memories with no usage
 evidence, generates one probe query per memory (one model call, bounded by
 `self_test_queries_per_cycle` and `self_test_token_budget`) and checks whether search
-surfaces them. Unfindable ones become `review` SleepTasks that the next full cycle
-re-encodes with aliases and richer descriptions. Self-test retrievals are counted
-separately and never reinforce. The report lives in the `memory_self_test` extension.
+returns them among its first 8 results. Unfindable ones become `review` SleepTasks
+that the next full cycle re-encodes with aliases and richer descriptions. Self-test
+retrievals are counted separately and never reinforce. The report lives in the `memory_self_test` extension.
 
 ---
 
@@ -522,7 +525,8 @@ same for stdio. No MCP tool schema uses `oneOf`, `anyOf` or `allOf`.
   forgets), derived rates (probe hit rate, correction rate, mean self-reported
   uncertainty, maintenance tokens per recall), graph counts including
   `predicate_types`, and the latest settlement, self-test and shadow reports. Reading
-  it never runs heavy queries. Correction discovery reports
+  it never runs heavy queries; the orphan count is the latest full cycle's. Correction
+  discovery reports
   `correction_scan_incomplete`, `correction_scan_through_seq` and
   `correction_scan_error`.
 - **Shadow evaluation.** `POST /v1/{space_id}/management/shadow_eval` forks the Space
@@ -667,7 +671,10 @@ learning bindings remain pending.
 - **Shutdown** closes every Space so AndaDB flushes collections and metadata.
 - **One writer per Space.** The usage ledger, settlement, self-test and cache guards
   are in-process. Sharding assigns each Space to exactly one process; never point two
-  instances at the same Space's storage.
+  instances at the same Space's storage. A second service on the same address fails to
+  start unless `LISTEN_REUSE_PORT` is set.
+- **Recall usage** is counted in memory and written by the periodic flush and on close,
+  so a crash loses at most the counts since the last flush.
 
 <a id="upgrading-a-space-written-by-a-kip-1x-build"></a>
 
@@ -713,6 +720,7 @@ Every option is a flag and an environment variable; a `.env` file is read at sta
 | Environment variable | Flag | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `LISTEN_ADDR` | `--addr` | `127.0.0.1:8042` | Listen address |
+| `LISTEN_REUSE_PORT` | `--reuse-port` | `false` | Let another process listen on the same address (`SO_REUSEPORT`); only for instances that serve different shards |
 | `ED25519_PUBKEYS` | `--ed25519-pubkeys` | — | Comma-separated Base64 Ed25519 public keys for CWT verification; empty disables authentication |
 | `MANAGERS` | `--managers` | — | Comma-separated principals allowed to use `/admin` endpoints |
 | `MODEL_FAMILY` | `--model-family` | `anthropic` | Provider protocol: `anthropic`, `openai`, `gemini`, … |
@@ -774,7 +782,8 @@ compiled defaults. Explicit maintenance `parameters` override it for one cycle.
 ### Per-Space models (BYOK)
 
 `PATCH /v1/{space_id}/management/space_byok` gives a Space its own model
-configuration; `GET` returns it (including credentials) to a management CWT.
+configuration; `GET` returns it to a management CWT with `api_key` masked. Sending the
+masked key back keeps the stored one, as long as `family` and `api_base` stay the same.
 
 ---
 

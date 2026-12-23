@@ -44,7 +44,8 @@ pub fn mode_reference(target: PromptTarget) -> String {
 
 fn compiled_mode_reference(target: PromptTarget) -> &'static str {
     // Only immutable protocol/host text is shared. Deployment overrides remain
-    // instance-owned, and live Primer/notes/time are appended by each caller.
+    // instance-owned, and live Primer/notes/time travel in a leading message
+    // (`pass_context`), so the instructions stay cacheable.
     static REFERENCES: [OnceLock<String>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
     REFERENCES[slot(target)].get_or_init(|| {
         let cards = match target {

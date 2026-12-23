@@ -203,12 +203,12 @@ Formation 按 Space 队列顺序处理，前驱失败的后继直接失败，绝
 - `payload_only` 清除一条 Evidence 的载荷（`E-…`），或一个暂存来源的字节及从它捕获的 Evidence。
 - `semantic`（所有者的决定）经产品删除闭包擦除一条主张（它的元组、其上所有断言、这些断言的
   Evidence 及已记录的依赖者），清除未被引用的 Evidence 或指定元素，抑制来源使 Formation 不再
-  重新摄入，并清理宿主副本：暂存字节、Formation 会话记录、引用过被擦除元素的 Recall 会话记录、
-  使用账本行与探测缓存。已交付过被擦除元素的召回依据列在 `external_exports` 中。
+  重新摄入，并清理宿主副本：暂存字节、所有提到过被擦除元素的 Formation、Maintenance 与 Recall
+  会话记录、使用账本行与探测缓存。已交付过被擦除元素的召回依据列在 `external_exports` 中。
 
 结果为 `ForgetResult`（`status`、`plan_ref`、`summary`、`coverage_ref`）。只有在 Nexus 依据实际
 存储校验了计划、且每个宿主表面都已核实之后，才报告 `completed`（disposition 为 `erased`）；
-法律保留为 `blocked`；无法枚举来源的目标为 `partial`。计划可在 `GET …/memory/plans/{plan_ref}`
+法律保留为 `blocked`；无法枚举来源、或被仍在运行的一轮处理提到过的目标为 `partial`。计划可在 `GET …/memory/plans/{plan_ref}`
 读取。来源目标还覆盖处理轨迹证明由它新建的 Event、Insight、Experience 和 Commitment；
 共享人物及选项概念保留。所有权轨迹缺失或处理未完成时报告 partial。
 `POST /memory/forget` 仍是不带计划的技术性元素清除端点。
@@ -267,7 +267,8 @@ export interface MemoryResponse {
 MCP 以 `anda_brain_memory`（`{request}`）、`anda_brain_stage_memory_source` 与
 `anda_brain_memory_receipt` 暴露同一绑定。
 
-Rust 简报的宿主读取与保留元素固定在同一个快照；期间索引变化会使检索覆盖标为不完整。
+Rust 简报的宿主读取与保留元素固定在同一个快照：Recall 这一轮结束时的 Space，或请求指定的
+`time.as_of_seq`。此后的索引变化会使检索覆盖标为不完整。
 摘要检查包含 Evidence 读取与已失效的抽取，但不会把来源记录加入记忆使用计数。
 
 已知限制：`memory_experience` 需要达到 KIP-CognitiveMemory 级的 Nexus（GradingState 与血缘字段的
@@ -689,14 +690,14 @@ WikiDigest 默认关闭。开启后，commit、archive、restore 和 ACL 变化�
 ### GET `/v1/{space_id}/management/space_byok`
 
 - 作用：获取 BYOK（Bring Your Own Key）配置，即使用自定义模型配置
-- 鉴权：必须通过 CWT `write`（用户管理级鉴权；响应包含模型供应商凭据）
-- 响应：`RpcResponse<ModelConfig>`
+- 鉴权：必须通过 CWT `write`（用户管理级鉴权）
+- 响应：`RpcResponse<ModelConfig>`——`api_key` 已掩码：`****` 加最后四个字符；短于 12 个字符的密钥只返回 `****`
 
 ### PATCH `/v1/{space_id}/management/space_byok`
 
 - 作用：更新 BYOK（Bring Your Own Key）配置，即使用自定义模型配置
 - 鉴权：必须通过 CWT `write`（用户管理级鉴权）
-- 请求体：`ModelConfig`
+- 请求体：`ModelConfig`。原样送回掩码形式的 `api_key` 会保留已存的密钥；更改 `family` 或 `api_base` 必须提供密钥本身，否则返回 `400`
 - 响应：`RpcResponse<true>`
 
 ---
@@ -997,6 +998,8 @@ MCP 只读 KIP 工具使用 `commands`，并为批量读取补上 independent �
 - 参数错误：HTTP `400`，响应体为 `RpcError`；`RpcError.message` 为可读的纯文本，而非带引号的调试格式
 - 无权访问：HTTP `403`；空间或 wiki 文档不存在：HTTP `404`
 - Wiki 提交冲突：HTTP `409`，当前版本位于 `RpcError.data.current_version`；wiki 内容超限：HTTP `413`
+- Space 正忙于同一时间只能运行一个的工作（Formation 或 Maintenance、记忆变更、shadow evaluation、wiki digest）：HTTP `409`；Space 正在关闭：HTTP `503`。两者都可稍后重试
+- 存储故障：HTTP `500`，只返回通用消息，细节仅写入服务日志
 - 模型请求限流：HTTP `429`；全局 HTTP 限流：HTTP `503`。这些中间件响应是纯文本。
 - 成功时：HTTP `200`，响应体通常为 `RpcResponse<T>`
 - 处理器错误即使在 `Accept` 请求 CBOR 或 Markdown 时也返回 JSON；未匹配路由和中间件错误可能是纯文本或空响应体。只有成功响应体遵循 `Accept`。
@@ -1174,7 +1177,7 @@ export interface MemoryGraphCounters {
   concepts: number;
   propositions: number;
   unconsolidated?: number;
-  orphans?: number;
+  orphans?: number; // 由最近一次 full 维护统计
   predicate_types?: number;
   as_of?: number;
 }
@@ -1490,7 +1493,7 @@ export interface WikiDigestReport {
   facts: number; // 本轮处理的文档账本中保留的断言数，不表示事实完整性
   superseded: number; // 经明确核验或来源撤回而 retract 的本来源断言数
   skipped: number; // 无需提取的已归档、带标签或评测文档
-  failed: number; // 失败且仍在待处理队列中的文档；再次调用可重试
+  failed: number; // 失败且仍在待处理队列中的文档；再次调用可重试，但同一文档版本连续失败 3 次后每 24 小时只尝试一次
   citations_checked: number;
   citations_invalid: number;
   usage: Usage;
@@ -1658,7 +1661,7 @@ export interface Conversation {
   resources: unknown[];
   artifacts: unknown[];
   status: ConversationStatus;
-  failed_reason?: string | null;
+  failed_reason?: string | null; // 只含原因本身；用量与处理轨迹在各自的字段里
   period: number;
   created_at: number;
   updated_at: number;

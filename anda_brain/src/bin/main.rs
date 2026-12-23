@@ -54,6 +54,12 @@ struct Cli {
     #[clap(long, env = "LISTEN_ADDR", default_value = "127.0.0.1:8042")]
     addr: String,
 
+    /// Let another process listen on the same address (`SO_REUSEPORT`). Two
+    /// services on one storage shard corrupt it, so an accidental second start
+    /// fails to bind unless this is set.
+    #[arg(long, env = "LISTEN_REUSE_PORT", default_value_t = false)]
+    reuse_port: bool,
+
     /// API key
     #[arg(long, env = "ED25519_PUBKEYS", default_value = "")]
     ed25519_pubkeys: String,
@@ -643,6 +649,7 @@ struct ServiceRuntime {
     app_state: AppState,
     app: Router,
     addr: SocketAddr,
+    reuse_port: bool,
     db_type: String,
     sharding_idx: u32,
     managers: String,
@@ -741,6 +748,7 @@ fn build_service_runtime(
         app_state,
         app,
         addr,
+        reuse_port: cli.reuse_port,
         db_type,
         sharding_idx: cli.sharding_idx,
         managers: cli.managers.clone(),
@@ -756,13 +764,14 @@ async fn run_service(
         app_state,
         app,
         addr,
+        reuse_port,
         db_type,
         sharding_idx,
         managers,
         model_name,
     } = runtime;
 
-    let listener = create_reuse_port_listener(addr).await?;
+    let listener = bind_listener(addr, reuse_port).await?;
     let shutdown_token = global_cancel_token.clone();
     let server_handle = tokio::spawn(
         axum::serve(listener, app)
@@ -912,14 +921,23 @@ async fn shutdown_signal(cancel_token: CancellationToken) {
     cancel_token.cancel();
 }
 
-async fn create_reuse_port_listener(addr: SocketAddr) -> Result<tokio::net::TcpListener, BoxError> {
+async fn bind_listener(
+    addr: SocketAddr,
+    reuse_port: bool,
+) -> Result<tokio::net::TcpListener, BoxError> {
     let socket = match &addr {
         SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
         SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
     };
 
     #[cfg(unix)]
-    let _ = socket.set_reuseport(true);
+    {
+        // Rebind right after a restart, as `TcpListener::bind` does.
+        socket.set_reuseaddr(true)?;
+        if reuse_port {
+            socket.set_reuseport(true)?;
+        }
+    }
 
     socket.bind(addr)?;
     let listener = socket.listen(1024)?;
@@ -929,8 +947,8 @@ async fn create_reuse_port_listener(addr: SocketAddr) -> Result<tokio::net::TcpL
 #[cfg(test)]
 mod tests {
     use super::{
-        AnyHost, Cli, Commands, StorageCommand, build_cors, build_http_client, build_router,
-        build_service_runtime, create_reuse_port_listener, default_db_config, join_service_tasks,
+        AnyHost, Cli, Commands, StorageCommand, bind_listener, build_cors, build_http_client,
+        build_router, build_service_runtime, default_db_config, join_service_tasks,
         mcp_http_config_from_cli, model_config_from_cli, normalize_mcp_path_prefix,
         object_store_from_command, parse_ed25519_pubkeys, parse_managers, run_service,
         split_csv_values, with_concurrency_limit,
@@ -946,6 +964,7 @@ mod tests {
     fn test_cli() -> Cli {
         Cli {
             runtime_config: None,
+            reuse_port: false,
             addr: "127.0.0.1:0".to_string(),
             ed25519_pubkeys: String::new(),
             model_family: "openai".to_string(),
@@ -1228,14 +1247,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_reuse_port_listener_binds_ephemeral_port() {
-        let listener = create_reuse_port_listener("127.0.0.1:0".parse().unwrap())
-            .await
-            .unwrap();
+    async fn a_second_process_cannot_share_the_port_unless_asked_to() {
+        let any = "127.0.0.1:0".parse().unwrap();
+        let listener = bind_listener(any, false).await.unwrap();
         let addr = listener.local_addr().unwrap();
-
         assert_eq!(addr.ip().to_string(), "127.0.0.1");
         assert_ne!(addr.port(), 0);
+        assert!(bind_listener(addr, false).await.is_err());
+
+        #[cfg(unix)]
+        {
+            let shared = bind_listener(any, true).await.unwrap();
+            assert!(
+                bind_listener(shared.local_addr().unwrap(), true)
+                    .await
+                    .is_ok()
+            );
+        }
     }
 
     #[tokio::test]

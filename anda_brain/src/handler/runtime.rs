@@ -15,6 +15,30 @@ pub(crate) fn runtime_error(error: RuntimeError) -> AppError {
     AppError::with_status(status, error.to_string())
 }
 
+/// The Space's runtime and the native subject the credential maps to.
+async fn bound_runtime(
+    app: &AppState,
+    space_id: &str,
+    token: &str,
+    sharding: u32,
+    scope: TokenScope,
+    unbound: &'static str,
+) -> Result<
+    (
+        Arc<crate::runtime_api::MemoryRuntime>,
+        crate::runtime_api::RuntimeCaller,
+    ),
+    RuntimeError,
+> {
+    let (space, credential) =
+        crate::authz::runtime_credentials(app, space_id, token, Some(sharding), scope).await?;
+    let runtime = space
+        .memory_runtime()
+        .ok_or_else(|| RuntimeError::Unavailable(unbound.into()))?;
+    let caller = runtime.map_credential(&credential)?;
+    Ok((runtime, caller))
+}
+
 pub async fn get_attention(
     State(app): State<AppState>,
     AppPath(space_id): AppPath<String>,
@@ -22,21 +46,16 @@ pub async fn get_attention(
     HeaderVals(token, sharding): HeaderVals,
     AppQuery(input): AppQuery<AttentionQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    let (space, credential) = crate::authz::runtime_credentials(
+    let (runtime, caller) = bound_runtime(
         &app,
         &space_id,
         &token,
-        Some(sharding),
+        sharding,
         TokenScope::Read,
+        "runtime bindings are not installed",
     )
     .await
     .map_err(runtime_error)?;
-    let runtime = space.memory_runtime().ok_or_else(|| {
-        runtime_error(RuntimeError::Unavailable(
-            "runtime bindings are not installed".into(),
-        ))
-    })?;
-    let caller = runtime.map_credential(&credential).map_err(runtime_error)?;
     let page = runtime.inbox(&caller, input).await.map_err(runtime_error)?;
     Ok(ct.response(RpcResponse::success(page)))
 }
@@ -48,26 +67,18 @@ pub async fn post_attention_response(
     HeaderVals(token, sharding): HeaderVals,
     AppBytes(body): AppBytes,
 ) -> Result<impl IntoResponse, AppError> {
-    let (space, credential) = crate::authz::runtime_credentials(
+    let (runtime, caller) = bound_runtime(
         &app,
         &space_id,
         &token,
-        Some(sharding),
+        sharding,
         TokenScope::Write,
+        "runtime bindings are not installed",
     )
     .await
     .map_err(runtime_error)?;
-    let runtime = space.memory_runtime().ok_or_else(|| {
-        runtime_error(RuntimeError::Unavailable(
-            "runtime bindings are not installed".into(),
-        ))
-    })?;
-    let caller = runtime.map_credential(&credential).map_err(runtime_error)?;
-    let input = ct
-        .parse_body::<AttentionResponse>(&body)
-        .map_err(AppError::bad_request)?
-        .value()
-        .map_err(|_| AppError::bad_request("structured JSON/CBOR response required"))?;
+    let input: AttentionResponse =
+        parse_object(&ct, &body, "structured JSON/CBOR response required")?;
     let result = runtime
         .respond(caller, id, input)
         .await
@@ -82,29 +93,21 @@ pub async fn post_outcome(
     HeaderVals(token, sharding): HeaderVals,
     AppBytes(body): AppBytes,
 ) -> Result<impl IntoResponse, AppError> {
-    let (space, credential) = crate::authz::runtime_credentials(
+    let (runtime, caller) = bound_runtime(
         &app,
         &space_id,
         &token,
-        Some(sharding),
+        sharding,
         TokenScope::Write,
+        "observer bindings are not installed",
     )
     .await
     .map_err(runtime_error)?;
-    let runtime = space.memory_runtime().ok_or_else(|| {
-        runtime_error(RuntimeError::Unavailable(
-            "observer bindings are not installed".into(),
-        ))
-    })?;
-    let caller = runtime.map_credential(&credential).map_err(runtime_error)?;
     if !caller.observer {
         return Err(runtime_error(RuntimeError::Forbidden));
     }
-    let input = ct
-        .parse_body::<crate::consequence::OutcomeInput>(&body)
-        .map_err(AppError::bad_request)?
-        .value()
-        .map_err(|_| AppError::bad_request("structured JSON/CBOR observation required"))?;
+    let input: crate::consequence::OutcomeInput =
+        parse_object(&ct, &body, "structured JSON/CBOR observation required")?;
     let receipt = runtime
         .submit_outcome(caller, input)
         .await

@@ -659,6 +659,27 @@ async fn space_metadata_tier_byok_and_tokens_roundtrip() {
     };
     space.update_byok(byok.clone()).await.unwrap();
     assert_eq!(space.get_byok().unwrap().model, byok.model);
+    // A read's masked key sent back keeps the stored one, for its provider only.
+    let masked = space.get_byok().unwrap().masked();
+    assert_ne!(masked.api_key, byok.api_key);
+    space
+        .update_byok(ModelConfig {
+            model: "renamed".to_string(),
+            ..masked.clone()
+        })
+        .await
+        .unwrap();
+    assert_eq!(space.get_byok().unwrap().api_key, byok.api_key);
+    assert!(
+        space
+            .update_byok(ModelConfig {
+                api_base: "https://elsewhere.example".to_string(),
+                ..masked
+            })
+            .await
+            .is_err()
+    );
+    space.update_byok(byok.clone()).await.unwrap();
 
     let disabled_byok = ModelConfig {
         family: "openai".to_string(),
@@ -1075,8 +1096,6 @@ async fn a_published_v1_space_resets_only_legacy_bookkeeping_once() {
     )
     .await
     .unwrap();
-    let misses = crate::ledger::MissCache::connect(&db).await.unwrap();
-    misses.record_miss("old search", unix_ms()).await.unwrap();
     db.save_extension_from(
         "memory_metrics".into(),
         &crate::types::MemoryMetrics {
@@ -1087,7 +1106,6 @@ async fn a_published_v1_space_resets_only_legacy_bookkeeping_once() {
     .await
     .unwrap();
     db.close().await.unwrap();
-    drop(misses);
     drop(db);
     let space = app
         .load_space_with("published_v011_fixture", false, false)
@@ -1096,13 +1114,7 @@ async fn a_published_v1_space_resets_only_legacy_bookkeeping_once() {
     assert!(space.ledger.get("C:1").await.unwrap().is_none());
     assert!(space.ledger.get("C-999").await.unwrap().is_some());
     assert!(space.db.get_extension("memory_metrics").is_none());
-    assert!(
-        !space
-            .miss_cache
-            .is_fresh_miss("old search", unix_ms())
-            .await
-            .unwrap()
-    );
+    assert!(!space.miss_cache.is_fresh_miss("old search", unix_ms()));
     space
         .db
         .save_extension_from(
@@ -1139,15 +1151,11 @@ async fn usage_ledger_counts_recalls_and_corrections_without_touching_the_graph(
         "the test must inspect a real existing memory"
     );
     let entities = std::collections::BTreeSet::from([proposition.clone(), concept.clone()]);
-    space.ledger.record_recall(&entities, 100).await.unwrap();
-    space
-        .ledger
-        .record_recall(
-            &std::collections::BTreeSet::from([proposition.clone()]),
-            200,
-        )
-        .await
-        .unwrap();
+    space.ledger.record_recall(&entities, 100);
+    space.ledger.record_recall(
+        &std::collections::BTreeSet::from([proposition.clone()]),
+        200,
+    );
 
     let row = space.ledger.get(proposition).await.unwrap().unwrap();
     assert_eq!(row.recall_count, 2);
@@ -1187,7 +1195,27 @@ async fn usage_ledger_counts_recalls_and_corrections_without_touching_the_graph(
     // neither accessibility nor graph standing changes when usage is counted.
     assert_eq!(mnemonic_state(&space, concept).await, before);
     assert!(element_exists(&space, proposition).await);
+
+    // Counts are kept in memory until a flush or the close writes them.
+    space.flush().await.unwrap();
+    space.ledger.record_recall(&entities, 500);
     space.close().await.unwrap();
+    let reopened = app
+        .fork_with_store(app.object_store())
+        .load_space_with("usage_ledger", false, false)
+        .await
+        .unwrap();
+    let row = reopened.ledger.get(proposition).await.unwrap().unwrap();
+    assert_eq!(row.recall_count, 3);
+    assert_eq!(row.last_recalled_at, 500);
+    assert_eq!(row.correction_count, 1);
+
+    // Forgetting drops counts that were never written as well.
+    reopened.ledger.record_recall(&entities, 600);
+    assert!(reopened.ledger.forget_entity(concept).await.unwrap());
+    reopened.ledger.flush().await.unwrap();
+    assert!(reopened.ledger.get(concept).await.unwrap().is_none());
+    reopened.close().await.unwrap();
 }
 
 /// The gate is only worth anything if the engine really does tell the
@@ -2265,9 +2293,7 @@ async fn settlement_neither_sweeps_nor_reinforces_memory_strength() {
     // graph: reading is observed, never rewarded (§1, §32, invariant 2).
     space
         .ledger
-        .record_recall(&BTreeSet::from([beta.clone()]), now_ms)
-        .await
-        .unwrap();
+        .record_recall(&BTreeSet::from([beta.clone()]), now_ms);
 
     let report = space
         .settle_memory_metabolism(MaintenanceScope::Full, now_ms)
@@ -2398,7 +2424,7 @@ async fn probe_memory_uses_negative_knowledge_cache() {
     assert!(cached.negative_cached);
 
     // Formation completion clears negative knowledge (hook calls this).
-    space.miss_cache.clear().await.unwrap();
+    space.miss_cache.clear();
     let fresh = space
         .probe_memory("qqqzzzxxx nonsense", None)
         .await
@@ -2555,9 +2581,7 @@ async fn pin_keeps_memory_and_forget_removes_for_real() {
     // a bogus id per entity without aborting the batch.
     space
         .ledger
-        .record_recall(&BTreeSet::from([doomed.clone()]), now_ms)
-        .await
-        .unwrap();
+        .record_recall(&BTreeSet::from([doomed.clone()]), now_ms);
     let report = space
         .forget_memory(crate::types::MemoryForgetInput {
             entities: vec![doomed.clone(), "bogus".to_string()],
@@ -2580,9 +2604,7 @@ async fn pin_keeps_memory_and_forget_removes_for_real() {
     let survivor = propositions[1].clone();
     space
         .ledger
-        .record_recall(&BTreeSet::from([survivor.clone()]), now_ms)
-        .await
-        .unwrap();
+        .record_recall(&BTreeSet::from([survivor.clone()]), now_ms);
     let report = space
         .forget_memory(crate::types::MemoryForgetInput {
             entities: vec![alpha.clone()],
@@ -2646,10 +2668,9 @@ async fn memory_self_test_flags_unfindable_memories() {
             .is_none()
     );
 
-    // The exclusion is the sequence cursor, not the ledger. KIP 1.x stamped
+    // The exclusion is the id cursor, not the ledger. KIP 1.x stamped
     // `self_tested_at` on the link; a Proposition is immutable, so coverage
-    // now slides on `_system.space_seq` — and still holds with the ledger
-    // rows gone.
+    // now slides on its row id — and still holds with the ledger rows gone.
     for id in &propositions {
         space.ledger.forget_entity(id).await.unwrap();
     }
@@ -2696,12 +2717,118 @@ async fn memory_self_test_flags_unfindable_memories() {
     assert_eq!(stored.groundability(), Some(1.0));
 }
 
+/// Loading used to resume queued model work before the credential was checked,
+/// so a refused request could spend the owner's tokens.
+#[tokio::test]
+async fn only_an_admitted_caller_resumes_background_work() {
+    use crate::{authz, types::TokenScope};
+
+    let key = crate::testkit::signing_key(7);
+    let app = test_app_state_with_signing_key("admitted_start", &key);
+    let space = create_loaded_space(&app, "admitted_start").await;
+    let ask = |token: String| {
+        let app = app.clone();
+        async move {
+            authz::credentialed(
+                &app,
+                "admitted_start",
+                &token,
+                app.sharding,
+                TokenScope::Read,
+                unix_ms(),
+            )
+            .await
+            .is_ok()
+        }
+    };
+
+    assert!(!ask(String::new()).await);
+    assert!(!ask("STnot-a-token".to_string()).await);
+    assert!(!space.recovery_started.load(Ordering::SeqCst));
+
+    let token = crate::testkit::signed_token(&key, SELF_USER_ID, "admitted_start", "read");
+    assert!(ask(token).await);
+    assert!(space.recovery_started.load(Ordering::SeqCst));
+    space.close().await.unwrap();
+}
+
+/// Asks the same crowded question about the first memory and forgets the rest.
+#[derive(Debug)]
+struct CrowdedQueryCompleter;
+
+impl CompletionFeaturesDyn for CrowdedQueryCompleter {
+    fn model_name(&self) -> String {
+        "crowded-query-test-model".to_string()
+    }
+
+    fn completion(&self, req: CompletionRequest) -> BoxPinFut<Result<AgentOutput, BoxError>> {
+        Box::pin(async move {
+            let candidates: Vec<serde_json::Value> = serde_json::from_str(&req.prompt)?;
+            Ok(AgentOutput {
+                content: serde_json::json!({
+                    "queries": [{"id": candidates[0]["id"], "query": "harbour"}]
+                })
+                .to_string(),
+                ..Default::default()
+            })
+        })
+    }
+}
+
+/// More matches than one search page, or a query the model left out, used to
+/// fail the pass before it saved anything, so each cycle paid for it again.
+#[tokio::test]
+async fn memory_self_test_counts_a_buried_memory_and_moves_on() {
+    let models = Models::default();
+    models.set_model(Model::with_completer(Arc::new(CrowdedQueryCompleter)));
+    let app = test_app_state_with_models("self_test_crowded", Arc::new(models));
+    let space = create_loaded_space(&app, "self_test_crowded").await;
+    let (_, propositions) = seed_people(&space).await;
+    let crowd: String = (0..12)
+        .map(|index| {
+            format!("CREATE CONCEPT ?h{index} {{ TYPE \"Insight\" NAME \"harbour {index}\" SET ATTRIBUTES {{summary: \"harbour {index}\"}} }}\n")
+        })
+        .collect();
+    seed_kip(&space, kip::request(format!("MUTATE {{ {crowd} }}"))).await;
+
+    let now_ms = unix_ms();
+    let report = space.run_memory_self_test(now_ms).await.unwrap().unwrap();
+    assert_eq!((report.tested, report.grounded), (1, 0), "{report:?}");
+    assert_eq!(report.reencode_tasks, 1, "{report:?}");
+    let mut tested = 0;
+    for id in &propositions {
+        tested += space
+            .ledger
+            .get(id)
+            .await
+            .unwrap()
+            .map_or(0, |row| row.self_test_count);
+    }
+    assert_eq!(tested, 1);
+    // The memory the model left out is asked about once more, and a second
+    // pass that cannot surface it either is not repeated.
+    let report = space
+        .run_memory_self_test(now_ms + 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((report.tested, report.grounded), (1, 0), "{report:?}");
+    assert!(
+        space
+            .run_memory_self_test(now_ms + 2)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    space.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn failed_self_test_generation_does_not_advance_its_cursor() {
     let app = test_app_state_with_final_model("self_test_cursor_failure");
     let space = create_loaded_space(&app, "self_test_cursor_failure").await;
     seed_people(&space).await;
-    let before = serde_json::json!({"after":0,"cycled_at":unix_ms()});
+    let before = serde_json::json!({"after_id":0,"cycled_at":unix_ms()});
     space
         .db
         .save_extension_from("memory_self_test_cursor".into(), &before)
@@ -2809,7 +2936,7 @@ async fn memory_status_aggregates_counters_and_schema_audit() {
         ],
         ..Default::default()
     });
-    space.record_recall_usage(&[message]).await.unwrap();
+    space.record_recall_usage(&[message]);
 
     // One correction + a full settlement (metabolism + schema census).
     let old = assertion_about(&space, &concepts[0], &concepts[1]).await;
@@ -3653,6 +3780,62 @@ impl CompletionFeaturesDyn for ScriptedCompleter {
             })
         })
     }
+}
+
+/// Every attempt is a paid extraction, and a run follows each maintenance
+/// cycle, so a document that keeps failing has to wait.
+#[cfg(feature = "wiki")]
+#[tokio::test]
+async fn wiki_digest_stops_paying_for_a_document_that_keeps_failing() {
+    use crate::wiki::WikiCommitInput;
+
+    // An unreadable reply is asked for again once, so three failed runs use
+    // six of them. Every later reply is a valid extraction.
+    let models = Models::default();
+    models.set_model(Model::with_completer(Arc::new(ScriptedCompleter(
+        std::sync::Mutex::new(vec!["not json".to_string(); 6].into()),
+    ))));
+    let app = test_app_state_with_models("wiki_digest_backoff_app", Arc::new(models));
+    let space = create_loaded_space(&app, "wiki_digest_backoff").await;
+    space
+        .update(crate::types::UpdateSpaceInput {
+            wiki_digest: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let commit = |content: &str, previous: Option<(u64, u64)>| {
+        space.wiki.commit(
+            "tester".to_string(),
+            WikiCommitInput {
+                doc_id: previous.map(|(doc_id, _)| doc_id),
+                parent_version: previous.map(|(_, version)| version),
+                title: "Policy".to_string(),
+                content: content.to_string(),
+                ..Default::default()
+            },
+            unix_ms(),
+        )
+    };
+    let first = commit("# Policy\n\nRotate keys.\n", None).await.unwrap();
+
+    for _ in 0..3 {
+        let report = space.run_wiki_digest(SELF_USER_ID).await.unwrap();
+        assert_eq!((report.digested, report.failed), (0, 1));
+    }
+    // The model would answer now, but the document waits, still counted.
+    let report = space.run_wiki_digest(SELF_USER_ID).await.unwrap();
+    assert_eq!((report.digested, report.failed), (0, 1));
+
+    // A new version is new work.
+    commit(
+        "# Policy\n\nRotate keys monthly.\n",
+        Some((first.doc.id, first.version.id)),
+    )
+    .await
+    .unwrap();
+    let report = space.run_wiki_digest(SELF_USER_ID).await.unwrap();
+    assert_eq!((report.digested, report.failed), (1, 0));
 }
 
 #[cfg(feature = "wiki")]

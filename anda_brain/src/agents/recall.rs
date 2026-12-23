@@ -354,7 +354,6 @@ impl RecallAgent {
         self
     }
 
-    #[cfg(feature = "experiments")]
     pub(crate) fn clear_history(&self) {
         self.history.write().clear();
     }
@@ -465,22 +464,12 @@ impl RecallAgent {
     }
 
     async fn persist_conversation(&self, conversation: &Conversation) {
-        match conversation.to_changes() {
-            Ok(changes) => {
-                let _ = self
-                    .conversations
-                    .update_conversation(conversation._id, changes)
-                    .await;
-            }
-            Err(err) => {
-                log::error!(
-                    target: "brain",
-                    "Failed to serialize recall conversation {} changes: {:?}",
-                    conversation._id,
-                    err
-                );
-            }
-        }
+        super::persist_conversation_snapshot(
+            &self.conversations_collection,
+            "recall",
+            conversation,
+        )
+        .await;
     }
 
     /// Reads the canonical budget recorded by budget mode. Unbudgeted raw or
@@ -536,8 +525,9 @@ impl RecallAgent {
         {
             log::warn!(target:"brain","failed Recall delivery receipt unavailable: {error}");
         }
-        let doc = Document::from(conversation.clone());
-        output.failed_reason = Some(format!("{reason}\n\n{doc}"));
+        // The transcript stays in the conversation the output names: a caller
+        // reads the reason as text, and it may reach another model.
+        output.failed_reason = Some(reason);
         output
     }
 }
@@ -596,7 +586,7 @@ impl Agent<AgentCtx> for RecallAgent {
     ) -> Result<AgentOutput, BoxError> {
         if let Some(control) = &self.product_control {
             if !control.available() {
-                return Err("memory_change_pending".into());
+                return Err(crate::unavailable::Unavailable::MEMORY_CHANGE_PENDING.into());
             }
             ctx.base
                 .set_state(crate::product::control::ProcessingEpoch(control.epoch()));
@@ -674,22 +664,33 @@ impl RecallAgent {
 
         // add bounded history conversations to provide context without bloating
         // every recall request.
-        let chat_history =
-            super::history_context_message("history_recall", self.context_history(), now_ms);
+        let chat_history = super::pass_context(
+            &[
+                ("`DESCRIBE PRIMER` Result", &primer.to_string()),
+                (
+                    "Your Notes",
+                    &serde_json::to_string(&notes).unwrap_or_default(),
+                ),
+                (
+                    "Counterparty profile",
+                    &serde_json::to_string(&counterparty_info).unwrap_or_default(),
+                ),
+                (
+                    "Current Datetime",
+                    &local_date_hour(self.clock.now_ms()).unwrap_or_default(),
+                ),
+            ],
+            super::history_context_message("history_recall", self.context_history(), now_ms),
+            now_ms,
+        );
 
         let mut runner = ctx.clone().completion_iter(
             CompletionRequest {
-                instructions: format!(
-                    "{}\n\n---\n\n# `DESCRIBE PRIMER` Result:\n{}\n\n---\n\n# Your Notes:\n{}\n\n# Counterparty profile:\n{}\n\n# Current Datetime: {}",
-                    super::prompts::system_prompt_str(
-                        super::prompts::PromptTarget::Recall,
-                        &self.prompt,
-                    ),
-                    primer,
-                    serde_json::to_string(&notes).unwrap_or_default(),
-                    serde_json::to_string(&counterparty_info).unwrap_or_default(),
-                    local_date_hour(self.clock.now_ms()).unwrap_or_default()
-                ),
+                instructions: super::prompts::system_prompt_str(
+                    super::prompts::PromptTarget::Recall,
+                    &self.prompt,
+                )
+                .into_owned(),
                 prompt,
                 chat_history,
                 tools: ctx.tool_definitions(Some(&self.tool_dependencies())),
@@ -702,7 +703,7 @@ impl RecallAgent {
 
         let max_model_turns = self.max_model_turns();
         let started_at = now_ms;
-        let mut history = RunnerHistory::default();
+        let mut history = RunnerHistory::for_pass(&runner);
         let mut last_output: Option<AgentOutput> = None;
         let mut total_model_turns = 0usize;
         let mut accounted_runner_turns = 0usize;

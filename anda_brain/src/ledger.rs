@@ -81,6 +81,22 @@ pub struct UsageLedger {
     /// Bounded entity -> document id cache to skip repeated BTree lookups on
     /// hot recall writebacks.
     id_cache: parking_lot::Mutex<HashMap<String, u64>>,
+    /// Recalls counted since the last flush.
+    pending: parking_lot::Mutex<BTreeMap<String, PendingRecalls>>,
+}
+
+/// One entity's recalls waiting to be written.
+#[derive(Debug, Clone, Copy, Default)]
+struct PendingRecalls {
+    count: u64,
+    last_at: u64,
+}
+
+impl PendingRecalls {
+    fn add(&mut self, other: Self) {
+        self.count += other.count;
+        self.last_at = self.last_at.max(other.last_at);
+    }
 }
 
 const USAGE_ID_CACHE_MAX: usize = 65_536;
@@ -114,6 +130,7 @@ impl UsageLedger {
             collection,
             write_lock: tokio::sync::Mutex::new(()),
             id_cache: parking_lot::Mutex::new(HashMap::new()),
+            pending: Default::default(),
         })
     }
 
@@ -125,7 +142,23 @@ impl UsageLedger {
         cache.insert(entity.to_string(), id);
     }
 
+    /// An entity's usage, including recalls not flushed yet.
     pub async fn get(&self, entity: &str) -> Result<Option<MemoryUsage>, DBError> {
+        let pending = self.pending.lock().get(entity).copied();
+        let mut row = self.stored(entity).await?;
+        if let Some(recalls) = pending {
+            let row = row.get_or_insert_with(|| MemoryUsage {
+                entity: entity.to_string(),
+                ..Default::default()
+            });
+            row.recall_count += recalls.count;
+            row.last_recalled_at = row.last_recalled_at.max(recalls.last_at);
+            row.updated_at = row.updated_at.max(recalls.last_at);
+        }
+        Ok(row)
+    }
+
+    async fn stored(&self, entity: &str) -> Result<Option<MemoryUsage>, DBError> {
         let cached = self.id_cache.lock().get(entity).copied();
         if let Some(id) = cached {
             match self.collection.get_as::<MemoryUsage>(id).await {
@@ -154,46 +187,91 @@ impl UsageLedger {
         Ok(row)
     }
 
-    /// Records one completed recall having surfaced `entities`. Returns the
-    /// number of ledger rows touched.
-    pub async fn record_recall(
-        &self,
-        entities: &BTreeSet<String>,
-        now_ms: u64,
-    ) -> Result<u64, DBError> {
-        let _guard = self.write_lock.lock().await;
-        let mut touched = 0u64;
+    /// Counts one completed recall having surfaced `entities`. Returns how
+    /// many were counted.
+    ///
+    /// The counts wait in memory for [`Self::flush`]: a recall that surfaced a
+    /// hundred elements would otherwise make its caller wait for a hundred
+    /// row writes. A crash loses at most one flush interval of diagnostics.
+    pub fn record_recall(&self, entities: &BTreeSet<String>, now_ms: u64) -> u64 {
+        let mut pending = self.pending.lock();
         for entity in entities {
-            match self.get(entity).await? {
-                Some(row) => {
-                    self.collection
-                        .update(
-                            row._id,
-                            BTreeMap::from([
-                                ("recall_count".to_string(), Fv::U64(row.recall_count + 1)),
-                                ("last_recalled_at".to_string(), Fv::U64(now_ms)),
-                                ("updated_at".to_string(), Fv::U64(now_ms)),
-                            ]),
-                        )
-                        .await?;
-                }
-                None => {
-                    let id = self
-                        .collection
-                        .add_from(&MemoryUsage {
-                            entity: entity.clone(),
-                            recall_count: 1,
-                            last_recalled_at: now_ms,
-                            updated_at: now_ms,
-                            ..Default::default()
-                        })
-                        .await?;
-                    self.cache_id(entity, id);
+            let recalls = pending.entry(entity.clone()).or_default();
+            recalls.count += 1;
+            recalls.last_at = recalls.last_at.max(now_ms);
+        }
+        entities.len() as u64
+    }
+
+    /// Writes the counted recalls. What could not be written stays pending.
+    pub async fn flush(&self) -> Result<(), DBError> {
+        let _guard = self.write_lock.lock().await;
+        loop {
+            let batch: Vec<(String, PendingRecalls)> = {
+                let mut pending = self.pending.lock();
+                std::iter::from_fn(|| pending.pop_first()).take(8).collect()
+            };
+            if batch.is_empty() {
+                return Ok(());
+            }
+            // Drained together: a dropped update poisons the collection.
+            let results = futures::future::join_all(
+                batch
+                    .iter()
+                    .map(|(entity, recalls)| self.write_recalls(entity, *recalls)),
+            )
+            .await;
+            let mut failed = None;
+            for ((entity, recalls), result) in batch.into_iter().zip(results) {
+                if let Err(err) = result {
+                    self.pending.lock().entry(entity).or_default().add(recalls);
+                    failed = Some(err);
                 }
             }
-            touched += 1;
+            if let Some(err) = failed {
+                return Err(err);
+            }
         }
-        Ok(touched)
+    }
+
+    async fn write_recalls(&self, entity: &str, recalls: PendingRecalls) -> Result<(), DBError> {
+        match self.stored(entity).await? {
+            Some(row) => {
+                self.collection
+                    .update(
+                        row._id,
+                        BTreeMap::from([
+                            (
+                                "recall_count".to_string(),
+                                Fv::U64(row.recall_count + recalls.count),
+                            ),
+                            (
+                                "last_recalled_at".to_string(),
+                                Fv::U64(row.last_recalled_at.max(recalls.last_at)),
+                            ),
+                            (
+                                "updated_at".to_string(),
+                                Fv::U64(row.updated_at.max(recalls.last_at)),
+                            ),
+                        ]),
+                    )
+                    .await?;
+            }
+            None => {
+                let id = self
+                    .collection
+                    .add_from(&MemoryUsage {
+                        entity: entity.to_string(),
+                        recall_count: recalls.count,
+                        last_recalled_at: recalls.last_at,
+                        updated_at: recalls.last_at,
+                        ..Default::default()
+                    })
+                    .await?;
+                self.cache_id(entity, id);
+            }
+        }
+        Ok(())
     }
 
     /// Records a correction (superseded memory) observation. Returns `true`
@@ -201,7 +279,7 @@ impl UsageLedger {
     /// can diff "newly corrected since last cycle" out of a full scan.
     pub async fn record_correction(&self, entity: &str, now_ms: u64) -> Result<bool, DBError> {
         let _guard = self.write_lock.lock().await;
-        match self.get(entity).await? {
+        match self.stored(entity).await? {
             Some(row) => {
                 if row.correction_count > 0 {
                     return Ok(false);
@@ -246,7 +324,7 @@ impl UsageLedger {
     ) -> Result<(), DBError> {
         let _guard = self.write_lock.lock().await;
         for entity in entities {
-            match self.get(entity).await? {
+            match self.stored(entity).await? {
                 Some(row) => {
                     self.collection
                         .update(
@@ -307,13 +385,14 @@ impl UsageLedger {
     /// Removes an entity's ledger row entirely (plan M6 forget cascade).
     pub async fn forget_entity(&self, entity: &str) -> Result<bool, DBError> {
         let _guard = self.write_lock.lock().await;
-        match self.get(entity).await? {
+        let pending = self.pending.lock().remove(entity).is_some();
+        match self.stored(entity).await? {
             Some(row) => {
                 self.collection.remove(row._id).await?;
                 self.id_cache.lock().remove(entity);
                 Ok(true)
             }
-            None => Ok(false),
+            None => Ok(pending),
         }
     }
 }
@@ -353,12 +432,6 @@ impl MissCache {
         Self::default()
     }
 
-    /// Compatibility constructor matching the historical collection-backed API.
-    #[cfg(test)]
-    pub async fn connect(_db: &Arc<AndaDB>) -> Result<Self, DBError> {
-        Ok(Self::new())
-    }
-
     /// Cache key: whitespace-folded, lowercased query text.
     fn cache_key(query: &str) -> String {
         let mut out = String::with_capacity(query.len());
@@ -377,16 +450,16 @@ impl MissCache {
 
     /// True when a fresh (unexpired) miss is cached for this query. Expired
     /// entries are pruned lazily.
-    pub async fn is_fresh_miss(&self, query: &str, now_ms: u64) -> Result<bool, DBError> {
+    pub fn is_fresh_miss(&self, query: &str, now_ms: u64) -> bool {
         let key = Self::cache_key(query);
         let mut entries = self.entries.lock();
         match entries.get(&key).copied() {
-            Some(created_at) if now_ms.saturating_sub(created_at) <= RECALL_MISS_TTL_MS => Ok(true),
+            Some(created_at) if now_ms.saturating_sub(created_at) <= RECALL_MISS_TTL_MS => true,
             Some(_) => {
                 entries.remove(&key);
-                Ok(false)
+                false
             }
-            None => Ok(false),
+            None => false,
         }
     }
 
@@ -394,35 +467,31 @@ impl MissCache {
     /// probe may re-cache a query that just-formed memory can now answer; that
     /// staleness only affects the probe channel and self-heals on the next
     /// formation clear or the TTL.
-    pub async fn record_miss(&self, query: &str, now_ms: u64) -> Result<(), DBError> {
+    pub fn record_miss(&self, query: &str, now_ms: u64) {
         let key = Self::cache_key(query);
         if key.is_empty() || key.chars().count() > MISS_QUERY_MAX_CHARS {
-            return Ok(());
+            return;
         }
         let mut entries = self.entries.lock();
         if let Some(created_at) = entries.get_mut(&key) {
             *created_at = now_ms;
-            return Ok(());
+            return;
         }
         if entries.len() >= MISS_CACHE_MAX_ROWS {
             entries
                 .retain(|_, created_at| now_ms.saturating_sub(*created_at) <= RECALL_MISS_TTL_MS);
             if entries.len() >= MISS_CACHE_MAX_ROWS {
-                return Ok(());
+                return;
             }
         }
         entries.insert(key, now_ms);
-        Ok(())
     }
 
     /// Drops every cached miss in O(1). Called when formation completes: any
     /// new memory could answer any past miss, and clearing is cheaper than
     /// being wrong.
-    pub async fn clear(&self) -> Result<u64, DBError> {
-        let mut entries = self.entries.lock();
-        let cleared = entries.len() as u64;
-        entries.clear();
-        Ok(cleared)
+    pub fn clear(&self) {
+        self.entries.lock().clear();
     }
 }
 
@@ -510,21 +579,17 @@ mod tests {
         db.close().await.unwrap();
     }
 
-    #[tokio::test]
-    async fn miss_cache_normalizes_expires_caps_and_clears_in_memory() {
+    #[test]
+    fn miss_cache_normalizes_expires_caps_and_clears_in_memory() {
         let cache = MissCache::new();
-        cache.record_miss("  Hello   WORLD ", 1_000).await.unwrap();
-        assert!(cache.is_fresh_miss("hello world", 1_000).await.unwrap());
-        assert!(
-            !cache
-                .is_fresh_miss("hello world", 1_000 + RECALL_MISS_TTL_MS + 1)
-                .await
-                .unwrap()
-        );
+        cache.record_miss("  Hello   WORLD ", 1_000);
+        assert!(cache.is_fresh_miss("hello world", 1_000));
+        assert!(!cache.is_fresh_miss("hello world", 1_000 + RECALL_MISS_TTL_MS + 1));
         for i in 0..MISS_CACHE_MAX_ROWS + 10 {
-            cache.record_miss(&format!("q-{i}"), 2_000).await.unwrap();
+            cache.record_miss(&format!("q-{i}"), 2_000);
         }
-        assert_eq!(cache.clear().await.unwrap(), MISS_CACHE_MAX_ROWS as u64);
-        assert!(!cache.is_fresh_miss("q-0", 2_000).await.unwrap());
+        assert_eq!(cache.entries.lock().len(), MISS_CACHE_MAX_ROWS);
+        cache.clear();
+        assert!(!cache.is_fresh_miss("q-0", 2_000));
     }
 }

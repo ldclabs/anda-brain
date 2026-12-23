@@ -1033,6 +1033,77 @@ async fn forget_completes_only_after_every_surface_and_blocks_re_ingestion() {
         .unwrap()
         .to_string();
 
+    // Three later passes read the claim: a Formation of another source, a
+    // maintenance cycle and a recall. Each keeps the row in its transcript.
+    let find = format!("FIND(?a) WHERE {{ ?a ASSERTION {{id: \"{claim}\"}} }} LIMIT 1");
+    f.script.write(&find);
+    f.script.done();
+    let other = stage(&f.space, "g2", "Hello there", "2026-01-02T00:00:00.000Z").await;
+    let observed = f
+        .space
+        .memory_request(
+            NS,
+            false,
+            request(
+                "observe",
+                Some("observe:g2"),
+                None,
+                json!({"source_ref": other}),
+            ),
+        )
+        .await;
+    let receipt = observed.receipt.unwrap().receipt_ref;
+    wait_available(&f.space, &receipt).await;
+    let formation = f
+        .space
+        .memory_receipt_state(NS, &receipt)
+        .await
+        .unwrap()
+        .1
+        .unwrap();
+    f.script.write(&find);
+    f.script.done();
+    let maintenance = f
+        .space
+        .maintenance(crate::agents::SELF_USER_ID, Default::default())
+        .await
+        .unwrap()
+        .conversation
+        .unwrap();
+    f.space
+        .wait_for_processing(
+            crate::space::ProcessingKind::Maintenance,
+            maintenance,
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    f.script.read(&find);
+    f.script.done();
+    let recall = f
+        .space
+        .query(
+            crate::agents::SELF_USER_ID,
+            crate::payload::StringOr::String("Which color scheme?".into()),
+        )
+        .await
+        .unwrap()
+        .conversation
+        .unwrap();
+    let transcripts = [
+        (None, formation, 1),
+        (Some("maintenance"), maintenance, 0),
+        (Some("recall"), recall, 0),
+    ];
+    for (collection, id, _) in &transcripts {
+        let stored = f
+            .space
+            .get_conversation(collection.map(str::to_string), *id)
+            .await
+            .unwrap();
+        assert!(json!(stored.messages).to_string().contains(&claim));
+    }
+
     let forget = request(
         "forget",
         Some("forget:g1"),
@@ -1062,6 +1133,17 @@ async fn forget_completes_only_after_every_surface_and_blocks_re_ingestion() {
     // The staged bytes and the Formation transcript are gone.
     let staged = f.space.staged_memory_source(NS, &source).await.unwrap();
     assert!(staged.erased && staged.messages.is_empty());
+    // Nor does any other pass's transcript keep a copy, while a Formation
+    // keeps its own source.
+    for (collection, id, kept) in transcripts {
+        let stored = f
+            .space
+            .get_conversation(collection.map(str::to_string), id)
+            .await
+            .unwrap();
+        assert_eq!(stored.messages.len(), kept, "{collection:?}");
+        assert!(!json!(stored.messages).to_string().contains(&claim));
+    }
     // The source cannot come back: re-staging the same bytes is refused.
     let restage = f
         .space
@@ -2015,19 +2097,33 @@ async fn recall_and_expansion_keep_the_snapshot_while_memory_changes() {
     release.notify_one();
     let response = recall.await.unwrap();
     let brief = briefing(&response);
+    // The briefing reports the Space as the pass left it: what the model read
+    // before the change, and the answer it wrote from that, is dropped.
     assert!(
         brief
             .items
             .iter()
-            .any(|item| item.text.contains("old rule")),
+            .any(|item| item.text.contains("new rule")),
         "{brief:?}"
     );
+    assert!(!brief.summary.contains("old rule"), "{brief:?}");
     assert!(
-        brief
-            .items
+        response
+            .warnings
             .iter()
-            .all(|item| !item.text.contains("new rule"))
+            .any(|warning| json!(warning).to_string().contains("summary was replaced")),
+        "{response:?}"
     );
+    // The basis keeps that snapshot while memory moves on.
+    let updated = anda_kip::execute_request(
+        nexus.as_ref(),
+        &crate::kip::request_with(
+            r#"UPDATE :id SET ATTRIBUTES {summary: "newest rule"}"#,
+            crate::kip::param("id", id.as_str()),
+        ),
+    )
+    .await;
+    assert!(crate::kip::succeeded(&updated), "{updated:?}");
     let expanded = briefing(
         &f.space
             .memory_request(
@@ -2047,8 +2143,55 @@ async fn recall_and_expansion_keep_the_snapshot_while_memory_changes() {
         details
             .elements
             .iter()
-            .any(|row| row["id"] == id && row["attributes"]["summary"] == "old rule")
+            .any(|row| row["id"] == id && row["attributes"]["summary"] == "new rule")
     );
     assert!(expanded.uncertainties.is_empty(), "{expanded:?}");
+    f.space.close().await.unwrap();
+}
+
+/// `AS OF SEQ` rebuilds every read from the version log, so a recall that
+/// stands at the Space's current sequence must not use it.
+#[tokio::test]
+async fn a_current_recall_reads_no_version_log() {
+    let f = fixture("mi_live_reads").await;
+    let nexus = f.space.memory.nexus();
+    let created = anda_kip::execute_request(nexus.as_ref(), &crate::kip::request(
+        r#"CREATE CONCEPT ?rule { TYPE "Insight" NAME "Release rule" SET ATTRIBUTES {summary: "freeze on Friday", insight_class: "constraint"} }"#
+    )).await;
+    assert!(crate::kip::succeeded(&created), "{created:?}");
+    let log = nexus.store.element_versions();
+    let recall = |input: Json| {
+        let space = f.space.clone();
+        async move {
+            let response = space
+                .memory_request(NS, false, request("recall", None, None, input))
+                .await;
+            briefing(&response)
+        }
+    };
+    let seq = f.space.memory_seq().await.unwrap();
+
+    f.script.done();
+    let before = log.stats().get_count;
+    let live = recall(json!({"query": "Which release rule?"})).await;
+    assert!(!live.items.is_empty(), "{live:?}");
+    assert_eq!(log.stats().get_count, before);
+
+    // An explicit past snapshot still answers from the log.
+    let updated = anda_kip::execute_request(
+        nexus.as_ref(),
+        &crate::kip::request(r#"CREATE CONCEPT ?later { TYPE "Insight" NAME "Later" SET ATTRIBUTES {summary: "later"} }"#),
+    )
+    .await;
+    assert!(crate::kip::succeeded(&updated), "{updated:?}");
+    f.script.done();
+    let past = recall(json!({"query": "Which release rule?", "time": {"as_of_seq": seq}})).await;
+    assert!(
+        past.items
+            .iter()
+            .any(|item| item.text.contains("freeze on Friday")),
+        "{past:?}"
+    );
+    assert!(log.stats().get_count > before);
     f.space.close().await.unwrap();
 }

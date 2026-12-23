@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// The `versions` extension holding the newest version id a sweep covered.
+const SWEPT_VERSION_KEY: &str = "swept_version";
+
 impl WikiService {
     /// The single write primitive: an immutable commit (see PRD §4.1).
     ///
@@ -187,13 +190,18 @@ impl WikiService {
         // 2) Chunks, inactive until the doc flips. The rows were prebuilt
         //    outside the lock (pure CPU); only the per-document fields are
         //    patched in here.
-        let mut chunk_ids = Vec::with_capacity(chunk_rows.len());
         for record in &mut chunk_rows {
             record.doc_id = doc_id;
             record.version_id = version_id;
             record.namespace = namespace.clone();
             record.acl_label = acl_label.clone();
-            chunk_ids.push(self.chunks.add_from(record).await?);
+        }
+        let mut chunk_ids = Vec::with_capacity(chunk_rows.len());
+        for batch in chunk_rows.chunks(8) {
+            let adds = batch.iter().map(|record| self.chunks.add_from(record));
+            for result in futures::future::join_all(adds).await {
+                chunk_ids.push(result?);
+            }
         }
 
         // 3) Activation point: one doc update makes the commit effective.
@@ -416,6 +424,14 @@ impl WikiService {
     ) -> Result<WikiSweepReport, WikiError> {
         let _guard = self.write_lock.lock().await;
         let mut report = WikiSweepReport::default();
+        // A version once published stays published, and no commit is in flight
+        // under the lock, so what an earlier sweep checked needs no second
+        // look. Without this every sweep read the whole text of every version.
+        let swept = self
+            .versions
+            .get_extension_as::<u64>(SWEPT_VERSION_KEY)
+            .unwrap_or_default();
+        let newest = self.versions.max_document_id();
 
         let mut cursor = self.docs.max_document_id() + 1;
         loop {
@@ -431,11 +447,17 @@ impl WikiService {
             cursor = min_id;
             let page_len = docs.len();
             for doc in docs {
-                self.sweep_doc(doc, now_ms, &mut report).await?;
+                self.sweep_doc(doc, swept, now_ms, &mut report).await?;
             }
             if page_len < SCAN_PAGE {
                 break;
             }
+        }
+
+        if newest > swept {
+            self.versions
+                .save_extension_from(SWEPT_VERSION_KEY.to_string(), &newest)
+                .await?;
         }
 
         if !report.is_empty() {
@@ -469,9 +491,11 @@ impl WikiService {
         Ok(report)
     }
 
+    /// `swept` is the newest version id an earlier sweep covered.
     pub(super) async fn sweep_doc(
         &self,
         doc: WikiDocRecord,
+        swept: u64,
         now_ms: u64,
         report: &mut WikiSweepReport,
     ) -> Result<(), WikiError> {
@@ -493,14 +517,13 @@ impl WikiService {
             return Ok(());
         }
 
-        let published = self.published_version_ids(&doc).await?;
-        let orphan_versions: Vec<u64> = self
-            .version_ids_of(doc._id)
-            .await?
-            .into_iter()
-            .filter(|id| !published.contains(id))
-            .collect();
-        for version_id in orphan_versions {
+        let mut unchecked = self.version_ids_of(doc._id).await?;
+        unchecked.retain(|id| *id > swept);
+        if !unchecked.is_empty() {
+            let published = self.published_version_ids(&doc, swept).await?;
+            unchecked.retain(|id| !published.contains(id));
+        }
+        for version_id in unchecked {
             for chunk_id in self.chunk_ids_of(doc._id, version_id).await? {
                 self.chunks.remove(chunk_id).await?;
                 report.chunks_removed += 1;
@@ -616,13 +639,15 @@ impl WikiService {
         )))
     }
 
+    /// The document's published versions newer than `after`.
     pub(super) async fn published_version_ids(
         &self,
         doc: &WikiDocRecord,
+        after: u64,
     ) -> Result<std::collections::BTreeSet<u64>, WikiError> {
         let mut ids = std::collections::BTreeSet::new();
         let mut next = Some(doc.current_version);
-        while let Some(id) = next {
+        while let Some(id) = next.filter(|id| *id > after) {
             ids.insert(id);
             next = self.chain_version(doc._id, id).await?.parent_version;
         }

@@ -201,6 +201,23 @@ impl ModelConfig {
     }
 }
 
+impl ModelConfig {
+    /// The key as a response shows it: enough to recognize, not to use.
+    pub(crate) fn masked_key(&self) -> String {
+        let chars: Vec<char> = self.api_key.chars().collect();
+        match chars.len() {
+            0 => String::new(),
+            1..12 => "****".to_string(),
+            len => format!("****{}", chars[len - 4..].iter().collect::<String>()),
+        }
+    }
+
+    pub(crate) fn masked(mut self) -> Self {
+        self.api_key = self.masked_key();
+        self
+    }
+}
+
 impl From<ModelConfig> for EngineModelConfig {
     fn from(config: ModelConfig) -> Self {
         EngineModelConfig {
@@ -1750,7 +1767,8 @@ pub struct MemoryGraphCounters {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unconsolidated: Option<u64>,
 
-    /// Concepts no Proposition and no structural edge reaches.
+    /// Concepts no Proposition and no structural edge reaches, as the latest
+    /// full Maintenance cycle counted them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub orphans: Option<u64>,
 

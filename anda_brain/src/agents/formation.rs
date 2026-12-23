@@ -37,6 +37,9 @@ const MAX_FAILED_ROUNDS: u64 = 3;
 /// The least time those failures must span, so a short provider outage does
 /// not discard the conversations queued through it.
 const GIVE_UP_AFTER_MS: u64 = 30 * 60 * 1000;
+/// How long the background tick leaves a failed conversation before the next
+/// round; the last round then falls on [`GIVE_UP_AFTER_MS`].
+const FAILED_ROUND_INTERVAL_MS: u64 = GIVE_UP_AFTER_MS / (MAX_FAILED_ROUNDS - 1);
 
 /// How often, and since when, a conversation has failed a whole round.
 #[derive(Debug, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
@@ -160,7 +163,6 @@ impl FormationAgent {
         self
     }
 
-    #[cfg(feature = "experiments")]
     pub(crate) fn clear_history(&self) {
         self.history.write().clear();
     }
@@ -327,6 +329,31 @@ impl FormationAgent {
             })?;
 
         self.try_process(ctx, conv);
+        Ok(())
+    }
+
+    /// Resumes the queue when work is waiting and nothing is running it.
+    ///
+    /// The loop stops at a failed conversation, and only an ingest, the end of
+    /// a maintenance cycle or a reload starts it again. A Space that is read
+    /// but not written to would leave everything behind the failure waiting,
+    /// so the background tick calls this. A failed conversation waits out
+    /// [`FAILED_ROUND_INTERVAL_MS`], which spreads the rounds before it is
+    /// given up on over the whole [`GIVE_UP_AFTER_MS`].
+    pub(crate) async fn resume_pending(&self, ctx: AgentCtx) -> Result<(), BoxError> {
+        if self.is_processing() || self.hook.is_maintenance_processing() {
+            return Ok(());
+        }
+        let processed = self.get_processed().unwrap_or_default();
+        let Some(conversation) = self.find_next_submitted(processed).await? else {
+            return Ok(());
+        };
+        if conversation.status == ConversationStatus::Failed
+            && unix_ms().saturating_sub(conversation.updated_at) < FAILED_ROUND_INTERVAL_MS
+        {
+            return Ok(());
+        }
+        self.try_process(ctx, conversation);
         Ok(())
     }
 
@@ -572,25 +599,14 @@ impl FormationAgent {
     }
 
     async fn mark_conversation_failed(&self, conversation: &mut Conversation, reason: String) {
-        super::mark_conversation_failed(
-            |id, changes| self.memory.update_conversation(id, changes),
-            "formation",
-            conversation,
-            reason,
-        )
-        .await;
+        super::mark_conversation_failed(&self.conversations, "formation", conversation, reason)
+            .await;
     }
 
     /// Persists the current full conversation snapshot. A formation is
     /// retried, so a stale `failed_reason` is cleared on the way through.
     async fn persist_conversation_snapshot(&self, conversation: &Conversation) {
-        super::persist_conversation_snapshot(
-            |id, changes| self.memory.update_conversation(id, changes),
-            "formation",
-            conversation,
-            true,
-        )
-        .await;
+        super::persist_conversation_snapshot(&self.conversations, "formation", conversation).await;
     }
 
     async fn process_one(&self, ctx: &AgentCtx, conversation: &mut Conversation) {
@@ -708,9 +724,29 @@ impl FormationAgent {
         ctx.base.set_state(super::Observation(observation));
 
         // add history conversations to provide more context for recall
-        let chat_history = super::history_context_message(
-            "history_formation",
-            super::context_history_docs(&self.history, self.product_control.as_ref()),
+        let intent_directive = intent
+            .as_deref()
+            .map(crate::memory_interface::MemoryIntent::directive)
+            .unwrap_or_else(|| "none (an ordinary Formation submission)".into());
+        let chat_history = super::pass_context(
+            &[
+                ("`DESCRIBE PRIMER` Result", &primer.to_string()),
+                (
+                    "Counterparty Profile",
+                    &serde_json::to_string(&counterparty_info).unwrap_or_default(),
+                ),
+                ("Captured Evidence", &captured),
+                ("Memory Interface Intent", &intent_directive),
+                (
+                    "Current Datetime",
+                    &local_date_hour(self.clock.now_ms()).unwrap_or_default(),
+                ),
+            ],
+            super::history_context_message(
+                "history_formation",
+                super::context_history_docs(&self.history, self.product_control.as_ref()),
+                now_ms,
+            ),
             now_ms,
         );
         let review_prompt = (estimate_tokens(&prompt) >= REVIEW_MIN_INPUT_TOKENS)
@@ -718,21 +754,11 @@ impl FormationAgent {
         super::install_note_index(ctx);
         let mut runner = ctx.clone().completion_iter(
             CompletionRequest {
-                instructions: format!(
-                    "{}\n\n---\n\n# `DESCRIBE PRIMER` Result:\n{}\n\n---\n\n# Counterparty Profile:\n{}\n\n# Captured Evidence:\n{}\n\n# Memory Interface Intent:\n{}\n\n# Current Datetime: {}",
-                    super::prompts::system_prompt_str(
-                        super::prompts::PromptTarget::Formation,
-                        &self.prompt,
-                    ),
-                    primer,
-                    serde_json::to_string(&counterparty_info).unwrap_or_default(),
-                    captured,
-                    intent
-                        .as_deref()
-                        .map(crate::memory_interface::MemoryIntent::directive)
-                        .unwrap_or_else(|| "none (an ordinary Formation submission)".into()),
-                    local_date_hour(self.clock.now_ms()).unwrap_or_default()
-                ),
+                instructions: super::prompts::system_prompt_str(
+                    super::prompts::PromptTarget::Formation,
+                    &self.prompt,
+                )
+                .into_owned(),
                 prompt,
                 chat_history,
                 tools: ctx.tool_definitions(Some(&self.tool_dependencies())),
@@ -2386,6 +2412,51 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 7);
     }
 
+    /// Nothing but a new write, a maintenance cycle or a reload used to
+    /// restart a queue that stopped at a failure.
+    #[tokio::test(start_paused = true)]
+    async fn the_background_tick_resumes_a_failed_conversation_after_its_interval() {
+        let calls = Arc::new(AtomicU64::new(0));
+        let app = test_app_state_with_completer(
+            "formation_resume",
+            PoisonCompleter {
+                calls: calls.clone(),
+            },
+        );
+        let space = create_loaded_space(&app, "formation_resume").await;
+        let mut stored = stored_conversation(
+            &space,
+            vec![json!(Message {
+                role: "user".to_string(),
+                content: vec![formation_prompt_with_text("poison pill", None).into()],
+                ..Default::default()
+            })],
+        )
+        .await;
+        let mut resume = |failed_at: u64| {
+            stored.status = ConversationStatus::Failed;
+            stored.updated_at = failed_at;
+            let stored = stored.clone();
+            let space = space.clone();
+            async move {
+                space.formation.persist_conversation_snapshot(&stored).await;
+                let ctx = space
+                    .ctx_for_test(SELF_USER_ID, FormationAgent::NAME)
+                    .unwrap();
+                space.formation.resume_pending(ctx).await.unwrap();
+                while space.formation.is_processing() {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+            }
+        };
+
+        resume(unix_ms()).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        resume(unix_ms() - super::FAILED_ROUND_INTERVAL_MS).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        space.close().await.unwrap();
+    }
+
     #[tokio::test]
     async fn process_loop_keeps_processed_marker_as_high_water_mark() {
         let app = test_app_state_with_completer("formation_marker_high_water", SuccessCompleter);
@@ -2699,6 +2770,14 @@ mod tests {
             !requests[2].contains(COMPACTION_CONTINUE_PROMPT),
             "the queued review moves the task on without a continuation prompt"
         );
+        // The pass's context outlives the history the handoff summarized.
+        for request in [&requests[0], &requests[2]] {
+            assert_eq!(
+                request.matches("The host's context for this pass").count(),
+                1
+            );
+            assert!(request.contains("`DESCRIBE PRIMER` Result"));
+        }
         // The replacement runner loads its own note index, not a stale copy.
         assert!(requests[0].contains("COMPACTION_NOTE"));
         assert!(requests[2].contains("COMPACTION_NOTE"));
@@ -2791,6 +2870,18 @@ mod tests {
         assert_eq!(conversation.status, ConversationStatus::Completed);
         let first = requests.lock().unwrap()[0].clone();
         assert!(!first.instructions.contains("NOTE_HEAD"));
+        // Live context follows the static prompt, so a provider can cache it.
+        assert_eq!(
+            first.instructions,
+            crate::agents::prompts::system_prompt_str(
+                crate::agents::prompts::PromptTarget::Formation,
+                crate::agents::prompts::FORMATION_DEFAULT,
+            )
+        );
+        let context = first.chat_history[0].text().unwrap();
+        assert!(
+            context.contains("# Captured Evidence") && context.contains("Memory Interface Intent")
+        );
         let index = first
             .chat_history
             .iter()

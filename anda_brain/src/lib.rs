@@ -78,6 +78,7 @@ pub mod space;
 #[cfg(test)]
 pub(crate) mod testkit;
 pub mod types;
+pub(crate) mod unavailable;
 pub(crate) mod vocabulary;
 #[cfg(feature = "wiki")]
 pub(crate) mod wiki;

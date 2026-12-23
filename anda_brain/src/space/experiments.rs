@@ -450,7 +450,7 @@ impl Experiment {
             run.space.formation.clear_history();
             run.space.recall.clear_history();
             run.space.maintenance.clear_history();
-            run.space.miss_cache.clear().await?;
+            run.space.miss_cache.clear();
             // Rebuild the engine as well: transient tool/context caches may
             // not survive merely because the three history rings were cleared.
             let app = run.app.fork_with_store(run.app.object_store.clone());

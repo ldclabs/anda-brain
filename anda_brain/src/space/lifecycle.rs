@@ -141,6 +141,7 @@ impl AppState {
                     // a counting threshold, so this is the only thing that
                     // metabolizes it.
                     space.kick_scheduled_maintenance();
+                    space.kick_pending_formation();
                 }
             })
             .buffer_unordered(8)
@@ -329,6 +330,7 @@ impl Space {
             }
         }
         self.flush_token_usage();
+        self.flush_usage_ledger().await;
         self.db.close().await?;
         state.closed = true;
         Ok(())

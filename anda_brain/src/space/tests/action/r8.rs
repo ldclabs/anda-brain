@@ -342,9 +342,7 @@ async fn r8_scoped_application_preserves_global_trust_confidence_and_historical_
             .clone();
     f.space
         .miss_cache
-        .record_miss("trust-sensitive-query", unix_ms())
-        .await
-        .unwrap();
+        .record_miss("trust-sensitive-query", unix_ms());
     let r = f
         .runtime
         .apply(
@@ -387,8 +385,6 @@ async fn r8_scoped_application_preserves_global_trust_confidence_and_historical_
         !f.space
             .miss_cache
             .is_fresh_miss("trust-sensitive-query", unix_ms())
-            .await
-            .unwrap()
     );
     assert_eq!(
         f.runtime

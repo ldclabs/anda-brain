@@ -534,8 +534,9 @@ async fn session_boundary_survives_reopen_and_does_not_install_a_habit() {
     write_note(&run, "DURABLE_NOTE").await;
     run.recall(query()).await.unwrap();
     assert!(
-        captured.lock()[0]
-            .instructions
+        captured.lock()[0].chat_history[0]
+            .text()
+            .unwrap()
             .contains(&anda_engine::local_date_hour(NOW).unwrap())
     );
     run.recall(query()).await.unwrap();

@@ -191,14 +191,50 @@ fn dependency_caveat(row: &Json) -> Option<String> {
 
 impl Space {
     async fn rows(&self, request: anda_kip::Request) -> Result<Vec<Json>, KipError> {
-        self.rows_at(request, None).await
+        Ok(self.live_rows(request, None).await?.unwrap_or_default())
     }
 
+    /// Rows of a live read, only while the Space still stands at `snapshot`:
+    /// `SEARCH` has no historical index to fall back to.
     async fn rows_at(
         &self,
         request: anda_kip::Request,
         snapshot: Option<u64>,
     ) -> Result<Vec<Json>, KipError> {
+        self.live_rows(request, snapshot).await?.ok_or_else(|| {
+            KipError::unsupported_capability("the search index is unavailable at this snapshot")
+        })
+    }
+
+    /// Rows of one read at a briefing's snapshot. `request` builds the read
+    /// from its time clause, which is empty for a live read.
+    ///
+    /// `AS OF SEQ` rebuilds its candidates from the version log even at the
+    /// current sequence, so its cost grows with everything the Space ever
+    /// recorded. While the Space still stands at the snapshot the indexes
+    /// answer the same thing; only a Space that moved on reads the log.
+    async fn rows_as_of(
+        &self,
+        as_of: Option<u64>,
+        request: impl Fn(&str) -> anda_kip::Request + Send,
+    ) -> Result<Vec<Json>, KipError> {
+        let Some(seq) = as_of else {
+            return self.rows(request("")).await;
+        };
+        if self.memory_seq().await? == seq
+            && let Some(rows) = self.live_rows(request(""), as_of).await?
+        {
+            return Ok(rows);
+        }
+        self.rows(request(&format!(" AS OF SEQ {seq}"))).await
+    }
+
+    /// Rows of one read, or `None` when it did not answer at `snapshot`.
+    async fn live_rows(
+        &self,
+        request: anda_kip::Request,
+        snapshot: Option<u64>,
+    ) -> Result<Option<Vec<Json>>, KipError> {
         let response = self
             .execute_kip_readonly(request)
             .await
@@ -206,8 +242,8 @@ impl Space {
         if !kip::succeeded(&response) {
             return Err(kip::response_error(&response, "read failed"));
         }
-        // SEARCH reads the live index. A commit can race a separate sequence
-        // check, so validate the read itself before caching or exposing any hit.
+        // A commit can race a separate sequence check, so validate the read
+        // itself before caching or exposing any row.
         if snapshot.is_some()
             && response
                 .results
@@ -216,29 +252,30 @@ impl Space {
                 .and_then(|c| c.snapshot_seq)
                 != snapshot
         {
-            return Err(KipError::unsupported_capability(
-                "the search index is unavailable at this snapshot",
-            ));
+            return Ok(None);
         }
-        Ok(kip::ok_result(&response)
-            .and_then(Json::as_array)
-            .cloned()
-            .unwrap_or_default())
+        Ok(Some(
+            kip::ok_result(&response)
+                .and_then(Json::as_array)
+                .cloned()
+                .unwrap_or_default(),
+        ))
     }
 
     /// One element's current row, when this Space holds it.
     async fn element_row(&self, id: &str, as_of: Option<u64>) -> Option<Json> {
         let kind = id.parse::<ElementId>().ok()?.kind;
         let pattern = kip::element_id_pattern(kind);
-        let command = match as_of {
-            Some(seq) => format!("FIND(?e) WHERE {{ {pattern} }} AS OF SEQ {seq} LIMIT 1"),
-            None => format!("FIND(?e) WHERE {{ {pattern} }} LIMIT 1"),
-        };
-        self.rows(kip::request_with(command, kip::param("id", id)))
-            .await
-            .ok()?
-            .into_iter()
-            .next()
+        self.rows_as_of(as_of, |at| {
+            kip::request_with(
+                format!("FIND(?e) WHERE {{ {pattern} }}{at} LIMIT 1"),
+                kip::param("id", id),
+            )
+        })
+        .await
+        .ok()?
+        .into_iter()
+        .next()
     }
 
     /// [`Self::element_row`] through one briefing's [`ReadCache`].
@@ -305,26 +342,29 @@ impl Space {
         valid_at: Option<&str>,
         as_of: Option<u64>,
     ) -> Result<Json, KipError> {
-        let mut command = String::from("FIND(?b) WHERE { ?b BELIEF (id: :id) }");
         let mut parameters = Map::from_iter([
             ("id".to_string(), json!(proposition)),
             ("contexts".to_string(), json!(scope.contexts)),
         ]);
-        if let Some(seq) = as_of {
-            command.push_str(&format!(" AS OF SEQ {seq}"));
-        }
-        if let Some(at) = valid_at {
-            command.push_str(" FOR TIME :valid_at");
+        let time = if let Some(at) = valid_at {
             parameters.insert("valid_at".into(), json!(at));
-        }
-        command.push_str(
-            " WITH EPISTEMIC {purpose: \"memory_recall\", risk: \"low\", context_refs: :contexts}",
-        );
-        self.rows(kip::request_with(command, parameters))
-            .await?
-            .into_iter()
-            .next()
-            .ok_or_else(|| KipError::internal_error("BELIEF returned no projection"))
+            " FOR TIME :valid_at"
+        } else {
+            ""
+        };
+        self.rows_as_of(as_of, |at| {
+            kip::request_with(
+                format!(
+                    "FIND(?b) WHERE {{ ?b BELIEF (id: :id) }}{at}{time} WITH EPISTEMIC \
+                     {{purpose: \"memory_recall\", risk: \"low\", context_refs: :contexts}}"
+                ),
+                parameters.clone(),
+            )
+        })
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| KipError::internal_error("BELIEF returned no projection"))
     }
 
     /// A recall (see the module docs).
@@ -400,15 +440,17 @@ impl Space {
                 "an after receipt is newer than the fixed as_of_seq",
             ));
         }
-        let snapshot_seq = match as_of {
+        let mut snapshot_seq = match as_of {
             Some(seq) => seq,
             None => self.memory_seq().await?,
         };
-        let pending: Vec<String> = after
-            .iter()
-            .filter(|p| !p.satisfies(snapshot_seq))
-            .map(|p| p.receipt_ref.clone())
-            .collect();
+        let pending_at = |seq: u64| -> Vec<String> {
+            after
+                .iter()
+                .filter(|p| !p.satisfies(seq))
+                .map(|p| p.receipt_ref.clone())
+                .collect()
+        };
         let mut uncertainties: Vec<String> = after
             .iter()
             .filter(|p| p.phase == wire::Phase::Failed)
@@ -432,7 +474,7 @@ impl Space {
             let coverage = Coverage::new(
                 scope.requested.clone(),
                 Channels::all(ChannelState::NotApplicable),
-                pending.clone(),
+                pending_at(snapshot_seq),
                 vec![],
             );
             let basis_ref = crate::boxed(self.retain(
@@ -463,9 +505,6 @@ impl Space {
             return self.briefing_response(request, briefing, max_tokens, vec![]);
         }
 
-        // All host reads and retained pins use this same snapshot. Search is
-        // permitted only while the live index still corresponds to it.
-        let as_of = Some(snapshot_seq);
         let cache = ReadCache::default();
 
         // The Recall pass: the model finds what bears on the question. Its
@@ -502,6 +541,14 @@ impl Space {
                 )),
             )
             .await;
+            // The pass takes seconds and a Space keeps forming memory
+            // meanwhile. Without a fixed sequence the briefing reports the
+            // Space as the pass left it: the host re-reads everything it
+            // returns, so what changed under the pass is dropped below.
+            if as_of.is_none() {
+                snapshot_seq = self.memory_seq().await?;
+            }
+            let as_of = Some(snapshot_seq);
             match pass {
                 Ok(Ok(output)) if output.failed_reason.is_none() => {
                     // The public memory citations intentionally omit Evidence;
@@ -590,6 +637,11 @@ impl Space {
                     .to_string(),
             );
         }
+
+        // All host reads and retained pins use this same snapshot. Search is
+        // permitted only while the live index still corresponds to it.
+        let as_of = Some(snapshot_seq);
+        let pending = pending_at(snapshot_seq);
 
         // Host channels: independent reads, run together. For non-empty queries,
         // `failures` and `experiences` both search `Experience` Concepts so one
@@ -907,10 +959,15 @@ impl Space {
                 // A tuple is content too: it belongs to this scope only when
                 // one of its claims does.
                 let claims = self
-                    .rows(kip::request_with(
-                        format!("FIND(?a) WHERE {{ ?p PROPOSITION (id: :id) ?a ASSERTION {{proposition: ?p}} }}{} LIMIT 64", as_of.map(|seq| format!(" AS OF SEQ {seq}")).unwrap_or_default()),
-                        kip::param("id", id),
-                    ))
+                    .rows_as_of(as_of, |at| {
+                        kip::request_with(
+                            format!(
+                                "FIND(?a) WHERE {{ ?p PROPOSITION (id: :id) \
+                                 ?a ASSERTION {{proposition: ?p}} }}{at} LIMIT 64"
+                            ),
+                            kip::param("id", id),
+                        )
+                    })
                     .await
                     .ok()?;
                 let in_scope = claims.iter().any(|claim| {
@@ -999,11 +1056,12 @@ impl Space {
         scope: &ResolvedScope,
         as_of: Option<u64>,
     ) -> (Vec<Candidate>, Plan) {
-        let command = match as_of {
-            Some(seq) => format!("{command} AS OF SEQ {seq} LIMIT {}", CHANNEL_LIMIT + 1),
-            None => format!("{command} LIMIT {}", CHANNEL_LIMIT + 1),
-        };
-        let rows = match self.rows(kip::request(command)).await {
+        let rows = match self
+            .rows_as_of(as_of, |at| {
+                kip::request(format!("{command}{at} LIMIT {}", CHANNEL_LIMIT + 1))
+            })
+            .await
+        {
             Ok(rows) => rows,
             Err(_) => return (vec![], Plan::failed("unsupported")),
         };
@@ -1116,36 +1174,29 @@ impl Space {
             }
             None => "",
         };
-        let (command, parameters) = if query.trim().is_empty() {
-            (
-                format!(
-                    "FIND(?c) WHERE {{ ?c {{type: \"{type_name}\"}}{filter} }} ORDER BY ?c._system.updated_at DESC LIMIT {}",
+        let rows = if query.trim().is_empty() {
+            let read = self.rows_as_of(as_of, |at| {
+                kip::request(format!(
+                    "FIND(?c) WHERE {{ ?c {{type: \"{type_name}\"}}{filter} }}{at} \
+                     ORDER BY ?c._system.updated_at DESC LIMIT {}",
                     SEARCH_LIMIT + 1
-                ),
-                Map::new(),
-            )
-        } else {
-            (
-                format!(
-                    "FIND(?c) WHERE {{ ?c SEARCH CONCEPT :query WITH TYPE \"{type_name}\" LIMIT {}{filter} }} LIMIT {SEARCH_LIMIT}",
-                    SEARCH_LIMIT * 2
-                ),
-                kip::param("query", query),
-            )
-        };
-        let command = match as_of {
-            Some(seq) if query.trim().is_empty() => {
-                command.replace(" ORDER BY", &format!(" AS OF SEQ {seq} ORDER BY"))
+                ))
+            });
+            match read.await {
+                Ok(rows) => rows,
+                Err(_) => return (vec![], Plan::failed("unsupported")),
             }
-            _ => command,
-        };
-        let rows = match self
-            .rows_at(kip::request_with(command, parameters), as_of)
-            .await
-        {
-            Ok(rows) => rows,
-            Err(_) if !query.trim().is_empty() => return (vec![], Plan::approximate(false)),
-            Err(_) => return (vec![], Plan::failed("unsupported")),
+        } else {
+            let command = format!(
+                "FIND(?c) WHERE {{ ?c SEARCH CONCEPT :query WITH TYPE \"{type_name}\" \
+                 LIMIT {}{filter} }} LIMIT {SEARCH_LIMIT}",
+                SEARCH_LIMIT * 2
+            );
+            let search = kip::request_with(command, kip::param("query", query));
+            match self.rows_at(search, as_of).await {
+                Ok(rows) => rows,
+                Err(_) => return (vec![], Plan::approximate(false)),
+            }
         };
         let plan = if query.trim().is_empty() {
             Plan::exact(rows.len() > SEARCH_LIMIT)
@@ -1195,18 +1246,17 @@ impl Space {
         }
         // No belief was read: project a tuple no one stored, which answers
         // `insufficient` with the basis it was read under.
-        let mut command = String::from(
-            "FIND(?b) WHERE { ?s {type: \"Event\", key: \"memory_scope:__basis__\"} ?b BELIEF (?s, \"same_as\", ?s) }",
-        );
-        if let Some(seq) = as_of {
-            command.push_str(&format!(" AS OF SEQ {seq}"));
-        }
-        self.rows(kip::request(command))
-            .await
-            .ok()
-            .and_then(|rows| rows.into_iter().next())
-            .map(|belief| belief["basis"].clone())
-            .unwrap_or(Json::Null)
+        self.rows_as_of(as_of, |at| {
+            kip::request(format!(
+                "FIND(?b) WHERE {{ ?s {{type: \"Event\", key: \"memory_scope:__basis__\"}} \
+                 ?b BELIEF (?s, \"same_as\", ?s) }}{at}"
+            ))
+        })
+        .await
+        .ok()
+        .and_then(|rows| rows.into_iter().next())
+        .map(|belief| belief["basis"].clone())
+        .unwrap_or(Json::Null)
     }
 
     async fn scoped_attention(
@@ -1671,6 +1721,25 @@ fn dedup(mut values: Vec<String>) -> Vec<String> {
     values.retain(|v| seen.insert(v.clone()));
     values.truncate(128);
     values
+}
+
+/// `AS OF SEQ` makes every read of the pass rebuild its rows from the version
+/// log, so the model is asked for it only when the caller fixed a sequence.
+#[cfg(test)]
+#[test]
+fn the_prompt_names_a_sequence_only_when_the_caller_fixed_one() {
+    let prompt = |as_of| {
+        recall_prompt(
+            "What does Ada prefer?",
+            RecallMode::Answer,
+            &ResolvedScope::default(),
+            None,
+            as_of,
+            &RecallInput::default(),
+        )
+    };
+    assert!(!prompt(None).contains("AS OF SEQ"));
+    assert!(prompt(Some(7)).contains("`AS OF SEQ 7`"));
 }
 
 #[cfg(test)]

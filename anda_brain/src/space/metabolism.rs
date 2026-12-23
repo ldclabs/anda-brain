@@ -197,16 +197,34 @@ impl Space {
         }
     }
 
-    /// Counts the graph-health numbers `memory_status` reports. Heavy (the
-    /// orphan query is a near-full scan), so it runs at settlement time and
-    /// the result is cached in the `memory_graph_counters` extension.
-    pub(super) async fn census_graph_counters(&self, now_ms: u64) -> MemoryGraphCounters {
+    /// Counts the graph-health numbers `memory_status` reports. It runs at
+    /// settlement time and the result is cached in the
+    /// `memory_graph_counters` extension.
+    ///
+    /// The orphan query joins every Concept with every Proposition, so only a
+    /// full cycle repeats it; the others keep the number they have.
+    pub(super) async fn census_graph_counters(
+        &self,
+        scope: MaintenanceScope,
+        now_ms: u64,
+    ) -> MemoryGraphCounters {
         let formation = self.formation_status();
+        let known = (scope != MaintenanceScope::Full)
+            .then(|| {
+                self.db
+                    .get_extension_as::<MemoryGraphCounters>("memory_graph_counters")
+            })
+            .flatten()
+            .and_then(|counters| counters.orphans);
+        let orphans = match known {
+            Some(orphans) => Some(orphans),
+            None => assess::orphan_count(self).await,
+        };
         MemoryGraphCounters {
             concepts: formation.concepts as u64,
             propositions: formation.propositions as u64,
             unconsolidated: assess::kip_count_sum(self, assess::UNCONSOLIDATED_COUNT_KQL).await,
-            orphans: assess::orphan_count(self).await,
+            orphans,
             predicate_types: self.registered_predicates().await.map(|p| p.len() as u64),
             as_of: Some(now_ms),
         }
@@ -521,7 +539,7 @@ impl Space {
         });
         // Refresh the cached graph counters `memory_status` serves (M12:
         // readers never pay heavy queries).
-        let counters = self.census_graph_counters(now_ms).await;
+        let counters = self.census_graph_counters(scope, now_ms).await;
         self.db
             .set_extension_from("memory_graph_counters".to_string(), counters);
         self.db

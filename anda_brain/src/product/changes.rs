@@ -177,7 +177,7 @@ impl Space {
             return Ok(old.value.receipt);
         }
         if !self.product_control.available() {
-            return Err("memory_change_pending".into());
+            return Err(crate::unavailable::Unavailable::MEMORY_CHANGE_PENDING.into());
         }
         let record = self.product_record(&input.record_id).await?;
         if record.revision != input.expected_revision {
@@ -272,7 +272,7 @@ impl Space {
             .run(async move {
                 let _guard = this.product_control.gate.write().await;
                 if this.product_control.snapshot().pending.as_deref() == Some(&key) {
-                    return Err("memory_change_pending".into());
+                    return Err(crate::unavailable::Unavailable::MEMORY_CHANGE_PENDING.into());
                 }
                 let path = format!("changes/{key}");
                 let stored = this
@@ -286,7 +286,7 @@ impl Space {
                         "prepared" | "discarded"
                     )
                 }) {
-                    return Err("memory_change_pending".into());
+                    return Err(crate::unavailable::Unavailable::MEMORY_CHANGE_PENDING.into());
                 }
                 if this
                     .product_control
@@ -401,7 +401,7 @@ impl Space {
                         return Err("revision_conflict".into());
                     }
                     if !this.product_control.available() {
-                        return Err("memory_change_pending".into());
+                        return Err(crate::unavailable::Unavailable::MEMORY_CHANGE_PENDING.into());
                     }
                     let mut control = this.product_control.snapshot();
                     control.epoch = control
@@ -459,7 +459,7 @@ impl Space {
             .as_deref()
             .is_some_and(|pending| pending != key)
         {
-            return Err("memory_change_pending".into());
+            return Err(crate::unavailable::Unavailable::MEMORY_CHANGE_PENDING.into());
         }
         if control.pending.is_none() {
             control.epoch = control
@@ -758,7 +758,7 @@ impl Space {
                     .into());
             }
         }
-        self.miss_cache.clear().await?;
+        self.miss_cache.clear();
         Ok(())
     }
 

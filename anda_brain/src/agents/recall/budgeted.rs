@@ -820,7 +820,7 @@ impl RecallAgent {
         let _guard = if let Some(control) = &self.product_control {
             let guard = control.gate.read().await;
             if !control.available() {
-                return Err("memory_change_pending".into());
+                return Err(crate::unavailable::Unavailable::MEMORY_CHANGE_PENDING.into());
             }
             if control.epoch() > 0 {
                 control.current_request(&request)?;

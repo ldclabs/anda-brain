@@ -1836,6 +1836,7 @@ fn authz_error_data(err: AuthzError) -> ErrorData {
         } => internal_error(format!(
             "failed to load memory space '{space_id}': {display}. Create it first or start MCP with --mcp-auto-create-space"
         )),
+        AuthzError::Unavailable(err) => ErrorData::invalid_request(err.to_string(), None),
         AuthzError::Forbidden(message) => ErrorData::invalid_request(message, None),
     }
 }

@@ -13,10 +13,12 @@ impl Space {
     ) -> Result<(Vec<Candidate>, Plan, Json), KipError> {
         let as_of = Some(snapshot);
         let entity = self
-            .rows(kip::request_with(
-                format!("FIND(?c) WHERE {{ ?c CONCEPT {{id: :id}} }} AS OF SEQ {snapshot} LIMIT 1"),
-                kip::param("id", target),
-            ))
+            .rows_as_of(as_of, |at| {
+                kip::request_with(
+                    format!("FIND(?c) WHERE {{ ?c CONCEPT {{id: :id}} }}{at} LIMIT 1"),
+                    kip::param("id", target),
+                )
+            })
             .await?
             .into_iter()
             .next()
@@ -40,31 +42,41 @@ impl Space {
             ""
         };
         let projection = format!(
-            r#"AS OF SEQ {snapshot}{time}
+            r#"{time}
             WITH EPISTEMIC {{policy: "kip:memory-default", purpose: "memory_recall", risk: "low", context_refs: :contexts, explanation: "ledger"}}"#
         );
         // Rank distinct Propositions by their newest in-scope recording. Keep
         // an unasserted tuple with its insufficient belief.
-        let query = format!(
-            r#"FIND(?p, ?b, MAX(?a.asserted_at), ?p.id) WHERE {{
+        let claims_query = |at: &str| {
+            format!(
+                r#"FIND(?p, ?b, MAX(?a.asserted_at), ?p.id) WHERE {{
             ?p (:entity, ?predicate, ?object) UNION {{ ?p (?subject, ?predicate, :entity) }}
             OPTIONAL {{ ?a ASSERTION {{proposition: ?p}} }}
             FILTER(IS_NULL(?a._system.recording_validity.status) || ?a._system.recording_validity.status != "invalidated")
             NOT {{ FILTER(IS_NOT_NULL(?a)) ?edge STRUCTURAL (?a, "context", ?ctx) FILTER(!IN(?edge.target.id, :contexts)) }}
             ?b BELIEF (?p)
-        }} {projection} ORDER BY MAX(?a.asserted_at) DESC, ?p.id ASC LIMIT {}"#,
-            CHANNEL_LIMIT + 1
-        );
-        let claims = self.rows(kip::request_with(query, params.clone())).await?;
+        }}{at}{projection} ORDER BY MAX(?a.asserted_at) DESC, ?p.id ASC LIMIT {}"#,
+                CHANNEL_LIMIT + 1
+            )
+        };
+        let claims = self
+            .rows_as_of(as_of, |at| {
+                kip::request_with(claims_query(at), params.clone())
+            })
+            .await?;
         let basis = match claims.first() {
             Some(row) => row[1]["basis"].clone(),
             // Even an empty briefing can be expanded at its actual policy, scope and time.
             None => {
-                let query = format!(
-                    r#"FIND(?b.basis) WHERE {{ ?b BELIEF (:entity, "same_as", :entity) }} {projection}"#
-                );
-                self.rows(kip::request_with(query, params))
-                    .await?
+                self.rows_as_of(as_of, |at| {
+                    kip::request_with(
+                        format!(
+                            r#"FIND(?b.basis) WHERE {{ ?b BELIEF (:entity, "same_as", :entity) }}{at}{projection}"#
+                        ),
+                        params.clone(),
+                    )
+                })
+                .await?
                     .into_iter()
                     .next()
                     .ok_or_else(|| KipError::internal_error("missing entity projection basis"))?

@@ -36,7 +36,7 @@ impl Space {
         self.trust.clone()
     }
     pub(crate) async fn trust_changed(&self) -> Result<(), BoxError> {
-        self.miss_cache.clear().await?;
+        self.miss_cache.clear();
         self.attention.register_work().await?;
         Ok(())
     }

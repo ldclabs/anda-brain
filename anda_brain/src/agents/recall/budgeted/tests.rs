@@ -726,9 +726,9 @@ async fn unreadable_notes_are_reported_unavailable_not_empty() {
     requests.lock().clear();
     let legacy = space.query(SELF_USER_ID, input(None)).await.unwrap();
     assert_eq!(legacy.content, "legacy answer");
-    let instructions = requests.lock()[0].instructions.clone();
-    assert!(instructions.contains(r#""notes":"unavailable""#));
-    assert!(!instructions.contains("# Your Notes:\n[]"));
+    let context = requests.lock()[0].chat_history[0].text().unwrap();
+    assert!(context.contains(r#""notes":"unavailable""#));
+    assert!(!context.contains("# Your Notes:\n[]"));
     space.close().await.unwrap();
 }
 

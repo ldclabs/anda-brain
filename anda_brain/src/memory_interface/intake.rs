@@ -29,8 +29,10 @@ pub(crate) const INTENT_KEY: &str = "memory_intent";
 pub(crate) const TRACE_KEY: &str = "memory_trace";
 /// The most element refs a trace keeps.
 const MAX_TRACE_REFS: usize = 128;
-/// How often a waiting request re-reads progress.
-const POLL: Duration = Duration::from_millis(100);
+/// How often a waiting request re-reads progress nobody notified it of. The
+/// end of every pass notifies its waiters, so this is only a fallback, and
+/// each read decodes the whole conversation.
+const POLL: Duration = Duration::from_secs(1);
 
 /// What an observe or revise conversation was admitted for. Host-written at
 /// intake; the model reads a rendering of it, never this value.

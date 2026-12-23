@@ -432,6 +432,37 @@ impl AppError {
         }
     }
 
+    /// The answer to a request the Space failed or refused. A Space that is
+    /// closing or busy says so (503, 409) and a storage failure is the
+    /// server's (500, its detail in the log only); anything else is about the
+    /// request.
+    pub fn service(e: impl Into<anda_core::BoxError>) -> Self {
+        use crate::unavailable::Unavailable;
+        use anda_db::error::DBError;
+
+        let e = e.into();
+        match e.downcast_ref::<Unavailable>() {
+            Some(Unavailable::Closing(message)) => {
+                return Self::with_status(StatusCode::SERVICE_UNAVAILABLE, *message);
+            }
+            Some(Unavailable::Busy(message)) => {
+                return Self::with_status(StatusCode::CONFLICT, *message);
+            }
+            None => {}
+        }
+        if let Some(
+            DBError::Generic { .. }
+            | DBError::Collection { .. }
+            | DBError::Storage { .. }
+            | DBError::Index { .. },
+        ) = e.downcast_ref::<DBError>()
+        {
+            log::error!(target: "brain", "request failed in storage: {e:?}");
+            return Self::with_status(StatusCode::INTERNAL_SERVER_ERROR, "storage failure");
+        }
+        Self::bad_request(e)
+    }
+
     pub fn with_status(status: StatusCode, message: impl Into<String>) -> Self {
         Self {
             status,
@@ -559,6 +590,31 @@ mod tests {
             name: "alice".to_string(),
             count: 7,
         }
+    }
+
+    #[test]
+    fn service_errors_are_told_apart_from_bad_requests() {
+        use crate::unavailable::Unavailable;
+        let status = |e: anda_core::BoxError| super::AppError::service(e).status;
+
+        assert_eq!(
+            status(Unavailable::CLOSED.into()),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            status(Unavailable::MEMORY_CHANGE_PENDING.into()),
+            StatusCode::CONFLICT
+        );
+        let storage = super::AppError::service(anda_db::error::DBError::Storage {
+            name: "conversations".into(),
+            source: "s3://private-bucket refused".into(),
+        });
+        assert_eq!(storage.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!storage.message.contains("private-bucket"));
+        assert_eq!(
+            status("replay_sample must be positive".into()),
+            StatusCode::BAD_REQUEST
+        );
     }
 
     #[test]

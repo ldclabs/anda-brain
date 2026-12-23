@@ -45,6 +45,13 @@ const DIGEST_CURSOR_KEY: &str = "wiki_digested";
 /// Last document id attempted by the fair pending-work scan.
 const DIGEST_DOC_CURSOR_KEY: &str = "wiki_digest_doc_cursor";
 const DIGEST_USAGE_KEY: &str = "wiki_digest_usage";
+/// Consecutive failures per document, by document id.
+const DIGEST_FAILURES_KEY: &str = "wiki_digest_failures";
+/// Failures in a row one document generation may have before it waits.
+const DIGEST_FREE_ATTEMPTS: u32 = 3;
+/// How long a document that keeps failing waits between attempts. Each one is
+/// a paid extraction, and a run follows every maintenance cycle and reload.
+const DIGEST_RETRY_AFTER_MS: u64 = 24 * 3_600_000;
 const MAX_FACTS_PER_VERSION: usize = 64;
 const MAX_EXTRA_CONCEPTS: usize = 64;
 const MAX_BATCH_BYTES: usize = 24 * 1024;
@@ -71,6 +78,22 @@ pub struct WikiDigest {
     running: Arc<AtomicU64>,
 }
 
+/// A document generation's failures in a row. A new generation starts over.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+struct DigestFailure {
+    generation: u64,
+    count: u32,
+    failed_at: u64,
+}
+
+impl DigestFailure {
+    fn waits(&self, doc: &WikiDocRecord, now_ms: u64) -> bool {
+        self.generation == doc.generation
+            && self.count >= DIGEST_FREE_ATTEMPTS
+            && now_ms.saturating_sub(self.failed_at) < DIGEST_RETRY_AFTER_MS
+    }
+}
+
 enum DigestOutcome {
     Digested,
     Skipped,
@@ -88,7 +111,8 @@ pub struct WikiDigestReport {
     pub superseded: usize,
     /// Archived, labeled or evaluation documents reconciled without extraction.
     pub skipped: usize,
-    /// Documents that failed and remain queued for a later run.
+    /// Documents that failed and remain queued for a later run, including
+    /// those this run left alone because they failed repeatedly.
     pub failed: usize,
     /// Post-run citation sample: how many were checked / found corrupt.
     pub citations_checked: usize,
@@ -221,7 +245,9 @@ impl WikiDigest {
             .compare_exchange(0, u64::MAX, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
-            return Err("wiki digest is already running".into());
+            return Err(
+                crate::unavailable::Unavailable::Busy("wiki digest is already running").into(),
+            );
         }
         let _guard = RunningGuard(self.running.clone());
         let mut report = WikiDigestReport::default();
@@ -231,15 +257,25 @@ impl WikiDigest {
             // generations. Otherwise the lowest failing document ids can
             // occupy the bounded batch forever and starve later work.
             self.save_doc_cursor(doc._id);
+            if self
+                .failures()
+                .get(&doc._id.to_string())
+                .is_some_and(|failure| failure.waits(&doc, now_ms))
+            {
+                report.failed += 1;
+                continue;
+            }
             self.running.store(doc.current_version, Ordering::SeqCst);
             match self.digest_document(&ctx, &doc, now_ms, &mut report).await {
                 Ok(DigestOutcome::Changed) => continue,
                 Ok(_) => {
+                    self.record_outcome(&doc, None);
                     self.save_cursor(self.cursor().max(doc.current_version))
                         .await;
                 }
                 Err(err) => {
                     report.failed += 1;
+                    self.record_outcome(&doc, Some(now_ms));
                     log::warn!(target: "brain", doc_id = doc._id; "wiki digest failed; document remains queued: {err}");
                     let wiki = self.wiki.clone();
                     let detail = BTreeMap::from([("error".into(), Json::from(err.to_string()))]);
@@ -316,6 +352,38 @@ impl WikiDigest {
                 limit: Some(limit),
             })
             .await?)
+    }
+
+    fn failures(&self) -> BTreeMap<String, DigestFailure> {
+        self.wiki
+            .docs
+            .get_extension_as(DIGEST_FAILURES_KEY)
+            .unwrap_or_default()
+    }
+
+    /// Counts a failure at `failed_at`, or forgets them after a success.
+    fn record_outcome(&self, doc: &WikiDocRecord, failed_at: Option<u64>) {
+        let mut failures = self.failures();
+        let key = doc._id.to_string();
+        let previous = failures.remove(&key);
+        if let Some(failed_at) = failed_at {
+            let count = previous
+                .filter(|failure| failure.generation == doc.generation)
+                .map_or(0, |failure| failure.count);
+            failures.insert(
+                key,
+                DigestFailure {
+                    generation: doc.generation,
+                    count: count.saturating_add(1),
+                    failed_at,
+                },
+            );
+        } else if previous.is_none() {
+            return;
+        }
+        self.wiki
+            .docs
+            .set_extension_from(DIGEST_FAILURES_KEY.to_string(), failures);
     }
 
     fn save_doc_cursor(&self, cursor: u64) {
