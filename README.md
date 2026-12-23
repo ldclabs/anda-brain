@@ -478,9 +478,8 @@ Tests use local storage and never call a model provider. See
   open a Space after it. Back up before upgrading the service.
 - **One writer per Space.** Several locks are in-process; never point two instances
   at the same Space's storage.
-- **Scale ceiling.** Correction discovery and self-test sampling use full scans that
-  the engine caps at 100,000 elements; past that they report an error instead of
-  completing.
+- **Scale ceiling.** Correction discovery queries superseded Assertions up to the
+  engine's 100,000-element cap; past that it reports an error instead of completing.
 - **No learned-improvement claims.** Skill candidates stay unproven unless a trusted,
   independently observed trial pipeline is configured. Learning, utility and trust
   runtimes ship disabled; their mechanism tests are not evidence of real-world gains.

@@ -968,10 +968,10 @@ there is no process-global override.
 
 ## Known limits
 
-- **Full-scan ceiling.** Correction discovery and self-test sampling use full-scan KQL
-  that the engine caps at 100,000 elements. Past that they fail loudly
-  (`correction_scan_error` in the settlement report and `memory_status`);
-  predicate-sharded scans are not implemented.
+- **Scan ceiling.** Correction discovery queries superseded Assertions up to the
+  engine's 100,000-element cap. Past that it fails loudly (`correction_scan_error` in
+  the settlement report and `memory_status`); predicate-sharded scans are not
+  implemented.
 - **Memory Interface.** `memory_experience` and `memory_learning` are not advertised;
   `resume` has no maintained WorkingState; a Formation interrupted by a close is
   reported `failed` with an unknown outcome and is not re-run.

@@ -188,5 +188,7 @@ async fn compaction_consumes_the_last_recall_round() {
             .contains("turn limit of 2")
     );
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(output.tools_stats["execute_kip_readonly"].calls, 1);
+    assert_eq!(output.usage.input_tokens, 200_000);
     space.close().await.unwrap();
 }

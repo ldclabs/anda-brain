@@ -136,12 +136,17 @@ impl AppState {
                     if let Err(err) = space.flush().await {
                         log::error!(target: "brain", space_id = id; "periodic flush failed: {err:?}");
                     }
-                    // ... and the clock-driven maintenance trigger. A Space that
-                    // is read but never written to stays resident and never hits
-                    // a counting threshold, so this is the only thing that
-                    // metabolizes it.
-                    space.kick_scheduled_maintenance();
-                    space.kick_pending_formation();
+                    // Only Spaces an admitted caller opened may run background
+                    // model work; otherwise a refused request that loaded a
+                    // Space would still schedule Maintenance or Formation here.
+                    if space.recovery_started.load(Ordering::Acquire) {
+                        // ... and the clock-driven maintenance trigger. A Space that
+                        // is read but never written to stays resident and never hits
+                        // a counting threshold, so this is the only thing that
+                        // metabolizes it.
+                        space.kick_scheduled_maintenance();
+                        space.kick_pending_formation();
+                    }
                 }
             })
             .buffer_unordered(8)

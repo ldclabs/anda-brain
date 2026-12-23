@@ -862,9 +862,9 @@ pub async fn post_maintenance(
     let space = writable(&app, &space_id, &token, sharding).await?;
 
     if space.is_processing() {
-        return Err(AppError::bad_request(
+        return Err(AppError::service(crate::unavailable::Unavailable::Busy(
             "Formation or Maintenance is processing, cannot start maintenance. It will automatically start after some time when the current formation/maintenance is finished.",
-        ));
+        )));
     }
 
     let rt = space
@@ -3355,5 +3355,118 @@ mod tests {
         let content = doc_entry["content"].as_str().unwrap();
         assert!(content.contains("custom_key: 保留"));
         assert!(content.contains("x_anda_doc_id:"));
+    }
+
+    #[tokio::test]
+    async fn busy_maintenance_and_forget_return_conflict() {
+        use anda_core::{AgentOutput, BoxError, BoxPinFut, CompletionRequest};
+        use anda_engine::model::CompletionFeaturesDyn;
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+
+        #[derive(Debug)]
+        struct BlockingCompleter {
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+
+        impl CompletionFeaturesDyn for BlockingCompleter {
+            fn model_name(&self) -> String {
+                "blocking-handler-model".to_string()
+            }
+
+            fn completion(
+                &self,
+                _req: CompletionRequest,
+            ) -> BoxPinFut<Result<AgentOutput, BoxError>> {
+                let entered = self.entered.clone();
+                let release = self.release.clone();
+                Box::pin(async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    Ok(AgentOutput {
+                        content: "done".to_string(),
+                        ..Default::default()
+                    })
+                })
+            }
+        }
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let app = app_state_core(
+            "handler_busy_conflict",
+            models_with_completer(BlockingCompleter {
+                entered: entered.clone(),
+                release: release.clone(),
+            }),
+            vec![],
+            "test-version",
+            0,
+        );
+        let space_id = "handler_busy_conflict_space";
+        let space = create_loaded_space(&app, space_id).await;
+
+        let started = entered.notified();
+        let _ = ok_json(
+            post_maintenance(
+                State(app.clone()),
+                AppPath(space_id.to_string()),
+                accept_json(),
+                headers(&app),
+                json_bytes(&MaintenanceInput {
+                    scope: MaintenanceScope::Quick,
+                    ..Default::default()
+                }),
+            )
+            .await,
+        )
+        .await;
+        started.await;
+
+        let maintenance_busy = err_json(
+            post_maintenance(
+                State(app.clone()),
+                AppPath(space_id.to_string()),
+                accept_json(),
+                headers(&app),
+                json_bytes(&MaintenanceInput::default()),
+            )
+            .await,
+            StatusCode::CONFLICT,
+        )
+        .await;
+        assert!(
+            maintenance_busy["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("cannot start maintenance")
+        );
+
+        let forget_busy = err_json(
+            post_memory_forget(
+                State(app.clone()),
+                AppPath(space_id.to_string()),
+                accept_json(),
+                headers(&app),
+                json_bytes(&crate::types::MemoryForgetInput {
+                    entities: vec!["C-1".to_string()],
+                    dry_run: false,
+                }),
+            )
+            .await,
+            StatusCode::CONFLICT,
+        )
+        .await;
+        assert!(
+            forget_busy["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("maintenance cycle is running")
+        );
+
+        release.notify_one();
+        wait_until_idle(&space).await;
+        space.close().await.unwrap();
     }
 }

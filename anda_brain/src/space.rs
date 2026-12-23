@@ -1499,11 +1499,11 @@ impl Space {
         // conversations*; that is new information arriving, and conversation
         // scrubbing is tracked separately in the plan's deferred list.)
         if !input.dry_run && self.maintenance.is_processing() {
-            return Err(
+            return Err(crate::unavailable::Unavailable::Busy(
                 "a maintenance cycle is running and could re-materialize deleted memories; \
-                 retry forget when maintenance is idle"
-                    .into(),
-            );
+                 retry forget when maintenance is idle",
+            )
+            .into());
         }
         // Each entity costs an existence check plus a cascade enumeration;
         // an unbounded batch would hold the graph busy for minutes.

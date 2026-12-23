@@ -814,6 +814,10 @@ impl RunnerHistory {
         }
     }
 
+    fn sync_tools_stats(&self, output: &mut AgentOutput) {
+        output.tools_stats = self.tools_stats.clone();
+    }
+
     fn append(&mut self, conversation: &mut Conversation, output: &mut AgentOutput) {
         for (tool, stats) in &self.tools_stats {
             output

@@ -2726,6 +2726,13 @@ async fn only_an_admitted_caller_resumes_background_work() {
     let key = crate::testkit::signing_key(7);
     let app = test_app_state_with_signing_key("admitted_start", &key);
     let space = create_loaded_space(&app, "admitted_start").await;
+    // Mark memory as already formed so scheduled maintenance would be overdue
+    // if the background tick ignored whether the Space was ever admitted.
+    space
+        .conversations
+        .save_extension_from("brain_processed".to_string(), &1u64)
+        .await
+        .unwrap();
     let ask = |token: String| {
         let app = app.clone();
         async move {
@@ -2745,6 +2752,13 @@ async fn only_an_admitted_caller_resumes_background_work() {
     assert!(!ask(String::new()).await);
     assert!(!ask("STnot-a-token".to_string()).await);
     assert!(!space.recovery_started.load(Ordering::SeqCst));
+    // A periodic flush tick before eviction must not kick Maintenance or
+    // Formation for a Space that only refused requests touched.
+    app.flush_and_evict_once(unix_ms(), 60_000).await;
+    tokio::task::yield_now().await;
+    assert!(!space.recovery_started.load(Ordering::SeqCst));
+    assert!(!space.is_processing());
+    assert_eq!(space.maintenance.get_processed_at().start_at, 0);
 
     let token = crate::testkit::signed_token(&key, SELF_USER_ID, "admitted_start", "read");
     assert!(ask(token).await);

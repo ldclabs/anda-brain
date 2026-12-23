@@ -512,6 +512,7 @@ impl RecallAgent {
         log::warn!(target: "brain", "recall failed: {reason}");
 
         let mut output = last_output.unwrap_or_default();
+        output.usage = conversation.usage.clone();
         output.conversation = Some(conversation._id);
         #[cfg(feature = "autonomous")]
         if let Some(receipts) = &self.receipts
@@ -730,6 +731,9 @@ impl RecallAgent {
                         // Compaction is billed and consumes the same turn budget.
                         total_model_turns = total_model_turns.saturating_add(1);
                         accounted_runner_turns = runner.turns();
+                        if let Some(output) = &mut last_output {
+                            history.sync_tools_stats(output);
+                        }
                     }
                     Ok(Ok(false)) => {}
                     Ok(Err(err)) => break 'run Some(RecallFailure::Runner(err)),
