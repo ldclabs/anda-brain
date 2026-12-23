@@ -15,9 +15,9 @@ language over REST or MCP; they never write KIP.
 | [../CHANGELOG.md](../CHANGELOG.md) | Release notes and known limits |
 
 This checkout tracks KIP `70ba8f8` and `kip://profiles/cognitive-memory@2.0.0`
-(content digest `sha256:d9ac14b9…`). It uses AndaDB 0.14, KIP and Cognitive
-Nexus 0.16, `anda_core` 0.18, `anda_engine` 0.21 and `rmcp` 3.16. `Cargo.lock`
-records the resolved versions.
+(content digest `sha256:d9ac14b9…`). It uses AndaDB 0.15, KIP 0.16,
+Cognitive Nexus 0.17, `anda_core` 0.19, `anda_engine` 0.22 and `rmcp` 3.17.
+`Cargo.lock` records the resolved versions.
 
 For a known Concept, send `input: {"target_ref":"C-1","mode":"answer"}` with no query. The host reads incoming and outgoing claims in one bounded plan, with final belief and visible Evidence. It honors `scope`, `time`, and `after` without a planning model call.
 
@@ -695,6 +695,13 @@ treating an unopened Space as empty.
 Spaces activated under the KIP 2.1.0 draft are not migrated by the service. Use the
 standalone [`tools/migrate-draft-space`](../tools/migrate-draft-space/README.md).
 
+### Upgrading Spaces to AndaDB 0.15
+
+A build on AndaDB 0.15 opens Spaces written by older builds without a migration step,
+but older builds cannot open a Space once this one has written to it. Stop the old
+service and back up the storage first; rollback needs that backup. Text indexes are
+converted when a Space is opened, so its first open takes longer.
+
 ---
 
 ## Configuration
@@ -953,7 +960,7 @@ there is no process-global override.
 ## Known limits
 
 - **Full-scan ceiling.** Correction discovery and self-test sampling use full-scan KQL
-  that the engine caps at 65,536 solutions. Past that they fail loudly
+  that the engine caps at 100,000 elements. Past that they fail loudly
   (`correction_scan_error` in the settlement report and `memory_status`);
   predicate-sharded scans are not implemented.
 - **Memory Interface.** `memory_experience` and `memory_learning` are not advertised;

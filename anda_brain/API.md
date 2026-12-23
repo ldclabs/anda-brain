@@ -59,7 +59,7 @@ Requests carry `Authorization: Bearer <token>` with one of two credentials:
 
 | Credential | What it is | Where it comes from |
 | --- | --- | --- |
-| CWT | A Base64 COSE Sign1 token signed by an Ed25519 key listed in `ED25519_PUBKEYS`, with claims `sub` (principal), `aud` (the Space id, or `*`) and `scope` | Whoever holds a trusted signing key, e.g. `anda-cli cwt` |
+| CWT | A Base64 COSE Sign1 token signed by an Ed25519 key listed in `ED25519_PUBKEYS` (COSE algorithm `EdDSA` or `Ed25519`), with claims `sub` (principal), `aud` (the Space id, or `*`) and `scope` | Whoever holds a trusted signing key, e.g. `anda-cli cwt` |
 | Space token | An opaque `ST…` value with a `scope`, an optional `expires_at` and optional wiki ACL `labels` | `POST /v1/{space_id}/management/add_space_token`; the full value is returned only once |
 
 **Scopes** are `read`, `write` and `*` (`TokenScope`). `*` satisfies every
@@ -1715,11 +1715,26 @@ export interface Usage {
   requests: number;
 }
 
+/** How the calls to one tool went during a run. */
+export interface ToolStats {
+  calls: number;
+  /** Calls that returned an error to the model. */
+  errors: number;
+  /** Calls whose output reached the model incomplete. */
+  truncated: number;
+  /** Bytes of output text sent to the model. */
+  output_bytes: number;
+  elapsed_ms: number;
+  max_elapsed_ms: number;
+}
+
 export interface AgentOutput {
   content: string;
   conversation?: number;
   failed_reason?: string;
   usage?: Usage;
+  /** Statistics by tool name; omitted when no tool ran. */
+  tools_stats?: Record<string, ToolStats>;
   model?: string;
   [k: string]: unknown;
 }

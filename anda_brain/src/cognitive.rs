@@ -3,7 +3,7 @@
 //! No identity, evaluator, observer policy or external-tool capability comes
 //! from these arguments. Those remain trusted host configuration.
 use anda_cognitive_nexus::nexus::DEFAULT_SPACE;
-use anda_core::{BoxError, FunctionDefinition, Json, Resource, Tool, ToolOutput};
+use anda_core::{BoxError, FunctionDefinition, Json, Resource, Tool, ToolEffect, ToolOutput};
 use anda_engine::{context::BaseCtx, memory::MemoryManagement, unix_ms};
 use serde::Deserialize;
 use serde_json::json;
@@ -184,6 +184,12 @@ impl Tool<BaseCtx> for MemoryRuntimeTool {
     }
     fn definition(&self) -> FunctionDefinition {
         DEFINITION.clone()
+    }
+    fn effect(&self, args: &Json) -> ToolEffect {
+        match args["operation"].as_str() {
+            Some("syntax" | "status" | "content_digest") => ToolEffect::ReadOnly,
+            _ => ToolEffect::Mutating,
+        }
     }
     async fn call(
         &self,

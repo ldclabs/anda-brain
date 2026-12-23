@@ -260,7 +260,7 @@ LIMIT {window}"#
                 },
             )
             .await?;
-        self.db.flush_metadata(now_ms).await?;
+        self.db.flush_metadata().await?;
         Ok(Some(report))
     }
 

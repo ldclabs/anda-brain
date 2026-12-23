@@ -161,7 +161,7 @@ impl AppState {
         space
             .db
             .set_extension_from("shadow_report".to_string(), report.clone());
-        space.db.flush_metadata(unix_ms()).await.ok();
+        space.db.flush_metadata().await.ok();
         Ok(report)
     }
 

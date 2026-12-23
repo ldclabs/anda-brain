@@ -17,10 +17,8 @@ use anda_engine::{
     rfc3339_datetime_now, unix_ms,
 };
 use anda_kip::{KipError, KipErrorCode, Request, Response, execute_request};
+use ed25519_dalek::VerifyingKey;
 use ic_auth_types::ByteBufB64;
-use ic_cose_types::cose::{
-    SIGN1_TAG, cwt::cwt_from, ed25519::VerifyingKey, sign1::cose_sign1_from, skip_prefix,
-};
 #[cfg(feature = "learning")]
 use object_store::ObjectStoreExt;
 use object_store::{ObjectStore, memory::InMemory};
@@ -398,9 +396,7 @@ impl AppState {
         }
 
         let data = ByteBufB64::from_str(token)?;
-        let data = skip_prefix(&SIGN1_TAG, &data);
-        let cs1 = cose_sign1_from(data, &[], &[], &self.ed25519_pubkeys)?;
-        let claims = cwt_from(&cs1.payload.unwrap_or_default(), (now_ms / 1000) as i64)?;
+        let claims = crate::cwt::verify_cwt(&data, &self.ed25519_pubkeys, now_ms / 1000)?;
         let token = CWToken::from_claims(claims)?;
         if token.audience != audience
             && token.audience != "*"
@@ -713,7 +709,7 @@ impl Space {
         self.learning.clone()
     }
 
-    pub async fn update(&self, input: UpdateSpaceInput, now_ms: u64) -> Result<(), BoxError> {
+    pub async fn update(&self, input: UpdateSpaceInput) -> Result<(), BoxError> {
         // Validate up front: a bad policy must reject the request before any
         // other field of this update mutates in-memory extension state.
         if let Some(policy) = &input.memory_policy {
@@ -766,7 +762,7 @@ impl Space {
         // above may already be visible and will be persisted by the periodic
         // flush anyway; `update` is idempotent, so a retry converges.
         if changed {
-            self.db.flush_metadata(now_ms).await?;
+            self.db.flush_metadata().await?;
         }
         Ok(())
     }

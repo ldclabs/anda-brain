@@ -4,7 +4,9 @@
 //! wiki evidence — the whole point of the subsystem is answers that can
 //! name their source.
 
-use anda_core::{BoxError, FunctionDefinition, Resource, Tool, ToolOutput, ToolPresentation};
+use anda_core::{
+    BoxError, FunctionDefinition, Json, Resource, Tool, ToolEffect, ToolOutput, ToolPresentation,
+};
 use anda_engine::{
     context::{BaseCtx, DEFAULT_MAX_TOOL_OUTPUT_BYTES},
     unix_ms,
@@ -173,6 +175,10 @@ impl Tool<BaseCtx> for WikiSearchTool {
         }
     }
 
+    fn effect(&self, _args: &Json) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+
     async fn call(
         &self,
         _ctx: BaseCtx,
@@ -248,6 +254,10 @@ impl Tool<BaseCtx> for WikiReadTool {
         }
     }
 
+    fn effect(&self, _args: &Json) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+
     async fn call(
         &self,
         _ctx: BaseCtx,
@@ -313,6 +323,10 @@ impl Tool<BaseCtx> for WikiCommitTool {
             }),
             strict: Some(true),
         }
+    }
+
+    fn effect(&self, _args: &Json) -> ToolEffect {
+        ToolEffect::Mutating
     }
 
     async fn call(

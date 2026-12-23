@@ -649,16 +649,13 @@ async fn legacy_calls_remain_legacy_until_space_policy_enforces_non_expandable_c
     assert_eq!(legacy.content, "legacy answer");
     assert_eq!(requests.lock().len(), 1);
     space
-        .update(
-            UpdateSpaceInput {
-                memory_policy: Some(MemoryPolicy {
-                    recall_budget: Some(limits(1, 1)),
-                    ..Default::default()
-                }),
+        .update(UpdateSpaceInput {
+            memory_policy: Some(MemoryPolicy {
+                recall_budget: Some(limits(1, 1)),
                 ..Default::default()
-            },
-            unix_ms(),
-        )
+            }),
+            ..Default::default()
+        })
         .await
         .unwrap();
     let expanded = space
@@ -851,16 +848,13 @@ async fn effective_budget_is_persisted_and_success_updates_the_history_ring() {
     let (_app, space, _requests) = setup("p5_effective_budget", Behavior::Select).await;
     let enforced = limits(4096, 131_072);
     space
-        .update(
-            UpdateSpaceInput {
-                memory_policy: Some(MemoryPolicy {
-                    recall_budget: Some(enforced.clone()),
-                    ..Default::default()
-                }),
+        .update(UpdateSpaceInput {
+            memory_policy: Some(MemoryPolicy {
+                recall_budget: Some(enforced.clone()),
                 ..Default::default()
-            },
-            unix_ms(),
-        )
+            }),
+            ..Default::default()
+        })
         .await
         .unwrap();
 

@@ -1,6 +1,7 @@
 use anda_core::BoxError;
+use cose2::{Key as CoseKey, Label, iana};
+use ed25519_dalek::VerifyingKey;
 use ic_auth_types::ByteBufB64;
-use ic_cose_types::cose::{CoseKey, ed25519::VerifyingKey, get_cose_key_public};
 use std::str::FromStr;
 
 /// A Cognitive Memory Profile symbol: `profile!("Watch")` is
@@ -45,6 +46,7 @@ pub(crate) mod authz;
 pub(crate) mod cognitive;
 #[cfg(feature = "autonomous")]
 pub mod consequence;
+pub(crate) mod cwt;
 pub mod handler;
 pub(crate) mod kip;
 pub(crate) mod kip_reference;
@@ -97,16 +99,16 @@ pub fn parse_ed25519_pubkeys(input: &str) -> Result<Vec<VerifyingKey>, BoxError>
 fn parse_ed25519_pubkey(input: &str) -> Option<VerifyingKey> {
     let data = ByteBufB64::from_str(input).ok()?;
 
-    if data.len() == 32 {
-        let mut bytes = [0u8; 32];
-        bytes.copy_from_slice(&data);
-        return VerifyingKey::from_bytes(&bytes).ok();
+    if let Ok(bytes) = <&[u8; 32]>::try_from(data.as_slice()) {
+        return VerifyingKey::from_bytes(bytes).ok();
     }
 
     let cose_key = CoseKey::from_slice(data.as_slice()).ok()?;
-    let public_key = get_cose_key_public(cose_key).ok()?;
-    let bytes: [u8; 32] = public_key.try_into().ok()?;
-    VerifyingKey::from_bytes(&bytes).ok()
+    if cose_key.kty().ok()? != Some(Label::Int(iana::KeyTypeOKP)) {
+        return None;
+    }
+    let public_key = cose_key.get_bytes(iana::OKPKeyParameterX).ok()??;
+    VerifyingKey::from_bytes(public_key.try_into().ok()?).ok()
 }
 
 #[cfg(test)]

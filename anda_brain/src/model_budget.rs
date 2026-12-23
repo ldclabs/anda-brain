@@ -48,9 +48,10 @@ impl CompletionFeaturesDyn for LimitedCompletion {
         history: &mut Vec<Json>,
         keep_recent: usize,
         min_bytes: usize,
+        retain: &mut dyn FnMut(String) -> Option<String>,
     ) -> usize {
         self.inner
-            .prune_stale_tool_outputs(history, keep_recent, min_bytes)
+            .prune_stale_tool_outputs(history, keep_recent, min_bytes, retain)
     }
     fn supports_tool_additions(&self, effort: Option<ModelEffort>) -> bool {
         self.inner.supports_tool_additions(effort)
@@ -132,8 +133,10 @@ mod tests {
             history: &mut Vec<Json>,
             keep_recent: usize,
             min_bytes: usize,
+            retain: &mut dyn FnMut(String) -> Option<String>,
         ) -> usize {
-            history.push(serde_json::json!([keep_recent, min_bytes]));
+            let id = retain("folded".into());
+            history.push(serde_json::json!([keep_recent, min_bytes, id]));
             1
         }
         fn supports_tool_additions(&self, effort: Option<ModelEffort>) -> bool {
@@ -149,8 +152,12 @@ mod tests {
             &CancellationToken::new(),
         );
         let mut history = vec![];
-        assert_eq!(model.prune_stale_tool_outputs(&mut history, 3, 8192), 1);
-        assert_eq!(history, [serde_json::json!([3, 8192])]);
+        let mut retain = |text| (text == "folded").then(|| "out_1".to_string());
+        assert_eq!(
+            model.prune_stale_tool_outputs(&mut history, 3, 8192, &mut retain),
+            1
+        );
+        assert_eq!(history, [serde_json::json!([3, 8192, "out_1"])]);
         model.prune_inline_media(&mut history);
         assert!(history.is_empty());
         assert!(model.supports_tool_additions(Some(ModelEffort::Low)));

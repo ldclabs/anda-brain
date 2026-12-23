@@ -33,16 +33,18 @@ axum = { version = "0.8", features = [
   "tokio",
   "query",
 ], default-features = true }
-anda_core = "0.18"
-anda_engine = "0.21"
-anda_object_store = "0.14"
-anda_db = { version = "0.14", features = ["full"] }
-anda_db_tfs = { version = "0.14", features = ["full"] }
-anda_cognitive_nexus = "0.16"
+anda_core = "0.19"
+anda_engine = "0.22"
+anda_object_store = "0.15"
+anda_db = { version = "0.15", features = ["full"] }
+anda_db_tfs = { version = "0.15", features = ["full"] }
+anda_cognitive_nexus = "0.17"
 anda_kip = "0.16"
 cbor2 = "1"
 jiff = { version = "1", default-features = false }
 cose2 = "1"
+ed25519-dalek = "3"
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
 dotenv = "0.15"
 futures = "0.3"
 http = "1.6"
@@ -53,8 +55,7 @@ serde-saphyr = "3"
 sha3 = "0.12"
 sha2 = "0.11"
 unicode-normalization = "0.1"
-ic_cose_types = "0.12"
-ic_auth_types = "0.11"
+ic_auth_types = { version = "0.11.1", default-features = false }
 object_store = { version = "0.14" }
 tokio-util = "0.7"
 tokio = { version = "1", features = ["full"] }
@@ -69,7 +70,7 @@ tiktoken-rs = "0.12.1"
 # 0.1.49 made mimalloc v3 the default (the `v3` feature is gone; `v2` opts back).
 mimalloc = { version = "0.1.52" }
 rand = "0.10"
-rmcp = { version = "3.16", features = [
+rmcp = { version = "3.17", features = [
   "macros",
   "schemars",
   "server",

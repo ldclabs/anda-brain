@@ -1,7 +1,7 @@
 use anda_core::{BoxError, ModelEffort, Principal, Usage, model::Message};
 use anda_db::storage::StorageStats;
 use anda_engine::model::ModelConfig as EngineModelConfig;
-use ic_cose_types::cose::cwt::{ClaimsSet, get_scope};
+use cose2::{cwt::Claims, iana};
 #[cfg(feature = "mcp")]
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, de};
@@ -86,8 +86,9 @@ pub struct CWToken {
 }
 
 impl CWToken {
-    pub fn from_claims(claims: ClaimsSet) -> Result<Self, BoxError> {
-        let scope = TokenScope::from_str(&get_scope(&claims).unwrap_or_default())?;
+    pub fn from_claims(claims: Claims) -> Result<Self, BoxError> {
+        let scope = claims.extra.get_text(iana::CWTClaimScope).ok().flatten();
+        let scope = TokenScope::from_str(scope.unwrap_or_default())?;
         let user = claims
             .subject
             .ok_or("missing 'sub' claim")?

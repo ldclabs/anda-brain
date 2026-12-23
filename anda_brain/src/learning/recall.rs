@@ -1,7 +1,7 @@
 //! Model-facing read seam. No context, scores, authorization or standing writes
 //! are accepted through this tool; deployment bindings remain trusted host APIs.
 use super::{LearningRuntime, ProcedureStatus};
-use anda_core::{BoxError, FunctionDefinition, Resource, Tool, ToolOutput};
+use anda_core::{BoxError, FunctionDefinition, Json, Resource, Tool, ToolEffect, ToolOutput};
 use anda_engine::context::BaseCtx;
 use serde::Deserialize;
 use serde_json::json;
@@ -34,6 +34,9 @@ impl Tool<BaseCtx> for ProcedureStatusTool {
                 "skill_ref":{"type":"string","description":"Exact Skill Concept reference returned by memory recall, e.g. C-12. This is the Skill, not its revision."}
             },"required":["skill_ref"],"additionalProperties":false}
         })).expect("static procedure tool schema")
+    }
+    fn effect(&self, _args: &Json) -> ToolEffect {
+        ToolEffect::ReadOnly
     }
     async fn call(
         &self,

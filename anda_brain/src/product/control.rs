@@ -1,5 +1,5 @@
 //! Durable source suppression and write fences for product memory changes.
-use anda_core::{BoxError, FunctionDefinition, Resource, Tool, ToolOutput};
+use anda_core::{BoxError, FunctionDefinition, Json, Resource, Tool, ToolEffect, ToolOutput};
 use anda_db::database::AndaDB;
 use anda_engine::{
     context::BaseCtx,
@@ -200,6 +200,9 @@ impl Tool<BaseCtx> for ControlledNotes {
     }
     fn definition(&self) -> FunctionDefinition {
         self.inner.definition()
+    }
+    fn effect(&self, args: &Json) -> ToolEffect {
+        self.inner.effect(args)
     }
     async fn call(
         &self,

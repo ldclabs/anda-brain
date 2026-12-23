@@ -32,7 +32,7 @@
 //! place that could disagree with it.
 
 use anda_cognitive_nexus::CognitiveNexus;
-use anda_core::{BoxError, FunctionDefinition, Resource, Tool, ToolOutput};
+use anda_core::{BoxError, FunctionDefinition, Resource, Tool, ToolEffect, ToolOutput};
 use anda_engine::{context::BaseCtx, memory::MemoryManagement};
 use anda_kip::DefineKind;
 use serde::Deserialize;
@@ -721,6 +721,10 @@ impl Tool<BaseCtx> for DeclareSymbolsTool {
 
     fn definition(&self) -> FunctionDefinition {
         DECLARE_SYMBOLS_DEFINITION.clone()
+    }
+
+    fn effect(&self, _args: &Json) -> ToolEffect {
+        ToolEffect::Mutating
     }
 
     async fn call(

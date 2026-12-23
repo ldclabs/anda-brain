@@ -57,7 +57,7 @@ Cloudflare Worker 是另一套能力更少的实现，见[其 README](../anda-br
 
 | 凭据 | 是什么 | 来源 |
 | --- | --- | --- |
-| CWT | Base64 编码的 COSE Sign1 令牌，由 `ED25519_PUBKEYS` 中某个 Ed25519 密钥签名，声明 `sub`（主体）、`aud`（Space id 或 `*`）和 `scope` | 持有受信签名密钥的一方，例如 `anda-cli cwt` |
+| CWT | Base64 编码的 COSE Sign1 令牌，由 `ED25519_PUBKEYS` 中某个 Ed25519 密钥签名（COSE 算法 `EdDSA` 或 `Ed25519`），声明 `sub`（主体）、`aud`（Space id 或 `*`）和 `scope` | 持有受信签名密钥的一方，例如 `anda-cli cwt` |
 | Space token | 以 `ST` 开头的不透明值，带 `scope`、可选 `expires_at` 和可选的 Wiki ACL `labels` | `POST /v1/{space_id}/management/add_space_token`；完整值只返回一次 |
 
 **作用域**为 `read`、`write` 和 `*`（`TokenScope`）。`*` 满足任何要求；`read` 和 `write`
@@ -1617,11 +1617,26 @@ export interface Usage {
   requests: number;
 }
 
+/** 一次运行中某个工具的调用情况。 */
+export interface ToolStats {
+  calls: number;
+  /** 向模型返回错误的调用次数。 */
+  errors: number;
+  /** 输出未完整送达模型的调用次数。 */
+  truncated: number;
+  /** 发送给模型的输出文本字节数。 */
+  output_bytes: number;
+  elapsed_ms: number;
+  max_elapsed_ms: number;
+}
+
 export interface AgentOutput {
   content: string;
   conversation?: number;
   failed_reason?: string;
   usage?: Usage;
+  /** 按工具名统计；没有工具运行时省略。 */
+  tools_stats?: Record<string, ToolStats>;
   model?: string;
   [k: string]: unknown;
 }

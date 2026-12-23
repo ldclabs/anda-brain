@@ -32,8 +32,8 @@ write KIP directly.
 
 The service tracks KIP `70ba8f8` and `kip://profiles/cognitive-memory@2.0.0`
 (content digest `sha256:d9ac14b9…`; the draft rewrote 2.0.0 in place, so only the
-digest names a revision). It uses AndaDB 0.14, KIP and Cognitive Nexus 0.16,
-`anda_core` 0.18 and `anda_engine` 0.21 from crates.io. The engine's
+digest names a revision). It uses AndaDB 0.15, KIP 0.16, Cognitive Nexus 0.17,
+`anda_core` 0.19 and `anda_engine` 0.22 from crates.io. The engine's
 `tool_call` returns the tool output and `handoff` queues its own continuation
 prompt. The reference supplement is generated from the locked `anda_kip`.
 `scripts/sync-kip-reference.mjs` checks the source against `Cargo.lock`.
@@ -244,6 +244,9 @@ lean build compiling.
   route handlers.
 - Preserve compact persisted field aliases in `types.rs`; they are storage/API
   compatibility details.
+- Every agent tool declares its `Tool::effect`. The runner keeps `Mutating` calls
+  of one model turn in order and overlaps the rest, so a tool that says nothing
+  may run beside a write. `registered_tools_declare_their_effect` checks the engine's tools.
 - Never use `oneOf`, `anyOf` or `allOf` in a model-facing schema: agent tool
   definitions, MCP tool schemas, and structured-output schemas. Anthropic
   rejects them at the top level of a tool's `input_schema` and fails the whole
@@ -344,6 +347,9 @@ confidently repeat things nobody claimed:
   `save_extension*`, `flush_metadata`, `flush`, or `close` as appropriate.
 - On shutdown or eviction, close databases when possible so AndaDB flushes
   collections and metadata.
+- A Nexus commit and a conversation write are durable when they return, but neither
+  flushes. Every host must run `AppState::start_background_tasks`, whose periodic
+  flush keeps the next open of a Space short.
 
 ## API and Docs
 

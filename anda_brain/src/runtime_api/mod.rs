@@ -6,6 +6,7 @@ use anda_cognitive_nexus::{
 };
 use anda_core::{BoxError, Json};
 use serde::{Deserialize, Serialize};
+use sha2::Digest;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -356,7 +357,7 @@ pub(crate) fn key(scope: &RuntimeScope, kind: &str, id: &str) -> Result<String, 
     ))
 }
 pub fn credential_digest(token: &str) -> String {
-    let hash = ic_cose_types::cose::sha256(token.as_bytes());
+    let hash = sha2::Sha256::digest(token.as_bytes());
     format!(
         "sha256:{}",
         hash.iter().map(|b| format!("{b:02x}")).collect::<String>()

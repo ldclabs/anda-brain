@@ -528,7 +528,7 @@ impl Space {
             .set_extension_from("memory_settlement_at".to_string(), now_ms);
         self.db
             .set_extension_from("memory_settlement".to_string(), report.clone());
-        self.db.flush_metadata(now_ms).await.ok();
+        self.db.flush_metadata().await.ok();
         Ok(report)
     }
 

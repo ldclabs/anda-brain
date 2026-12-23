@@ -232,7 +232,7 @@ impl Experiment {
                 .db
                 .save_extension_from(MemoryPolicy::EXTENSION_KEY.into(), &policy)
                 .await?;
-            space.db.flush_metadata(unix_ms()).await?;
+            space.db.flush_metadata().await?;
         }
         Ok(run)
     }

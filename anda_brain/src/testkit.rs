@@ -11,8 +11,8 @@ use anda_engine::{
     unix_ms,
 };
 use cose2::{CoseMap, Label, Sign1Message, Value, cwt::Claims, iana};
+use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use ic_auth_types::ByteBufB64;
-use ic_cose_types::cose::ed25519::{SigningKey, VerifyingKey, ed25519_sign};
 use object_store::memory::InMemory;
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -143,11 +143,7 @@ pub(crate) fn signed_token_for(
         .prepare_signature(Some(Label::Int(iana::AlgorithmEdDSA)), None, None)
         .unwrap();
     sign1
-        .set_signature(
-            ed25519_sign(signing_key.as_bytes(), &tbs_data)
-                .to_bytes()
-                .to_vec(),
-        )
+        .set_signature(signing_key.sign(&tbs_data).to_bytes())
         .unwrap();
     ByteBufB64(sign1.to_vec().unwrap()).to_string()
 }

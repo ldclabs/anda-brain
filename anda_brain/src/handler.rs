@@ -1187,10 +1187,7 @@ pub async fn update_space(
     let (space, input): (_, UpdateSpaceInput) =
         cwt_write_prelude(&app, &space_id, &token, sharding, &ct, &body, now_ms).await?;
 
-    space
-        .update(input, now_ms)
-        .await
-        .map_err(AppError::bad_request)?;
+    space.update(input).await.map_err(AppError::bad_request)?;
     Ok(ct.response(RpcResponse::success(true)))
 }
 
@@ -1360,7 +1357,7 @@ mod tests {
         http::{HeaderMap, StatusCode, header},
         response::{IntoResponse, Response},
     };
-    use ic_cose_types::cose::ed25519::{SigningKey, VerifyingKey};
+    use ed25519_dalek::{SigningKey, VerifyingKey};
     use serde::Serialize;
     use serde_json::{Value, json};
 
@@ -2300,13 +2297,10 @@ mod tests {
         let space_id = "handler_runtime_space";
         let space = create_loaded_space(&app, space_id).await;
         space
-            .update(
-                UpdateSpaceInput {
-                    public: Some(true),
-                    ..Default::default()
-                },
-                unix_ms(),
-            )
+            .update(UpdateSpaceInput {
+                public: Some(true),
+                ..Default::default()
+            })
             .await
             .unwrap();
 
@@ -2561,13 +2555,10 @@ mod tests {
 
         // Public space: read endpoints open up; write/management must not.
         space
-            .update(
-                UpdateSpaceInput {
-                    public: Some(true),
-                    ..Default::default()
-                },
-                unix_ms(),
-            )
+            .update(UpdateSpaceInput {
+                public: Some(true),
+                ..Default::default()
+            })
             .await
             .unwrap();
         ok_json(
@@ -2831,13 +2822,10 @@ mod tests {
         // tool output verbatim, and flipping `public` cannot be allowed to
         // hand that history to the world.
         space
-            .update(
-                UpdateSpaceInput {
-                    public: Some(true),
-                    ..Default::default()
-                },
-                unix_ms(),
-            )
+            .update(UpdateSpaceInput {
+                public: Some(true),
+                ..Default::default()
+            })
             .await
             .unwrap();
         let _ = err_json(

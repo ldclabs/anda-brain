@@ -1,6 +1,7 @@
 use anda_core::{
     Agent, AgentContext, AgentOutput, BoxError, CompletionRequest, Document, FunctionDefinition,
-    Json, Message, ModelEffort, Resource, StateFeatures, Tool, ToolOutput, estimate_tokens,
+    Json, Message, ModelEffort, Resource, StateFeatures, Tool, ToolEffect, ToolOutput,
+    estimate_tokens,
 };
 use anda_db::collection::Collection;
 use anda_engine::{
@@ -175,6 +176,10 @@ impl Tool<BaseCtx> for TimedMemoryReadonly {
         // the tool the model is shown and the envelope the engine executes stay
         // in step across protocol revisions.
         READONLY_FUNCTION_DEFINITION.clone()
+    }
+
+    fn effect(&self, _args: &Json) -> ToolEffect {
+        ToolEffect::ReadOnly
     }
 
     async fn call(
@@ -1290,6 +1295,8 @@ mod tests {
 
         let failed_reason = output.failed_reason.as_deref().unwrap_or_default();
         assert!(failed_reason.contains("recall exceeded model turn limit of 7"));
+        // Turns 1, 3 and 5 called the tool; a compaction followed each.
+        assert_eq!(output.tools_stats["execute_kip_readonly"].calls, 3);
 
         let stored = space
             .get_conversation(Some("recall".to_string()), output.conversation.unwrap())
@@ -1320,16 +1327,13 @@ mod tests {
         let space = create_loaded_space(&app, "recall_policy_turn_limit").await;
 
         space
-            .update(
-                UpdateSpaceInput {
-                    memory_policy: Some(MemoryPolicy {
-                        recall_max_rounds: 3,
-                        ..Default::default()
-                    }),
+            .update(UpdateSpaceInput {
+                memory_policy: Some(MemoryPolicy {
+                    recall_max_rounds: 3,
                     ..Default::default()
-                },
-                anda_engine::unix_ms(),
-            )
+                }),
+                ..Default::default()
+            })
             .await
             .unwrap();
 
@@ -1400,16 +1404,13 @@ mod tests {
             );
             let space = create_loaded_space(&app, "product_recall_failure").await;
             space
-                .update(
-                    crate::types::UpdateSpaceInput {
-                        memory_policy: Some(crate::types::MemoryPolicy {
-                            recall_max_rounds: 2,
-                            ..Default::default()
-                        }),
+                .update(crate::types::UpdateSpaceInput {
+                    memory_policy: Some(crate::types::MemoryPolicy {
+                        recall_max_rounds: 2,
                         ..Default::default()
-                    },
-                    anda_engine::unix_ms(),
-                )
+                    }),
+                    ..Default::default()
+                })
                 .await
                 .unwrap();
             if timed_out {

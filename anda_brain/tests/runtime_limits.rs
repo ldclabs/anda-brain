@@ -167,16 +167,13 @@ async fn compaction_consumes_the_last_recall_round() {
     let app = app(calls.clone(), false);
     let space = space(&app, "review_turns").await;
     space
-        .update(
-            UpdateSpaceInput {
-                memory_policy: Some(MemoryPolicy {
-                    recall_max_rounds: 2,
-                    ..Default::default()
-                }),
+        .update(UpdateSpaceInput {
+            memory_policy: Some(MemoryPolicy {
+                recall_max_rounds: 2,
                 ..Default::default()
-            },
-            unix_ms(),
-        )
+            }),
+            ..Default::default()
+        })
         .await
         .unwrap();
     let output = space

@@ -1885,8 +1885,8 @@ mod tests {
     use crate::testkit::{app_state_core, models_with_completer, signed_token, signing_key};
     use anda_core::{AgentOutput, BoxPinFut, CompletionRequest};
     use anda_engine::model::{CompletionFeaturesDyn, reqwest};
+    use ed25519_dalek::VerifyingKey;
     use http::{HeaderMap, header};
-    use ic_cose_types::cose::ed25519::VerifyingKey;
 
     #[cfg(feature = "autonomous")]
     #[tokio::test]
@@ -2357,13 +2357,10 @@ mod tests {
         .unwrap();
         let space = app.load_space(space_id, false).await.unwrap();
         space
-            .update(
-                UpdateSpaceInput {
-                    public: Some(true),
-                    ..Default::default()
-                },
-                unix_ms(),
-            )
+            .update(UpdateSpaceInput {
+                public: Some(true),
+                ..Default::default()
+            })
             .await
             .unwrap();
         space

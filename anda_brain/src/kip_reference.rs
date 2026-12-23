@@ -1,6 +1,6 @@
 //! Offline, read-only protocol documentation. All bytes are compiled in; a
 //! document ID is a registry key, never a path or URL to open.
-use anda_core::{BoxError, FunctionDefinition, Json, Resource, Tool, ToolOutput};
+use anda_core::{BoxError, FunctionDefinition, Json, Resource, Tool, ToolEffect, ToolOutput};
 use anda_engine::context::BaseCtx;
 use serde::Deserialize;
 use serde_json::json;
@@ -311,6 +311,9 @@ impl Tool<BaseCtx> for KipReferenceTool {
     }
     fn definition(&self) -> FunctionDefinition {
         DEFINITION.clone()
+    }
+    fn effect(&self, _args: &Json) -> ToolEffect {
+        ToolEffect::ReadOnly
     }
     async fn call(
         &self,

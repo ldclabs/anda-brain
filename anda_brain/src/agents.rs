@@ -6,7 +6,7 @@ mod recall;
 
 use anda_core::{
     AgentOutput, BoxError, ContentPart, Document, FunctionDefinition, Json, Message, Principal,
-    Resource, Tool, ToolGroupInfo, ToolOutput, ToolPresentation, Usage,
+    Resource, Tool, ToolEffect, ToolGroupInfo, ToolOutput, ToolPresentation, ToolStats, Usage,
 };
 use anda_db::{query::Fv, schema::DocumentId};
 use anda_engine::{
@@ -19,7 +19,7 @@ use anda_kip::Response;
 use parking_lot::RwLock;
 use serde::Deserialize;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::Arc,
 };
 
@@ -299,6 +299,21 @@ impl Tool<BaseCtx> for GuardedMemory {
 
     fn definition(&self) -> FunctionDefinition {
         self.memory.definition()
+    }
+
+    /// Writes keep the order the model asked for, so a `DEFINE` lands before
+    /// the write that uses its symbol; reads of one turn still overlap.
+    fn effect(&self, args: &Json) -> ToolEffect {
+        let reads_only = KipArgs::deserialize(args)
+            .ok()
+            .and_then(|args| args.into_request().ok())
+            .and_then(|request| request.parse_operations().ok())
+            .is_some_and(|commands| !commands.iter().any(anda_kip::Command::is_mutation));
+        if reads_only {
+            ToolEffect::ReadOnly
+        } else {
+            ToolEffect::Mutating
+        }
     }
 
     async fn call(
@@ -764,10 +779,20 @@ fn queued_runner_tokens(runner: &CompletionRunner) -> u64 {
 struct RunnerHistory {
     started: bool,
     appended: usize,
+    /// Tool call statistics of the segments before the last handoff, whose
+    /// successor counts from zero.
+    tools_stats: HashMap<String, ToolStats>,
 }
 
 impl RunnerHistory {
     fn append(&mut self, conversation: &mut Conversation, output: &mut AgentOutput) {
+        for (tool, stats) in &self.tools_stats {
+            output
+                .tools_stats
+                .entry(tool.clone())
+                .or_default()
+                .accumulate(stats);
+        }
         if output.chat_history.is_empty() {
             return;
         }
@@ -862,6 +887,7 @@ impl RunnerHistory {
                 self.started = true;
                 self.append(conversation, &mut output);
                 self.appended = 0;
+                self.tools_stats = std::mem::take(&mut output.tools_stats);
                 compacted.accumulate(&output.usage);
                 compacted.accumulate_tools_usage(&output.tools_usage);
                 // handoff() already resumes a task it interrupted (a tool round

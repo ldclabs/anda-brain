@@ -29,10 +29,10 @@ default = []
 # Optional autonomous governance runtime: persistent Watch/wake scheduling,
 # semantic Watch evaluation, four-way action gate, authenticated runtime API,
 # off-graph Recall receipts and independent consequence/utility/trust loops.
-autonomous = []
+autonomous = ["dep:aes-gcm", "dep:sha2"]
 # Trusted trial/settlement/review runtime and read-only Recall applicability.
 # Explicit host bindings are required; compilation installs no production scheduler.
-learning = ["autonomous"]
+learning = ["autonomous", "dep:sha3"]
 # Isolated host-only experiment controls; no HTTP clock override or learning enablement.
 experiments = ["dep:sha2", "anda_cognitive_nexus/simulation"]
 # Structured wiki: documents, versions, ACL-scoped reads, OKF import/export,
@@ -58,7 +58,9 @@ cbor2 = { workspace = true }
 jiff = { workspace = true }
 dotenv = { workspace = true }
 ic_auth_types = { workspace = true }
-ic_cose_types = { workspace = true }
+cose2 = { workspace = true }
+ed25519-dalek = { workspace = true }
+aes-gcm = { workspace = true, optional = true }
 futures = { workspace = true }
 parking_lot = { workspace = true }
 tokio-util = { workspace = true, features = ["rt"] }
@@ -83,5 +85,4 @@ unicode-normalization = { workspace = true, optional = true }
 
 [dev-dependencies]
 sha2 = { workspace = true }
-cose2 = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

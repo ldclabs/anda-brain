@@ -21,6 +21,7 @@ use anda_kip::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha3::Digest;
 
 use super::{
     PairedTrialPlan, invalid, is_digest, paired_rule_artifact, register_paired_rule,
@@ -923,7 +924,7 @@ fn trial_replay(input: &OpenTrialInput) -> Result<Json, KipError> {
 }
 
 fn native_digest(value: &Json) -> String {
-    let bytes = ic_cose_types::cose::sha3_256(anda_kip::canonical_json(value).as_bytes());
+    let bytes = sha3::Sha3_256::digest(anda_kip::canonical_json(value).as_bytes());
     format!(
         "sha3-256:{}",
         bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()

@@ -57,8 +57,10 @@ learning、attention 和 AndaDB。
 ## 宿主接入
 
 HTTP 服务和 MCP stdio 已接入后台生命周期。嵌入式宿主需运行
-`AppState::start_background_tasks` 并在停机时取消、等待它结束。自定义策略在共享宿主、
-加载 Space 前用 `with_attention_policy` 安装。实验/影子宿主不会因此自动运行。
+`AppState::start_background_tasks` 并在停机时取消、等待它结束：它还会每五分钟 flush
+已加载的 Space，并在停机时关闭它们。记忆写入不依赖 flush 即已持久化，但从不 flush 的
+Space 打开会越来越慢。自定义策略在共享宿主、加载 Space 前用 `with_attention_policy`
+安装。实验/影子宿主不会因此自动运行。
 
 | 可信 Rust API | 用途 |
 | --- | --- |

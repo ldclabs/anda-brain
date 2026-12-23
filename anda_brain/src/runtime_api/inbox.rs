@@ -1,4 +1,8 @@
 use super::*;
+use aes_gcm::{
+    Aes256Gcm, KeyInit,
+    aead::{Aead, Payload},
+};
 use anda_cognitive_nexus::{
     attention::{WakeRecord, WakeResume, WakeState},
     nexus::DEFAULT_SPACE,
@@ -231,13 +235,15 @@ impl MemoryRuntime {
     fn encode_cursor(&self, caller: &RuntimeCaller, cursor: &Cursor) -> RuntimeResult<String> {
         let nonce = rand::random::<[u8; 12]>();
         let bytes = serde_json::to_vec(cursor).map_err(|e| RuntimeError::Storage(e.into()))?;
-        let encrypted = ic_cose_types::cose::aes::aes256_gcm_encrypt(
-            &self.cursor_key,
-            &nonce,
-            &self.aad(caller)?,
-            &bytes,
-        )
-        .map_err(|_| RuntimeError::Unavailable("cursor encryption unavailable".into()))?;
+        let encrypted = Aes256Gcm::new(&self.cursor_key.into())
+            .encrypt(
+                &nonce.into(),
+                Payload {
+                    msg: &bytes,
+                    aad: &self.aad(caller)?,
+                },
+            )
+            .map_err(|_| RuntimeError::Unavailable("cursor encryption unavailable".into()))?;
         let mut token = nonce.to_vec();
         token.extend(encrypted);
         Ok(ByteBufB64::from(token).to_string())
@@ -252,13 +258,15 @@ impl MemoryRuntime {
             return Err(bad());
         }
         let nonce = <[u8; 12]>::try_from(&bytes[..12]).map_err(|_| bad())?;
-        let plaintext = ic_cose_types::cose::aes::aes256_gcm_decrypt(
-            &self.cursor_key,
-            &nonce,
-            &self.aad(caller)?,
-            &bytes[12..],
-        )
-        .map_err(|_| bad())?;
+        let plaintext = Aes256Gcm::new(&self.cursor_key.into())
+            .decrypt(
+                &nonce.into(),
+                Payload {
+                    msg: &bytes[12..],
+                    aad: &self.aad(caller)?,
+                },
+            )
+            .map_err(|_| bad())?;
         let cursor: Cursor = serde_json::from_slice(&plaintext).map_err(|_| bad())?;
         if cursor.expires_ms <= anda_engine::unix_ms() || cursor.pending.len() > 50 {
             return Err(bad());

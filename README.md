@@ -474,10 +474,12 @@ Tests use local storage and never call a model provider. See
 - **KIP versions.** KIP 1.x Spaces upgrade automatically on first open (back up
   first; the upgrade is one-way). Spaces activated under the 2.1.0 draft are not
   migrated automatically; use [`tools/migrate-draft-space`](./tools/migrate-draft-space/README.md).
+- **Storage format.** Builds on AndaDB 0.15 open older Spaces, but older builds cannot
+  open a Space after it. Back up before upgrading the service.
 - **One writer per Space.** Several locks are in-process; never point two instances
   at the same Space's storage.
 - **Scale ceiling.** Correction discovery and self-test sampling use full scans that
-  the engine caps at 65,536 solutions; past that they report an error instead of
+  the engine caps at 100,000 elements; past that they report an error instead of
   completing.
 - **No learned-improvement claims.** Skill candidates stay unproven unless a trusted,
   independently observed trial pipeline is configured. Learning, utility and trust

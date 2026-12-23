@@ -4,6 +4,47 @@ All notable changes to the Anda Brain project.
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **Back up Spaces before upgrading.** The service now uses `anda_db` 0.15 and
+  `anda_cognitive_nexus` 0.17. They open Spaces written by older releases without a
+  migration step, but older releases cannot open a Space after this one has written to
+  it. Text indexes are converted when a Space is opened, so its first open takes longer.
+- **Rust hosts must run `AppState::start_background_tasks`.** Nexus commits and
+  conversation writes are durable when they return but no longer flush the database.
+  The periodic flush in these tasks keeps the next open short. The HTTP service and
+  the stdio MCP server already run them.
+- `Space::update` no longer takes a timestamp, which nothing used any more.
+- `ED25519_PUBKEYS` accepts COSE keys of type OKP only. The X coordinate of an EC2 key
+  used to be read as an Ed25519 key.
+
+### Changed
+
+- `ic_cose_types` is no longer a dependency. CWT verification, the attention cursor's
+  AES-256-GCM encryption and the digests use `cose2`, `ed25519-dalek`, `aes-gcm`, `sha2`
+  and `sha3` directly, with the same formats and checks. `parse_ed25519_pubkeys` and
+  `AppState::new` keep using the `VerifyingKey` of `ed25519-dalek` 3.
+- CWTs may name the COSE algorithm `Ed25519` (-19, RFC 9864) as well as `EdDSA` (-8).
+- Every agent tool declares whether a call changes state. Writes that a model asks for
+  in one turn now run in that order, so a `DEFINE` lands before the write that uses its
+  symbol. Reads, including read-only `execute_kip` calls, still overlap.
+- Raw KIP responses name the Space and Schema Environment version they ran against in
+  the top-level `context`, and a syntax error says where the command went wrong and what
+  was expected there.
+- Recall responses carry `tools_stats`: calls, errors, shortened results, output bytes
+  and time per tool, counted across context compaction.
+
+### Fixed
+
+- The inbox action gate reads one Proposition as its anchor. It sorted all of them
+  first, so it failed in a Space with more than 100,000.
+
+### Dependencies
+
+- The Rust service uses `anda_core` 0.19, `anda_engine` 0.22, `anda_kip` 0.16.3 and
+  `rmcp` 3.17. The KIP reference bundle names `anda_kip` 0.16.3; its documents are
+  unchanged.
+
 ## [0.14.1] — 2026-12-18
 
 The Rust service, Go CLI and integration skill share version 0.14.1. The

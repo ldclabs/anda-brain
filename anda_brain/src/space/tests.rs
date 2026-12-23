@@ -15,7 +15,8 @@ use crate::{
     },
 };
 use anda_core::{
-    AgentOutput, BoxError, BoxPinFut, CompletionRequest, Message, Principal, Resource, Tool, Usage,
+    AgentContext, AgentOutput, BoxError, BoxPinFut, CompletionRequest, Message, Principal,
+    Resource, Tool, ToolCall, Usage,
 };
 use anda_db::collection::CollectionConfig;
 use anda_engine::{
@@ -24,7 +25,7 @@ use anda_engine::{
     model::{CompletionFeaturesDyn, Model, Models},
     unix_ms,
 };
-use ic_cose_types::cose::ed25519::{SigningKey, VerifyingKey};
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use object_store::{ObjectStoreExt, memory::InMemory};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -176,13 +177,10 @@ async fn copy_space_objects_forks_space_into_isolated_store() {
     let app = test_app_state("fork_src");
     let space = create_loaded_space(&app, "fork_space").await;
     space
-        .update(
-            UpdateSpaceInput {
-                name: Some("before fork".to_string()),
-                ..Default::default()
-            },
-            unix_ms(),
-        )
+        .update(UpdateSpaceInput {
+            name: Some("before fork".to_string()),
+            ..Default::default()
+        })
         .await
         .unwrap();
     space.db.close().await.unwrap();
@@ -218,13 +216,10 @@ async fn copy_space_objects_forks_space_into_isolated_store() {
     let fork_state = app.fork_with_store(fork_store);
     let fork = fork_state.load_space("fork_space", true).await.unwrap();
     assert_eq!(fork.get_info().name.as_deref(), Some("before fork"));
-    fork.update(
-        UpdateSpaceInput {
-            name: Some("after fork".to_string()),
-            ..Default::default()
-        },
-        unix_ms(),
-    )
+    fork.update(UpdateSpaceInput {
+        name: Some("after fork".to_string()),
+        ..Default::default()
+    })
     .await
     .unwrap();
     fork.db.close().await.unwrap();
@@ -640,15 +635,12 @@ async fn space_metadata_tier_byok_and_tokens_roundtrip() {
     assert_eq!(space.get_tier().tier, 3);
 
     space
-        .update(
-            UpdateSpaceInput {
-                name: Some("Research Brain".to_string()),
-                description: Some("memory space".to_string()),
-                public: Some(true),
-                ..Default::default()
-            },
-            1000,
-        )
+        .update(UpdateSpaceInput {
+            name: Some("Research Brain".to_string()),
+            description: Some("memory space".to_string()),
+            public: Some(true),
+            ..Default::default()
+        })
         .await
         .unwrap();
     assert!(space.is_public());
@@ -746,12 +738,9 @@ async fn space_metadata_tier_byok_and_tokens_roundtrip() {
     assert!(space.get_byok().is_some());
 
     space
-        .update(
-            UpdateSpaceInput {
-                ..Default::default()
-            },
-            3000,
-        )
+        .update(UpdateSpaceInput {
+            ..Default::default()
+        })
         .await
         .unwrap();
     assert!(space.get_byok().is_some());
@@ -914,13 +903,10 @@ async fn memory_policy_round_trips_and_rejects_invalid_values() {
         ..Default::default()
     };
     space
-        .update(
-            UpdateSpaceInput {
-                memory_policy: Some(policy.clone()),
-                ..Default::default()
-            },
-            1000,
-        )
+        .update(UpdateSpaceInput {
+            memory_policy: Some(policy.clone()),
+            ..Default::default()
+        })
         .await
         .unwrap();
     assert_eq!(space.memory_policy(), policy);
@@ -931,13 +917,10 @@ async fn memory_policy_round_trips_and_rejects_invalid_values() {
         ..Default::default()
     };
     let err = space
-        .update(
-            UpdateSpaceInput {
-                memory_policy: Some(invalid),
-                ..Default::default()
-            },
-            1001,
-        )
+        .update(UpdateSpaceInput {
+            memory_policy: Some(invalid),
+            ..Default::default()
+        })
         .await
         .unwrap_err();
     assert!(err.to_string().contains("memory_strength_decay_factor"));
@@ -950,13 +933,10 @@ async fn memory_policy_round_trips_and_rejects_invalid_values() {
         ..Default::default()
     };
     let err = space
-        .update(
-            UpdateSpaceInput {
-                memory_policy: Some(bomb),
-                ..Default::default()
-            },
-            1002,
-        )
+        .update(UpdateSpaceInput {
+            memory_policy: Some(bomb),
+            ..Default::default()
+        })
         .await
         .unwrap_err();
     assert!(err.to_string().contains("self_test_queries_per_cycle"));
@@ -968,16 +948,13 @@ async fn maintenance_fills_parameters_from_memory_policy() {
     let app = test_app_state_with_slow_model("maintenance_policy_params");
     let space = create_loaded_space(&app, "maintenance_policy_params").await;
     space
-        .update(
-            UpdateSpaceInput {
-                memory_policy: Some(MemoryPolicy {
-                    unconsolidated_max_backlog: 42,
-                    ..Default::default()
-                }),
+        .update(UpdateSpaceInput {
+            memory_policy: Some(MemoryPolicy {
+                unconsolidated_max_backlog: 42,
                 ..Default::default()
-            },
-            1000,
-        )
+            }),
+            ..Default::default()
+        })
         .await
         .unwrap();
 
@@ -3745,13 +3722,10 @@ async fn wiki_digest_extracts_supersedes_and_verifies() {
     let err = space.run_wiki_digest(SELF_USER_ID).await.unwrap_err();
     assert!(err.to_string().contains("disabled"));
     space
-        .update(
-            crate::types::UpdateSpaceInput {
-                wiki_digest: Some(true),
-                ..Default::default()
-            },
-            unix_ms(),
-        )
+        .update(crate::types::UpdateSpaceInput {
+            wiki_digest: Some(true),
+            ..Default::default()
+        })
         .await
         .unwrap();
     assert!(space.wiki_digest_enabled());
@@ -3994,4 +3968,140 @@ async fn self_test_retests_after_horizon_and_preserves_counts_after_reopen() {
         assert_eq!(usage.recall_count, 0);
     }
     reopened.close().await.unwrap();
+}
+
+/// The runner serializes only the calls whose tool says it writes, so a tool
+/// that says nothing would let two writes of one turn land in either order.
+#[tokio::test]
+async fn registered_tools_declare_their_effect() {
+    use anda_core::ToolEffect;
+    use serde_json::json;
+    let app = test_app_state("tool_effects");
+    let space = create_loaded_space(&app, "tool_effects").await;
+    let ctx = space
+        .ctx_for_test(SELF_USER_ID, crate::agents::FormationAgent::NAME)
+        .unwrap();
+
+    let tools = ctx.tool_definitions(None);
+    assert!(tools.iter().any(|tool| tool.name == "execute_kip"));
+    for tool in tools {
+        assert_ne!(
+            ctx.tool_effect(&tool.name, &json!({})),
+            ToolEffect::Undeclared,
+            "{}",
+            tool.name
+        );
+    }
+
+    let read = r#"FIND(?c) WHERE { ?c CONCEPT {} } LIMIT 1"#;
+    let define = r#"DEFINE CONCEPT TYPE "Instrument" {description: "A musical instrument."}"#;
+    for (name, args, effect) in [
+        (
+            "execute_kip",
+            json!({"command": read}),
+            ToolEffect::ReadOnly,
+        ),
+        (
+            "execute_kip",
+            json!({"command": define}),
+            ToolEffect::Mutating,
+        ),
+        (
+            "execute_kip",
+            json!({"operations": [{"command": read}, {"command": define}]}),
+            ToolEffect::Mutating,
+        ),
+        (
+            "execute_kip",
+            json!({"command": "FIND"}),
+            ToolEffect::Mutating,
+        ),
+        (
+            "execute_kip_readonly",
+            json!({"command": read}),
+            ToolEffect::ReadOnly,
+        ),
+        (
+            "memory_runtime",
+            json!({"operation": "status"}),
+            ToolEffect::ReadOnly,
+        ),
+        (
+            "memory_runtime",
+            json!({"operation": "arm_watch"}),
+            ToolEffect::Mutating,
+        ),
+        ("note", json!({"op": "list"}), ToolEffect::ReadOnly),
+        ("note", json!({"op": "upsert"}), ToolEffect::Mutating),
+    ] {
+        assert_eq!(ctx.tool_effect(name, &args), effect, "{name} {args}");
+    }
+}
+
+/// One turn that drafts a type and uses it, then a plain answer.
+#[derive(Debug)]
+struct DefineThenUseCompleter;
+
+impl CompletionFeaturesDyn for DefineThenUseCompleter {
+    fn model_name(&self) -> String {
+        "define-then-use-test-model".into()
+    }
+
+    fn completion(&self, req: CompletionRequest) -> BoxPinFut<Result<AgentOutput, BoxError>> {
+        Box::pin(async move {
+            if req.role.as_deref() == Some("tool") {
+                return Ok(AgentOutput {
+                    content: "done".into(),
+                    ..Default::default()
+                });
+            }
+            let commands = [
+                r#"DEFINE CONCEPT TYPE "Instrument" {description: "A musical instrument."}"#,
+                r#"CREATE CONCEPT ?c {TYPE "Instrument" NAME "Cello"}"#,
+            ];
+            Ok(AgentOutput {
+                tool_calls: commands
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, command)| ToolCall {
+                        name: "execute_kip".into(),
+                        args: serde_json::json!({"command": command}),
+                        call_id: Some(format!("call_{index}")),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_drafted_type_is_usable_by_the_next_call_of_the_same_turn() {
+    let app = test_app_state_with_models(
+        "define_then_use",
+        crate::testkit::models_with_completer(DefineThenUseCompleter),
+    );
+    let space = create_loaded_space(&app, "define_then_use").await;
+    let ctx = space
+        .ctx_for_test(SELF_USER_ID, crate::agents::FormationAgent::NAME)
+        .unwrap();
+    let mut runner = ctx.clone().completion_iter(
+        CompletionRequest {
+            prompt: "Remember the cello.".into(),
+            tools: ctx.tool_definitions(Some(&["execute_kip".to_string()])),
+            ..Default::default()
+        },
+        vec![],
+    );
+    // Hold the draft back: a write that did not wait for it would run now and
+    // name a type that does not exist yet.
+    let gate = space.product_control.vocabulary_gate.lock().await;
+    let (output, ()) = tokio::join!(runner.finalize(None), async {
+        sleep(Duration::from_millis(100)).await;
+        drop(gate);
+    });
+    let output = output.unwrap();
+    let stats = &output.tools_stats["execute_kip"];
+    assert_eq!((stats.calls, stats.errors), (2, 0));
 }

@@ -267,7 +267,9 @@ impl ActionPolicy for InboxPolicy {
             return Ok(context.clone());
         }
         // An actual stored Proposition supplies a native coordinate, not truth.
-        // An empty graph stays blocked until a real coordinate exists.
+        // An empty graph stays blocked until a real coordinate exists. The
+        // engine answers with its first row, so any graph size costs one read;
+        // an ORDER BY would solve every Proposition first.
         let session = self.nexus.session(
             Controller(self.config.controller_principal.clone())
                 .authenticate(&RuntimeScope {
@@ -278,9 +280,7 @@ impl ActionPolicy for InboxPolicy {
         );
         let response = crate::kip::execute_readonly_request(
             &session,
-            &crate::kip::request(
-                "FIND(?p.id) WHERE {?p (?subject,?predicate,?object)} ORDER BY ?p.id LIMIT 1",
-            ),
+            &crate::kip::request("FIND(?p.id) WHERE {?p (?subject,?predicate,?object)} LIMIT 1"),
         )
         .await;
         let anchor = crate::kip::ok_result(&response)

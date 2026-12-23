@@ -80,7 +80,10 @@ closing learning, attention and AndaDB.
 ## Host integration
 
 The HTTP service and MCP stdio server already call `AppState::start_background_tasks`.
-Embedded hosts must run that lifecycle with a cancellation token. Configure
+Embedded hosts must run that lifecycle with a cancellation token: it also flushes
+loaded Spaces every five minutes and closes them on shutdown. Memory writes are
+durable without a flush, but a Space that is never flushed opens more and more
+slowly. Configure
 `AppState::with_attention_policy(AttentionPolicy)` before cloning the host or opening
 a Space. Defaults enable scheduling; isolated experiment/shadow hosts remain off.
 

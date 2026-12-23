@@ -404,8 +404,10 @@ async fn failed_eviction_retains_owner_until_close_retry_succeeds() {
     entry.last_access_ms.store(0, Ordering::Relaxed);
     let owner = Arc::downgrade(&space);
     drop(space);
+    // The database metadata carries the marker. A close also writes bookkeeping
+    // whose failure AndaDB only logs, so an arbitrary PUT would not do.
     store.fail_next.store(true, Ordering::SeqCst);
-    store.arm("eviction_failure/");
+    store.arm("eviction_failure/db_meta.cbor");
     assert!(
         !app.try_evict_idle_space("eviction_failure", &entry, unix_ms(), 1)
             .await
