@@ -23,7 +23,8 @@ All notable changes to the Anda Brain project.
   (`--reuse-port`).
 - **`GET /management/space_byok` masks `api_key`.** Clients that read the key back need
   their own copy. Sending the masked key in a `PATCH` keeps the stored one unless
-  `family` or `api_base` changes.
+  `family` or `api_base` changes. A mask that no longer matches returns `400` and
+  leaves the stored key intact.
 - **Some errors have a new HTTP status.** Work that a Space runs one at a time answers
   `409` while it is taken, a closing Space `503`, and a storage failure `500` without its
   detail. Most of them were `400`.
@@ -41,12 +42,13 @@ All notable changes to the Anda Brain project.
 - Raw KIP responses name the Space and Schema Environment version they ran against in
   the top-level `context`, and a syntax error says where the command went wrong and what
   was expected there.
-- Recall responses carry `tools_stats`: calls, errors, shortened results, output bytes
-  and time per tool, counted across context compaction.
+- Recall responses carry `tools_stats` with calls, errors, shortened results, output bytes
+  and time per tool, including calls completed before a timeout or context compaction.
 - Memory Interface briefings read the live indexes instead of rebuilding the current
   state from the version log, which grew with everything the Space ever recorded. A
   briefing without `time.as_of_seq` now reports the Space as the Recall pass left it, so
-  a change made during the pass is included.
+  a change made during the pass is included. When the sequence advances, verified
+  items replace the model's summary even for reads that only returned a field.
 - The Primer, notes, history and time travel in a leading message. The system prompt of
   an agent is the same in every call, so a provider can cache it.
 - Recall usage is counted in memory and written by the periodic flush and on close. A
@@ -59,9 +61,15 @@ All notable changes to the Anda Brain project.
 ### Fixed
 
 - A request with a refused credential no longer resumes a Space's queued model work.
+  Reads check the endpoint's label and anonymous access rules first. Runtime
+  requests also wait for subject mapping and any required observer check.
+- Formation restarts blocked by an active pass and ingests blocked by a pending
+  memory change return HTTP `409`.
+- The self-test sees pending Recall counts exactly once during a ledger flush.
 - `forget` clears Maintenance transcripts and Formation passes that named an erased
   element, not only its own source's and Recall's, and drops the context agents carry
-  over in memory. It answers `partial` while a running pass still names one.
+  over in memory. It answers `partial` if a running pass may still save a transcript
+  or a usage-ledger deletion fails.
 - The self-test reports a memory that search buries under others as not found. A full
   result page used to fail the whole self-test, so in a large Space the same memories
   were asked about in every cycle and no result was recorded.

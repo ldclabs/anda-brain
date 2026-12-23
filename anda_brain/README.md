@@ -300,6 +300,9 @@ Mutations take an `idempotency_key` scoped to `(caller, Space, operation)` and r
 an immutable receipt whose progress moves `recorded` → `available` (with a
 disposition of `formed`, `evidence_only`, `skipped` or `erased`) or `failed`. A
 recall's `after` list waits for the caller's receipts until `budget.deadline_ms`.
+If the Space changes during live Recall, the host uses verified items to rebuild
+the summary. A semantic forget reports `partial` when an active pass may still
+save a copy or the host cannot verify deletion from the usage ledger.
 Staged sources, keys, receipts, retained bases and plans belong to the caller and
 survive restart. `memory_experience`, `memory_learning` and `durable_brain_runtime`
 are not advertised; requiring them fails with `UnsupportedCapability`.
@@ -783,7 +786,8 @@ compiled defaults. Explicit maintenance `parameters` override it for one cycle.
 
 `PATCH /v1/{space_id}/management/space_byok` gives a Space its own model
 configuration; `GET` returns it to a management CWT with `api_key` masked. Sending the
-masked key back keeps the stored one, as long as `family` and `api_base` stay the same.
+current mask back keeps the stored key, as long as `family` and `api_base` stay the same.
+If the mask has changed since the last read, refresh the configuration before retrying.
 
 ---
 

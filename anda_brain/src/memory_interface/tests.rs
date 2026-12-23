@@ -997,8 +997,57 @@ async fn feedback_keeps_its_origin_and_grades_nothing() {
 }
 
 #[tokio::test]
-async fn forget_completes_only_after_every_surface_and_blocks_re_ingestion() {
-    let f = fixture("mi_forget").await;
+async fn forget_does_not_certify_a_recall_before_its_tool_output_is_saved() {
+    let f = fixture("mi_forget_running").await;
+    let (_, claim) = observed_preference(&f).await;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    f.script.read(&format!(
+        "FIND(?a) WHERE {{ ?a ASSERTION {{id: \"{claim}\"}} }} LIMIT 1"
+    ));
+    f.script.push(Step::Barrier {
+        entered: entered.clone(),
+        release: release.clone(),
+    });
+    f.script.done();
+    let space = f.space.clone();
+    let recall = tokio::spawn(async move {
+        space
+            .query(
+                SELF_USER_ID,
+                crate::payload::StringOr::String("Which theme?".into()),
+            )
+            .await
+    });
+    entered.notified().await;
+    let response = f
+        .space
+        .memory_request(
+            NS,
+            true,
+            request(
+                "forget",
+                Some("forget:running"),
+                None,
+                json!({"target_ref": claim, "mode": "semantic"}),
+            ),
+        )
+        .await;
+    release.notify_one();
+    // Product deletion fences delivery, but the pass still saves its transcript.
+    assert!(recall.await.unwrap().is_err());
+    let stored = f
+        .space
+        .get_conversation(Some("recall".into()), 1)
+        .await
+        .unwrap();
+    assert!(json!(stored.messages).to_string().contains(&claim));
+    assert_eq!(response.status, Status::Partial, "{response:?}");
+    assert_eq!(response.result.unwrap()["status"], "partial");
+    f.space.close().await.unwrap();
+}
+
+async fn observed_preference(f: &Fixture) -> (String, String) {
     f.script.write(&prefers(
         "dark",
         "ColorScheme",
@@ -1032,6 +1081,13 @@ async fn forget_completes_only_after_every_surface_and_blocks_re_ingestion() {
         .as_str()
         .unwrap()
         .to_string();
+    (source, claim)
+}
+
+#[tokio::test]
+async fn forget_completes_only_after_every_surface_and_blocks_re_ingestion() {
+    let f = fixture("mi_forget").await;
+    let (source, claim) = observed_preference(&f).await;
 
     // Three later passes read the claim: a Formation of another source, a
     // maintenance cycle and a recall. Each keeps the row in its transcript.
@@ -2053,6 +2109,15 @@ async fn oversized_recall_keeps_the_typed_read_for_citations_and_usage() {
 
 #[tokio::test]
 async fn recall_and_expansion_keep_the_snapshot_while_memory_changes() {
+    check_live_snapshot("?c").await;
+}
+
+#[tokio::test]
+async fn live_recall_replaces_a_stale_summary_even_for_a_scalar_read() {
+    check_live_snapshot("?c.attributes.summary").await;
+}
+
+async fn check_live_snapshot(projection: &str) {
     let f = fixture("mi_snapshot").await;
     let nexus = f.space.memory.nexus();
     let created = anda_kip::execute_request(nexus.as_ref(), &crate::kip::request(
@@ -2065,7 +2130,7 @@ async fn recall_and_expansion_keep_the_snapshot_while_memory_changes() {
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     f.script.read(&format!(
-        "FIND(?c) WHERE {{ ?c CONCEPT {{id: \"{id}\"}} }} LIMIT 1"
+        "FIND({projection}) WHERE {{ ?c CONCEPT {{id: \"{id}\"}} }} LIMIT 1"
     ));
     f.script.push(Step::Barrier {
         entered: entered.clone(),

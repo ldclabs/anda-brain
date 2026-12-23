@@ -30,7 +30,7 @@ use crate::wiki::{
 };
 use crate::{
     agents::SELF_USER_ID,
-    authz::{self, AuthzError, AuthzMode, Caller},
+    authz::{self, AuthzError, AuthzMode, Caller, ReadTarget},
     payload::{StringOr, extract_bearer_token, extract_shard_id},
     space::{AppState, Space},
     types::{
@@ -611,7 +611,7 @@ impl AndaBrainMcpServer {
         access: &McpAccess,
     ) -> Result<(Arc<Space>, Caller), ErrorData> {
         let mode = if scope == TokenScope::Read {
-            AuthzMode::PublicRead
+            AuthzMode::PublicRead(ReadTarget::Scoped)
         } else {
             AuthzMode::Credentialed
         };
@@ -728,6 +728,7 @@ impl AndaBrainMcpServer {
         let caller = runtime
             .map_credential(&credential)
             .map_err(runtime_error_data)?;
+        space.resume_background_work();
         Ok((runtime, caller))
     }
     #[cfg(feature = "autonomous")]
@@ -780,6 +781,7 @@ impl AndaBrainMcpServer {
         } else {
             crate::runtime_api::RuntimeStatus::unconfigured()
         };
+        space.resume_background_work();
         structured_result(status)
     }
 
@@ -813,14 +815,13 @@ impl AndaBrainMcpServer {
         input: RecallMemoryInput,
     ) -> Result<CallToolResult, ErrorData> {
         let input = RecallInput::from(input);
-        let (space, caller) = self
-            .load_authorized_space_with_token(TokenScope::Read, access)
+        let (space, _) = self
+            .load_authorized_space_with_mode(
+                TokenScope::Read,
+                AuthzMode::PublicRead(ReadTarget::Recall),
+                access,
+            )
             .await?;
-        if let Some(reason) = caller.recall_forbidden() {
-            // Same guard as HTTP /recall, surfaced through the shared authz
-            // error mapping.
-            return Err(authz_error_data(AuthzError::Forbidden(reason)));
-        }
         // Same budget as HTTP /recall's 429 cap: without it, anonymous
         // callers on public spaces could run up to the global HTTP cap of
         // concurrent multi-turn LLM recalls through this tool.
@@ -841,15 +842,17 @@ impl AndaBrainMcpServer {
         let incoming: crate::memory_interface::IncomingRequest =
             serde_json::from_value(input.request).map_err(invalid_params)?;
         let recall = incoming.request.operation == Operation::Recall;
-        let scope = if recall {
-            TokenScope::Read
+        let (space, caller) = if recall {
+            self.load_authorized_space_with_mode(
+                TokenScope::Read,
+                AuthzMode::PublicRead(ReadTarget::Recall),
+                access,
+            )
+            .await?
         } else {
-            TokenScope::Write
+            self.load_authorized_space_with_token(TokenScope::Write, access)
+                .await?
         };
-        let (space, caller) = self.load_authorized_space_with_token(scope, access).await?;
-        if recall && let Some(reason) = caller.recall_forbidden() {
-            return Err(authz_error_data(AuthzError::Forbidden(reason)));
-        }
         let request = match incoming.resolve() {
             Ok(request) => request,
             Err(response) => return structured_result(response),
@@ -954,15 +957,14 @@ impl AndaBrainMcpServer {
         access: &McpAccess,
         input: ListConversationsInput,
     ) -> Result<CallToolResult, ErrorData> {
-        let (space, caller) = self
-            .load_authorized_space_with_token(TokenScope::Read, access)
+        let target = ReadTarget::conversation(input.collection.as_deref());
+        let (space, _) = self
+            .load_authorized_space_with_mode(
+                TokenScope::Read,
+                AuthzMode::PublicRead(target),
+                access,
+            )
             .await?;
-        // Same guard as the HTTP channel: label-restricted tokens are denied
-        // outright, and anonymous public readers cannot touch recall
-        // conversations (private-era runs may embed labeled wiki output).
-        if let Some(reason) = caller.conversation_read_forbidden(input.collection.as_deref()) {
-            return Err(authz_error_data(AuthzError::Forbidden(reason)));
-        }
         let (conversations, next_cursor) = space
             .list_conversations(input.collection, input.cursor, input.limit)
             .await
@@ -978,13 +980,14 @@ impl AndaBrainMcpServer {
         access: &McpAccess,
         input: GetConversationInput,
     ) -> Result<CallToolResult, ErrorData> {
-        let (space, caller) = self
-            .load_authorized_space_with_token(TokenScope::Read, access)
+        let target = ReadTarget::conversation(input.collection.as_deref());
+        let (space, _) = self
+            .load_authorized_space_with_mode(
+                TokenScope::Read,
+                AuthzMode::PublicRead(target),
+                access,
+            )
             .await?;
-        // Same guard as list_conversations_for / the HTTP channel.
-        if let Some(reason) = caller.conversation_read_forbidden(input.collection.as_deref()) {
-            return Err(authz_error_data(AuthzError::Forbidden(reason)));
-        }
         let conversation = space
             .get_conversation(input.collection, input.conversation_id)
             .await

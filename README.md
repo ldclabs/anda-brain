@@ -167,7 +167,8 @@ those belong to explicit, authorized paths.
 - **REST API** with JSON, CBOR or Markdown request/response bodies.
 - **KIP Memory Interface** (`memory_basic`): one endpoint, five intents — `observe`,
   `recall`, `revise`, `feedback`, `forget` — over staged sources, with idempotent
-  receipts, `after` barriers and scoped recall briefings.
+  receipts, `after` barriers and scoped recall briefings. If memory changes during
+  live Recall, the host rebuilds the summary from verified items.
 - **MCP server** over Streamable HTTP (`/mcp/{space_id}`) and stdio, with the same
   tools for memory, attention and wiki.
 - **[SKILL.md](./skills/anda-brain/SKILL.md)** for agent frameworks, also served by
@@ -192,7 +193,8 @@ those belong to explicit, authorized paths.
 - Multi-Space isolation, Ed25519-signed CWT authentication, per-Space tokens
   (`read` / `write` / `*`, optional wiki label restrictions), managers and tiers.
 - Storage on the local filesystem, AWS S3, or in memory for development.
-- Per-Space `MemoryPolicy` and per-Space BYOK model configuration.
+- Per-Space `MemoryPolicy` and BYOK model configuration. A BYOK update with a
+  stale key mask leaves the current key intact and returns HTTP `400`.
 - Request shedding, a process-wide model concurrency cap, background flushing and
   idle-Space eviction, graceful shutdown.
 - Automatic upgrade of Spaces written by KIP 1.x builds.

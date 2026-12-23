@@ -12,7 +12,7 @@
 //! arguments, and only a handful of their pairings are ones this service
 //! means. Spelling both out per call site made that pairing a convention
 //! every new endpoint had to know rather than a name it could pick, so HTTP
-//! handlers call one of [`read_public`], [`read_lenient`], [`credentialed`]
+//! handlers call one of [`ReadTarget::admit`], [`read_lenient`], [`credentialed`]
 //! or [`cwt_only`] instead — or the [`ensure_sharding`]/[`check_cwt`]/
 //! [`load_space`] pieces where a body parse sits between the historical steps
 //! and error precedence must be preserved. The MCP channel reaches
@@ -45,7 +45,7 @@ pub enum AuthzMode {
     /// there so a labeled token keeps its granted labels instead of
     /// silently widening to the anonymous view; only absent/invalid
     /// credentials fall back to anonymous.
-    PublicRead,
+    PublicRead(ReadTarget),
     /// Read endpoints that never consume the caller's identity (info,
     /// status, probe, read-only KIP): token verification is skipped
     /// entirely on public spaces, preserving their historical semantics —
@@ -57,6 +57,71 @@ pub enum AuthzMode {
     /// Management endpoints: only a CWT is accepted; space tokens are
     /// rejected outright.
     CwtOnly,
+}
+
+/// Public reads have different label and anonymous access rules. Check
+/// these before resuming model work, just like the token scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadTarget {
+    #[cfg(any(feature = "wiki", feature = "mcp"))]
+    Scoped,
+    Recall,
+    Conversation {
+        recall: bool,
+    },
+    #[cfg(feature = "wiki")]
+    WikiEvents,
+}
+
+impl ReadTarget {
+    pub fn conversation(collection: Option<&str>) -> Self {
+        Self::Conversation {
+            recall: collection == Some("recall"),
+        }
+    }
+
+    /// Checks the credential and the endpoint-specific rule together.
+    pub async fn admit(
+        self,
+        app: &AppState,
+        space_id: &str,
+        token: &str,
+        sharding: u32,
+        now_ms: u64,
+    ) -> Result<(Arc<Space>, Caller), AuthzError> {
+        authorize(
+            app,
+            space_id,
+            token,
+            Some(sharding),
+            TokenScope::Read,
+            AuthzMode::PublicRead(self),
+            now_ms,
+        )
+        .await
+    }
+
+    fn check(self, caller: &Caller) -> Result<(), AuthzError> {
+        let restricted = caller.st.as_ref().is_some_and(|st| st.labels.is_some());
+        let anonymous = caller.cwt.is_none() && caller.st.is_none();
+        // Recall tools, runner transcripts and the audit log span all labels.
+        // A public Space can still hold Recall transcripts from its private era.
+        let reason = match self {
+            Self::Recall if restricted => "recall requires an unrestricted token",
+            Self::Conversation { .. } if restricted => {
+                "conversations require an unrestricted token"
+            }
+            Self::Conversation { recall: true } if anonymous => {
+                "recall conversations require a credential; anonymous public access is denied"
+            }
+            #[cfg(feature = "wiki")]
+            Self::WikiEvents if restricted || anonymous => {
+                "audit events require an unrestricted token"
+            }
+            _ => return Ok(()),
+        };
+        Err(AuthzError::Forbidden(reason))
+    }
 }
 
 /// The verified caller: at most one of a CWT or a space token (the CWT wins
@@ -126,7 +191,8 @@ pub(crate) async fn runtime_credentials(
             digest: crate::runtime_api::credential_digest(token),
         }
     };
-    space.resume_background_work();
+    // The runtime must still map this credential and check observer access
+    // before an HTTP or MCP caller can resume background work.
     Ok((space, credential))
 }
 
@@ -160,28 +226,6 @@ impl Caller {
     /// Space) rather than a delegated Space token.
     pub fn is_owner(&self) -> bool {
         self.cwt.is_some()
-    }
-
-    /// True when the caller is label-restricted; see [`label_restricted`].
-    pub fn label_restricted(&self) -> bool {
-        label_restricted(self.st.as_ref())
-    }
-
-    /// Agentic-recall guard: RecallAgent's wiki tools span all labels, so a
-    /// label-restricted token cannot use recall (mirrors the /wiki/events
-    /// guard). Single source for HTTP `/recall{,_structured}` and the MCP
-    /// recall tool, so the denial reason cannot drift between channels.
-    pub fn recall_forbidden(&self) -> Option<&'static str> {
-        if self.label_restricted() {
-            Some("recall requires an unrestricted token")
-        } else {
-            None
-        }
-    }
-
-    /// Conversation-read guard; see [`conversation_read_forbidden`].
-    pub fn conversation_read_forbidden(&self, collection: Option<&str>) -> Option<&'static str> {
-        conversation_read_forbidden(&self.cwt, self.st.as_ref(), collection)
     }
 }
 
@@ -313,27 +357,6 @@ async fn open_space(app: &AppState, space_id: &str) -> Result<Arc<Space>, AuthzE
         })
 }
 
-/// Admits a caller to a read endpoint whose result depends on who is asking
-/// — wiki reads, conversations, agentic recall. See [`AuthzMode::PublicRead`].
-pub async fn read_public(
-    app: &AppState,
-    space_id: &str,
-    token: &str,
-    sharding: u32,
-    now_ms: u64,
-) -> Result<(Arc<Space>, Caller), AuthzError> {
-    authorize(
-        app,
-        space_id,
-        token,
-        Some(sharding),
-        TokenScope::Read,
-        AuthzMode::PublicRead,
-        now_ms,
-    )
-    .await
-}
-
 /// Admits a caller to a read endpoint that never consumes their identity —
 /// info, status, probe, read-only KIP. See [`AuthzMode::PublicReadLenient`].
 ///
@@ -443,7 +466,7 @@ pub async fn authorize(
                 .verify_space_token(token.to_string(), scope, now_ms)
                 .map_err(|_| AuthzError::Unauthorized(scope))?,
         ),
-        AuthzMode::PublicRead => {
+        AuthzMode::PublicRead(_) => {
             // A supplied token is verified even on public spaces so its ACL
             // restriction is honored rather than silently widened; only
             // absent/invalid credentials fall back to the anonymous view.
@@ -466,8 +489,12 @@ pub async fn authorize(
         }
     };
 
+    let caller = Caller { cwt, st };
+    if let AuthzMode::PublicRead(target) = mode {
+        target.check(&caller)?;
+    }
     space.resume_background_work();
-    Ok((space, Caller { cwt, st }))
+    Ok((space, caller))
 }
 
 /// Resolves the audit actor: the authenticated CWT user, else a stable
@@ -484,39 +511,6 @@ fn caller_identity(t: &Option<CWToken>, st: Option<&SpaceToken>) -> String {
         Some(_) => "st:unnamed".to_string(),
         None => "anonymous".to_string(),
     }
-}
-
-/// True when the space token is label-restricted (a read-only wiki viewer,
-/// PRD §8.2). Such tokens must not reach surfaces that span all labels:
-/// agentic recall (its wiki tools run unrestricted), the audit event log,
-/// and stored conversations — recall conversations persist the full runner
-/// history, including wiki tool output from behind any label. Shared by the
-/// HTTP and MCP channels so the guards cannot drift apart.
-fn label_restricted(st: Option<&SpaceToken>) -> bool {
-    st.is_some_and(|st| st.labels.is_some())
-}
-
-/// Conversation-read guard shared by HTTP and MCP (so the channels cannot
-/// drift apart). Label-restricted tokens are denied for every collection:
-/// stored conversations persist the full runner history, which would bypass
-/// the token's wiki ACL. Recall conversations additionally deny the
-/// anonymous public fallback: recall runs on a then-private space embed
-/// labeled wiki tool output verbatim, and flipping the space public later
-/// must not hand that history to the world.
-fn conversation_read_forbidden(
-    t: &Option<CWToken>,
-    st: Option<&SpaceToken>,
-    collection: Option<&str>,
-) -> Option<&'static str> {
-    if label_restricted(st) {
-        return Some("conversations require an unrestricted token");
-    }
-    if collection == Some("recall") && t.is_none() && st.is_none() {
-        return Some(
-            "recall conversations require a credential; anonymous public access is denied",
-        );
-    }
-    None
 }
 
 /// Read scope resolution (PRD §8.2): CWT holders and label-less space

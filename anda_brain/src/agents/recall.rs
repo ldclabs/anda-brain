@@ -258,6 +258,8 @@ pub struct RecallAgent {
     pub conversations_collection: Arc<Collection>,
     memory: Arc<MemoryManagement>,
     hook: Arc<dyn BrainHook>,
+    /// Recall passes can still persist tool replies that forget cannot see yet.
+    active: tokio_util::task::TaskTracker,
     history: Arc<RwLock<VecDeque<Document>>>,
     max_input_tokens: usize,
     policy: MemoryPolicyReader,
@@ -295,6 +297,7 @@ impl RecallAgent {
             conversations_collection,
             memory,
             hook,
+            active: Default::default(),
             history: Arc::new(RwLock::new(VecDeque::new())),
             max_input_tokens,
             policy,
@@ -356,6 +359,10 @@ impl RecallAgent {
 
     pub(crate) fn clear_history(&self) {
         self.history.write().clear();
+    }
+
+    pub(crate) fn is_processing(&self) -> bool {
+        !self.active.is_empty()
     }
 
     pub async fn init(&self) -> Result<(), BoxError> {
@@ -593,6 +600,7 @@ impl Agent<AgentCtx> for RecallAgent {
                 .set_state(crate::product::control::ProcessingEpoch(control.epoch()));
         }
         let base = ctx.base.clone();
+        let _pass = self.active.token();
         let output = self.run_inner(ctx, prompt).await?;
         // Failed outputs can also contain prior reads in their diagnostic or
         // partial answer. Check every returned output after all async work.
@@ -731,9 +739,6 @@ impl RecallAgent {
                         // Compaction is billed and consumes the same turn budget.
                         total_model_turns = total_model_turns.saturating_add(1);
                         accounted_runner_turns = runner.turns();
-                        if let Some(output) = &mut last_output {
-                            history.sync_tools_stats(output);
-                        }
                     }
                     Ok(Ok(false)) => {}
                     Ok(Err(err)) => break 'run Some(RecallFailure::Runner(err)),
@@ -812,6 +817,13 @@ impl RecallAgent {
         // to avoid undercounting token accounting.
         if let Some(failure) = failure {
             conversation.usage = runner.total_usage().clone();
+            // A tool can finish before the following model call times out,
+            // including during handoff. The last model output predates it.
+            if let Some(output) = &mut last_output {
+                output.tools_stats.clone_from(runner.tools_stats());
+                history.add_previous_tools_stats(output);
+                output.tools_usage.clone_from(runner.tools_usage());
+            }
             return match failure {
                 RecallFailure::TurnLimit => {
                     let reason = format!("recall exceeded model turn limit of {max_model_turns}");
@@ -1392,6 +1404,30 @@ mod tests {
                 })
             })
         }
+    }
+
+    #[tokio::test]
+    async fn recall_timeout_counts_the_tool_before_the_stalled_model_call() {
+        let app = test_app_state_with_completer(
+            "recall_timeout_stats",
+            PausedToolLoop {
+                calls: Arc::new(AtomicU64::new(0)),
+                waiting: Default::default(),
+                resume: Default::default(),
+            },
+        );
+        let space = create_loaded_space(&app, "recall_timeout_stats").await;
+        tokio::time::pause();
+        let output = space
+            .query(
+                SELF_USER_ID,
+                crate::payload::StringOr::String("Read past memory".into()),
+            )
+            .await
+            .unwrap();
+        assert!(output.failed_reason.unwrap().contains("timed out"));
+        assert_eq!(output.tools_stats["kip_reference"].calls, 1);
+        space.close().await.unwrap();
     }
 
     #[tokio::test]

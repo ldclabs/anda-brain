@@ -48,11 +48,9 @@ pub async fn post_memory(
             AppError::bad_request("expected a Memory Interface request object".to_string())
         })?;
     let (space, caller) = if incoming.request.operation == Operation::Recall {
-        let (space, caller) = read_public(&app, &space_id, &token, sharding, unix_ms()).await?;
-        if let Some(reason) = caller.recall_forbidden() {
-            return Err(AuthzError::Forbidden(reason).into());
-        }
-        (space, caller)
+        ReadTarget::Recall
+            .admit(&app, &space_id, &token, sharding, unix_ms())
+            .await?
     } else {
         credentialed(
             &app,

@@ -279,6 +279,25 @@ fn outcome(runtime: &MemoryRuntime, item: &AttentionItem, event: &str) -> Outcom
 }
 
 #[tokio::test]
+async fn refused_runtime_callers_leave_background_work_stopped() {
+    let name = "runtime_admission";
+    let (app, space, _) = fixture(name, None).await;
+    for (method, path, subject) in [
+        ("GET", "attention", 13),
+        ("GET", "runtime/status", 13),
+        ("POST", "outcomes", 10),
+    ] {
+        let (status, _) = http(&app, name, method, path, &token(name, subject), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(!space.recovery_started.load(Ordering::SeqCst), "{path}");
+    }
+    let (status, _) = http(&app, name, "GET", "runtime/status", ST, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(space.recovery_started.load(Ordering::SeqCst));
+    space.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn r4_http_delivers_and_records_independent_outcome_without_learning() {
     let name = "r4_pipeline";
     let (app, space, _) = fixture(name, None).await;

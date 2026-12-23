@@ -207,9 +207,10 @@ Formation 按 Space 队列顺序处理，前驱失败的后继直接失败，绝
   会话记录、使用账本行与探测缓存。已交付过被擦除元素的召回依据列在 `external_exports` 中。
 
 结果为 `ForgetResult`（`status`、`plan_ref`、`summary`、`coverage_ref`）。只有在 Nexus 依据实际
-存储校验了计划、且每个宿主表面都已核实之后，才报告 `completed`（disposition 为 `erased`）；
-法律保留为 `blocked`；无法枚举来源、或被仍在运行的一轮处理提到过的目标为 `partial`。计划可在 `GET …/memory/plans/{plan_ref}`
-读取。来源目标还覆盖处理轨迹证明由它新建的 Event、Insight、Experience 和 Commitment；
+存储校验计划、宿主核实所有副本后，才报告 `completed`（disposition 为 `erased`）。
+法律保留返回 `blocked`。来源信息不完整、使用账本删除失败或运行中的会话仍可能写入记录时，
+返回 `partial`。这包括尚未保存的工具回复。计划可在 `GET …/memory/plans/{plan_ref}` 读取。
+来源目标还覆盖处理轨迹证明由它新建的 Event、Insight、Experience 和 Commitment。
 共享人物及选项概念保留。所有权轨迹缺失或处理未完成时报告 partial。
 `POST /memory/forget` 仍是不带计划的技术性元素清除端点。
 
@@ -267,8 +268,9 @@ export interface MemoryResponse {
 MCP 以 `anda_brain_memory`（`{request}`）、`anda_brain_stage_memory_source` 与
 `anda_brain_memory_receipt` 暴露同一绑定。
 
-Rust 简报的宿主读取与保留元素固定在同一个快照：Recall 这一轮结束时的 Space，或请求指定的
-`time.as_of_seq`。此后的索引变化会使检索覆盖标为不完整。
+Rust 简报的宿主读取与保留元素使用请求指定的 `time.as_of_seq`，未指定时使用 Recall 结束时的
+Space 序号。如果实时召回期间序号发生变化，宿主会用核实后的条目重新生成摘要并返回警告。
+此后的索引变化会使检索覆盖标为不完整。
 摘要检查包含 Evidence 读取与已失效的抽取，但不会把来源记录加入记忆使用计数。
 
 已知限制：`memory_experience` 需要达到 KIP-CognitiveMemory 级的 Nexus（GradingState 与血缘字段的
@@ -697,7 +699,7 @@ WikiDigest 默认关闭。开启后，commit、archive、restore 和 ACL 变化�
 
 - 作用：更新 BYOK（Bring Your Own Key）配置，即使用自定义模型配置
 - 鉴权：必须通过 CWT `write`（用户管理级鉴权）
-- 请求体：`ModelConfig`。原样送回掩码形式的 `api_key` 会保留已存的密钥；更改 `family` 或 `api_base` 必须提供密钥本身，否则返回 `400`
+- 请求体为 `ModelConfig`。送回与当前密钥匹配的 `api_key` 掩码会保留密钥。掩码过期或不匹配时返回 `400`。更改 `family` 或 `api_base` 必须提供密钥本身。
 - 响应：`RpcResponse<true>`
 
 ---

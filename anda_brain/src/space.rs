@@ -780,10 +780,17 @@ impl Space {
     /// given to: a caller who cannot read the key must not be able to have it
     /// sent somewhere else.
     pub async fn update_byok(&self, mut model_config: ModelConfig) -> Result<(), BoxError> {
-        if let Some(stored) = self.get_byok()
-            && !stored.api_key.is_empty()
-            && model_config.api_key == stored.masked_key()
+        if let Some(suffix) = model_config.api_key.strip_prefix("****")
+            && matches!(suffix.chars().count(), 0 | 4)
         {
+            // A form opened before key rotation can still post the old mask.
+            // Never install the placeholder itself as the provider credential.
+            let stored = self
+                .get_byok()
+                .filter(|stored| stored.masked_key() == model_config.api_key)
+                .ok_or(
+                    "api_key mask is stale or missing a stored key; refresh the configuration",
+                )?;
             if model_config.family != stored.family || model_config.api_base != stored.api_base {
                 return Err(
                     "api_key is masked; send the key itself to change family or api_base".into(),

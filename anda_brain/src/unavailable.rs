@@ -9,6 +9,8 @@ pub(crate) enum Unavailable {
     Closing(&'static str),
     /// Single-flight work already holds the slot this request needs.
     Busy(&'static str),
+    /// A restart must wait for this conversation to finish.
+    FormationBusy(u64),
 }
 
 impl Unavailable {
@@ -20,6 +22,9 @@ impl std::fmt::Display for Unavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Closing(message) | Self::Busy(message) => f.write_str(message),
+            Self::FormationBusy(id) => {
+                write!(f, "FormationAgent is already processing conversation {id}")
+            }
         }
     }
 }

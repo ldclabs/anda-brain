@@ -241,10 +241,11 @@ source was already captured as Evidence. `decision_ref` / `attempt_ref` must be 
   that delivered an erased element are listed in `external_exports`.
 
 The result is a `ForgetResult` (`status`, `plan_ref`, `summary`, `coverage_ref`).
-`completed` (with an `erased` disposition) is reported only after the Nexus
-validated the plan against its storage and every host surface was verified; a
-legal hold is `blocked`; a target whose sources cannot be enumerated, or that a pass
-still running has named, is `partial`.
+The host reports `completed` (with an `erased` disposition) only after the Nexus
+validates the plan against storage and the host verifies its own copies. A legal
+hold returns `blocked`. Missing source information, a failed usage-ledger deletion
+or a running pass whose transcript may still change makes the result `partial`.
+The last case includes tool replies the pass has yet to save.
 A source target also covers narrative Concepts newly created by its processing
 trace (Events, Insights, Experiences, Commitments), without deleting shared
 identity/option Concepts. Missing ownership traces or unfinished processing make
@@ -318,9 +319,10 @@ export interface MemoryResponse {
 MCP exposes the same binding as `anda_brain_memory` (`{request}`),
 `anda_brain_stage_memory_source` and `anda_brain_memory_receipt`.
 
-Rust briefings pin host reads and retained elements to one snapshot: the Space as
-the Recall pass left it, or the request's `time.as_of_seq`. Later index changes are
-reported as incomplete search coverage. Summary validation
+Rust briefings pin host reads and retained elements to the request's `time.as_of_seq`
+or to the Space sequence at the end of Recall. If the sequence advances during a
+live pass, the host rebuilds the summary from verified items and returns a warning.
+Later index changes are reported as incomplete search coverage. Summary validation
 includes Evidence reads and invalidated extractions, without adding provenance
 records to the memory usage ledger.
 
@@ -771,7 +773,7 @@ WikiDigest is disabled by default. When enabled, commit, archive, restore and AC
 ### PATCH `/v1/{space_id}/management/space_byok`
 - Purpose: Update BYOK (Bring Your Own Key) configuration, i.e., use custom model configuration
 - Auth: Must pass CWT `write` (user management-level auth)
-- Request body: `ModelConfig`. An `api_key` sent back in its masked form keeps the stored key; changing `family` or `api_base` needs the key itself and is otherwise a `400`
+- Request body: `ModelConfig`. A matching masked `api_key` keeps the stored key. A stale or unmatched mask returns `400`. Changing `family` or `api_base` requires the actual key.
 - Response: `RpcResponse<true>`
 
 ---

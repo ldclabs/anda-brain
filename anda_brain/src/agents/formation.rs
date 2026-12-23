@@ -304,17 +304,13 @@ impl FormationAgent {
     ) -> Result<(), BoxError> {
         let current = self.processing_conversation.load(Ordering::SeqCst);
         if current != 0 {
-            return Err(format!(
-                "FormationAgent is already processing conversation {}",
-                current
-            )
-            .into());
+            return Err(crate::unavailable::Unavailable::FormationBusy(current).into());
         }
         if self.hook.is_maintenance_processing() {
-            return Err(
-                "MaintenanceAgent is processing, formation will resume when maintenance completes"
-                    .into(),
-            );
+            return Err(crate::unavailable::Unavailable::Busy(
+                "MaintenanceAgent is processing, formation will resume when maintenance completes",
+            )
+            .into());
         }
 
         // Find the next valid pending conversation starting from the given ID (inclusive)
@@ -1810,6 +1806,10 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("already processing conversation 42")
+        );
+        assert_eq!(
+            crate::payload::AppError::service(err).status,
+            http::StatusCode::CONFLICT
         );
         space
             .formation

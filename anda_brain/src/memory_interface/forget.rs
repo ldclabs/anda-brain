@@ -523,11 +523,15 @@ impl Space {
         }
         if !erased_ids.is_empty() {
             host_surfaces.extend(self.scrub_transcripts(&erased_ids).await?);
+            let mut ledger_state = "erased";
             for id in &erased_ids {
-                let _ = self.ledger.forget_entity(id).await;
+                if let Err(err) = self.ledger.forget_entity(id).await {
+                    log::warn!(target: "brain", "forget could not clear usage for {id}: {err}");
+                    ledger_state = "pending";
+                }
             }
             self.miss_cache.clear();
-            host_surfaces.push(("cache".into(), "usage-ledger".into(), "erased".into()));
+            host_surfaces.push(("cache".into(), "usage-ledger".into(), ledger_state.into()));
         }
         let scope = match input.mode {
             ForgetMode::PayloadOnly => "payload_only",
@@ -906,12 +910,25 @@ impl Space {
         self.recall.clear_history();
         self.maintenance.clear_history();
 
+        // Intermediate turns are persisted only every few rounds. Until a
+        // pass finishes even a transcript with no matching id can be stale.
         let mut surfaces = Vec::new();
-        for (name, collection, kept) in [
-            ("formation", &self.conversations, 1),
-            ("maintenance", &self.maintenance.conversations_collection, 0),
-            ("recall", &self.recall.conversations_collection, 0),
+        for (name, collection, kept, active) in [
+            (
+                "formation",
+                &self.conversations,
+                1,
+                self.formation.processing_id(),
+            ),
+            (
+                "maintenance",
+                &self.maintenance.conversations_collection,
+                0,
+                self.maintenance.processing_id(),
+            ),
+            ("recall", &self.recall.conversations_collection, 0, 0),
         ] {
+            let recalling = name == "recall" && self.recall.is_processing();
             let mut naming = futures::stream::iter(collection.ids())
                 .map(|id| async move {
                     let conversation: Conversation = match collection.get_as(id).await {
@@ -919,17 +936,23 @@ impl Space {
                         Err(DBError::NotFound { .. }) => return Ok(None),
                         Err(err) => return Err(err),
                     };
+                    let running = (id == active
+                        && !matches!(
+                            conversation.status,
+                            ConversationStatus::Completed | ConversationStatus::Cancelled
+                        ))
+                        || (recalling && conversation.status == ConversationStatus::Working);
                     let names = conversation
                         .messages
                         .iter()
                         .skip(kept)
                         .any(|message| names_any(message, erased));
-                    Ok(names.then_some(conversation))
+                    Ok((running || names).then_some((conversation, running)))
                 })
                 .buffer_unordered(FORGET_SCAN_READS);
             let (mut scrubbed, mut left) = (0u64, 0u64);
             while let Some(conversation) = naming.next().await {
-                let mut conversation = match conversation {
+                let (mut conversation, running) = match conversation {
                     Ok(Some(conversation)) => conversation,
                     Ok(None) => continue,
                     Err(err) => {
@@ -938,7 +961,7 @@ impl Space {
                         continue;
                     }
                 };
-                if conversation.status == ConversationStatus::Working {
+                if running {
                     left += 1;
                     continue;
                 }

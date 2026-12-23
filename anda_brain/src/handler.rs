@@ -23,8 +23,8 @@ use crate::wiki::{
 use crate::{
     agents::SELF_USER_ID,
     authz::{
-        AuthzError, check_cwt, credentialed, cwt_only, ensure_sharding, load_space, read_lenient,
-        read_public,
+        AuthzError, ReadTarget, check_cwt, credentialed, cwt_only, ensure_sharding, load_space,
+        read_lenient,
     },
     payload::{
         Accept, AppBytes, AppError, AppPath, AppQuery, ContentType, HeaderVals, PayloadFormat,
@@ -191,10 +191,9 @@ async fn recall_prelude(
 
     let input: StringOr<RecallInput> = ct.parse_body(body).map_err(AppError::bad_request)?;
 
-    let (space, caller) = read_public(app, space_id, token, sharding, unix_ms()).await?;
-    if let Some(reason) = caller.recall_forbidden() {
-        return Err(AuthzError::Forbidden(reason).into());
-    }
+    let (space, _) = ReadTarget::Recall
+        .admit(app, space_id, token, sharding, unix_ms())
+        .await?;
     Ok((space, input))
 }
 
@@ -526,7 +525,9 @@ pub async fn list_wiki_docs(
     Accept(ct, _): Accept,
     HeaderVals(token, sharding): HeaderVals,
 ) -> Result<impl IntoResponse, AppError> {
-    let (space, caller) = read_public(&app, &space_id, &token, sharding, unix_ms()).await?;
+    let (space, caller) = ReadTarget::Scoped
+        .admit(&app, &space_id, &token, sharding, unix_ms())
+        .await?;
     let access = caller.wiki_access();
 
     let rt = space
@@ -559,7 +560,9 @@ pub async fn get_wiki_doc(
     HeaderVals(token, sharding): HeaderVals,
 ) -> Result<impl IntoResponse, AppError> {
     let now_ms = unix_ms();
-    let (space, caller) = read_public(&app, &space_id, &token, sharding, now_ms).await?;
+    let (space, caller) = ReadTarget::Scoped
+        .admit(&app, &space_id, &token, sharding, now_ms)
+        .await?;
     let access = caller.wiki_access();
 
     let (doc, toc) = space
@@ -586,7 +589,9 @@ pub async fn get_wiki_content(
     HeaderVals(token, sharding): HeaderVals,
 ) -> Result<impl IntoResponse, AppError> {
     let now_ms = unix_ms();
-    let (space, caller) = read_public(&app, &space_id, &token, sharding, now_ms).await?;
+    let (space, caller) = ReadTarget::Scoped
+        .admit(&app, &space_id, &token, sharding, now_ms)
+        .await?;
     let access = caller.wiki_access();
 
     let selector = if let Some(anchor) = q.anchor {
@@ -621,7 +626,9 @@ pub async fn list_wiki_versions(
     Accept(ct, _): Accept,
     HeaderVals(token, sharding): HeaderVals,
 ) -> Result<impl IntoResponse, AppError> {
-    let (space, caller) = read_public(&app, &space_id, &token, sharding, unix_ms()).await?;
+    let (space, caller) = ReadTarget::Scoped
+        .admit(&app, &space_id, &token, sharding, unix_ms())
+        .await?;
     let access = caller.wiki_access();
 
     let rt = space
@@ -700,7 +707,9 @@ pub async fn post_wiki_search(
     };
 
     let now_ms = unix_ms();
-    let (space, caller) = read_public(&app, &space_id, &token, sharding, now_ms).await?;
+    let (space, caller) = ReadTarget::Scoped
+        .admit(&app, &space_id, &token, sharding, now_ms)
+        .await?;
     let access = caller.wiki_access();
 
     let rt = space
@@ -732,7 +741,9 @@ pub async fn post_wiki_verify(
     };
 
     let now_ms = unix_ms();
-    let (space, caller) = read_public(&app, &space_id, &token, sharding, now_ms).await?;
+    let (space, caller) = ReadTarget::Scoped
+        .admit(&app, &space_id, &token, sharding, now_ms)
+        .await?;
     let access = caller.wiki_access();
     let rt = space
         .wiki
@@ -751,12 +762,9 @@ pub async fn list_wiki_events(
     Accept(ct, _): Accept,
     HeaderVals(token, sharding): HeaderVals,
 ) -> Result<impl IntoResponse, AppError> {
-    let (space, caller) = read_public(&app, &space_id, &token, sharding, unix_ms()).await?;
-    let access = caller.wiki_access();
-    if access.labels.is_some() {
-        // The audit log spans all labels; restricted tokens cannot read it.
-        return Err(AuthzError::Forbidden("audit events require an unrestricted token").into());
-    }
+    let (space, _) = ReadTarget::WikiEvents
+        .admit(&app, &space_id, &token, sharding, unix_ms())
+        .await?;
 
     let rt = space
         .wiki
@@ -951,10 +959,9 @@ async fn load_authorized_conversation(
         .parse()
         .map_err(|_| AppError::bad_request("invalid conversation_id"))?;
 
-    let (space, caller) = read_public(app, space_id, token, sharding, unix_ms()).await?;
-    if let Some(reason) = caller.conversation_read_forbidden(collection.as_deref()) {
-        return Err(AuthzError::Forbidden(reason).into());
-    }
+    let (space, _) = ReadTarget::conversation(collection.as_deref())
+        .admit(app, space_id, token, sharding, unix_ms())
+        .await?;
 
     space
         .get_conversation(collection, conversation_id)
@@ -1013,12 +1020,9 @@ pub async fn list_conversations(
     Accept(ct, _): Accept,
     HeaderVals(token, sharding): HeaderVals,
 ) -> Result<impl IntoResponse, AppError> {
-    let (space, caller) = read_public(&app, &space_id, &token, sharding, unix_ms()).await?;
-    // Same guard as get_conversation: listings expose the same
-    // unrestricted runner history.
-    if let Some(reason) = caller.conversation_read_forbidden(pg.collection.as_deref()) {
-        return Err(AuthzError::Forbidden(reason).into());
-    }
+    let (space, _) = ReadTarget::conversation(pg.collection.as_deref())
+        .admit(&app, &space_id, &token, sharding, unix_ms())
+        .await?;
 
     let rt = space
         .list_conversations(pg.collection, pg.cursor, pg.limit)
@@ -3358,7 +3362,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn busy_maintenance_and_forget_return_conflict() {
+    async fn busy_maintenance_restart_and_forget_return_conflict() {
         use anda_core::{AgentOutput, BoxError, BoxPinFut, CompletionRequest};
         use anda_engine::model::CompletionFeaturesDyn;
         use std::sync::Arc;
@@ -3443,6 +3447,18 @@ mod tests {
                 .contains("cannot start maintenance")
         );
 
+        err_json(
+            restart_formation(
+                State(app.clone()),
+                AppPath(space_id.to_string()),
+                accept_json(),
+                headers(&app),
+                json_bytes(&FormationRestartInput { conversation: 1 }),
+            )
+            .await,
+            StatusCode::CONFLICT,
+        )
+        .await;
         let forget_busy = err_json(
             post_memory_forget(
                 State(app.clone()),

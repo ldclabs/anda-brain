@@ -441,14 +441,17 @@ impl AppError {
         use anda_db::error::DBError;
 
         let e = e.into();
-        match e.downcast_ref::<Unavailable>() {
-            Some(Unavailable::Closing(message)) => {
-                return Self::with_status(StatusCode::SERVICE_UNAVAILABLE, *message);
-            }
-            Some(Unavailable::Busy(message)) => {
-                return Self::with_status(StatusCode::CONFLICT, *message);
-            }
-            None => {}
+        if let Some(unavailable) = e.downcast_ref::<Unavailable>() {
+            let status = match unavailable {
+                Unavailable::Closing(_) => StatusCode::SERVICE_UNAVAILABLE,
+                Unavailable::Busy(_) | Unavailable::FormationBusy(_) => StatusCode::CONFLICT,
+            };
+            return Self::with_status(status, unavailable.to_string());
+        }
+        if let Some(crate::product::SourceAdmissionError::Busy) =
+            e.downcast_ref::<crate::product::SourceAdmissionError>()
+        {
+            return Self::with_status(StatusCode::CONFLICT, e.to_string());
         }
         if let Some(
             DBError::Generic { .. }
@@ -603,6 +606,10 @@ mod tests {
         );
         assert_eq!(
             status(Unavailable::MEMORY_CHANGE_PENDING.into()),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            status(crate::product::SourceAdmissionError::Busy.into()),
             StatusCode::CONFLICT
         );
         let storage = super::AppError::service(anda_db::error::DBError::Storage {

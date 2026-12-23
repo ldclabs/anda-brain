@@ -150,7 +150,7 @@ Maintenance 从不清除记忆、从不定义词汇、也从不给 Skill 评级�
 - **REST API**，请求和响应体支持 JSON、CBOR 或 Markdown。
 - **KIP Memory Interface**（`memory_basic`）：一个端点、五种意图——`observe`、`recall`、
   `revise`、`feedback`、`forget`——基于暂存的来源，提供幂等回执、`after` 屏障和有作用域的
-  召回简报。
+  召回简报。实时召回期间记忆发生变化时，宿主会用核实后的条目重新生成摘要。
 - **MCP 服务**，支持 Streamable HTTP（`/mcp/{space_id}`）和 stdio，提供相同的记忆、注意力与
   Wiki 工具。
 - **[SKILL.md](./skills/anda-brain/SKILL.md)** 供智能体框架接入，每个部署也会在 `/SKILL.md`
@@ -173,7 +173,7 @@ Maintenance 从不清除记忆、从不定义词汇、也从不给 Skill 评级�
 - 多 Space 隔离、Ed25519 签名的 CWT 认证、Space 级令牌（`read` / `write` / `*`，可选 Wiki
   标签限制）、管理者和分级。
 - 存储支持本地文件系统、AWS S3，开发时也可使用内存。
-- Space 级 `MemoryPolicy` 和 Space 级 BYOK 模型配置。
+- Space 级 `MemoryPolicy` 和 BYOK 模型配置。使用过期掩码更新 BYOK 时，服务保留当前密钥并返回 HTTP `400`。
 - 请求削峰、进程级模型并发上限、后台落盘与空闲 Space 驱逐、优雅停机。
 - 由 KIP 1.x 版本写入的 Space 自动升级。
 

@@ -674,11 +674,18 @@ async fn space_metadata_tier_byok_and_tokens_roundtrip() {
         space
             .update_byok(ModelConfig {
                 api_base: "https://elsewhere.example".to_string(),
-                ..masked
+                ..masked.clone()
             })
             .await
             .is_err()
     );
+    let rotated = ModelConfig {
+        api_key: "rotated-test-key".into(),
+        ..byok.clone()
+    };
+    space.update_byok(rotated.clone()).await.unwrap();
+    assert!(space.update_byok(masked).await.is_err());
+    assert_eq!(space.get_byok().unwrap().api_key, rotated.api_key);
     space.update_byok(byok.clone()).await.unwrap();
 
     let disabled_byok = ModelConfig {
@@ -2751,6 +2758,31 @@ async fn only_an_admitted_caller_resumes_background_work() {
 
     assert!(!ask(String::new()).await);
     assert!(!ask("STnot-a-token".to_string()).await);
+    let restricted = "STrestricted";
+    space
+        .add_space_token(
+            restricted.into(),
+            AddSpaceTokenInput {
+                name: "wiki-reader".into(),
+                scope: TokenScope::Read,
+                labels: Some(vec![]),
+                expires_at: None,
+            },
+            unix_ms(),
+        )
+        .await
+        .unwrap();
+    for target in [
+        authz::ReadTarget::Recall,
+        authz::ReadTarget::conversation(None),
+    ] {
+        assert!(matches!(
+            target
+                .admit(&app, space.id(), restricted, app.sharding, unix_ms())
+                .await,
+            Err(authz::AuthzError::Forbidden(_))
+        ));
+    }
     assert!(!space.recovery_started.load(Ordering::SeqCst));
     // A periodic flush tick before eviction must not kick Maintenance or
     // Formation for a Space that only refused requests touched.
@@ -2905,6 +2937,36 @@ async fn judge_complete_routes_to_independent_model() {
         .await
         .unwrap();
     assert_eq!(out.content, "done");
+}
+
+#[tokio::test]
+async fn only_full_maintenance_computes_the_orphan_count() {
+    let app = test_app_state("orphan_count");
+    let space = create_loaded_space(&app, "orphan_count").await;
+    let now = unix_ms();
+    let quick = space
+        .census_graph_counters(MaintenanceScope::Quick, now)
+        .await;
+    assert_eq!(quick.orphans, None);
+    space
+        .settle_memory_metabolism(MaintenanceScope::Full, now)
+        .await
+        .unwrap();
+    let measured = space.memory_status().await.graph.orphans.unwrap();
+    seed_kip(
+        &space,
+        kip::request(r#"CREATE CONCEPT ?a { TYPE "Person" NAME "Ada" }"#),
+    )
+    .await;
+    let light = space
+        .census_graph_counters(MaintenanceScope::Daydream, now)
+        .await;
+    assert_eq!(light.orphans, Some(measured));
+    let full = space
+        .census_graph_counters(MaintenanceScope::Full, now)
+        .await;
+    assert_eq!(full.orphans, Some(measured + 1));
+    space.close().await.unwrap();
 }
 
 #[tokio::test]

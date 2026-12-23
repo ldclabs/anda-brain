@@ -22,7 +22,7 @@ async fn bound_runtime(
     token: &str,
     sharding: u32,
     scope: TokenScope,
-    unbound: &'static str,
+    require_observer: bool,
 ) -> Result<
     (
         Arc<crate::runtime_api::MemoryRuntime>,
@@ -32,10 +32,19 @@ async fn bound_runtime(
 > {
     let (space, credential) =
         crate::authz::runtime_credentials(app, space_id, token, Some(sharding), scope).await?;
-    let runtime = space
-        .memory_runtime()
-        .ok_or_else(|| RuntimeError::Unavailable(unbound.into()))?;
+    let runtime = space.memory_runtime().ok_or_else(|| {
+        let unbound = if require_observer {
+            "observer bindings are not installed"
+        } else {
+            "runtime bindings are not installed"
+        };
+        RuntimeError::Unavailable(unbound.into())
+    })?;
     let caller = runtime.map_credential(&credential)?;
+    if require_observer && !caller.observer {
+        return Err(RuntimeError::Forbidden);
+    }
+    space.resume_background_work();
     Ok((runtime, caller))
 }
 
@@ -46,16 +55,10 @@ pub async fn get_attention(
     HeaderVals(token, sharding): HeaderVals,
     AppQuery(input): AppQuery<AttentionQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    let (runtime, caller) = bound_runtime(
-        &app,
-        &space_id,
-        &token,
-        sharding,
-        TokenScope::Read,
-        "runtime bindings are not installed",
-    )
-    .await
-    .map_err(runtime_error)?;
+    let (runtime, caller) =
+        bound_runtime(&app, &space_id, &token, sharding, TokenScope::Read, false)
+            .await
+            .map_err(runtime_error)?;
     let page = runtime.inbox(&caller, input).await.map_err(runtime_error)?;
     Ok(ct.response(RpcResponse::success(page)))
 }
@@ -67,16 +70,10 @@ pub async fn post_attention_response(
     HeaderVals(token, sharding): HeaderVals,
     AppBytes(body): AppBytes,
 ) -> Result<impl IntoResponse, AppError> {
-    let (runtime, caller) = bound_runtime(
-        &app,
-        &space_id,
-        &token,
-        sharding,
-        TokenScope::Write,
-        "runtime bindings are not installed",
-    )
-    .await
-    .map_err(runtime_error)?;
+    let (runtime, caller) =
+        bound_runtime(&app, &space_id, &token, sharding, TokenScope::Write, false)
+            .await
+            .map_err(runtime_error)?;
     let input: AttentionResponse =
         parse_object(&ct, &body, "structured JSON/CBOR response required")?;
     let result = runtime
@@ -93,19 +90,10 @@ pub async fn post_outcome(
     HeaderVals(token, sharding): HeaderVals,
     AppBytes(body): AppBytes,
 ) -> Result<impl IntoResponse, AppError> {
-    let (runtime, caller) = bound_runtime(
-        &app,
-        &space_id,
-        &token,
-        sharding,
-        TokenScope::Write,
-        "observer bindings are not installed",
-    )
-    .await
-    .map_err(runtime_error)?;
-    if !caller.observer {
-        return Err(runtime_error(RuntimeError::Forbidden));
-    }
+    let (runtime, caller) =
+        bound_runtime(&app, &space_id, &token, sharding, TokenScope::Write, true)
+            .await
+            .map_err(runtime_error)?;
     let input: crate::consequence::OutcomeInput =
         parse_object(&ct, &body, "structured JSON/CBOR observation required")?;
     let receipt = runtime
@@ -139,5 +127,6 @@ pub async fn get_runtime_status(
     } else {
         RuntimeStatus::unconfigured()
     };
+    space.resume_background_work();
     Ok(ct.response(RpcResponse::success(status)))
 }

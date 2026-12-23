@@ -545,12 +545,17 @@ impl Space {
             // meanwhile. Without a fixed sequence the briefing reports the
             // Space as the pass left it: the host re-reads everything it
             // returns, so what changed under the pass is dropped below.
+            let before_pass = snapshot_seq;
             if as_of.is_none() {
                 snapshot_seq = self.memory_seq().await?;
             }
             let as_of = Some(snapshot_seq);
             match pass {
                 Ok(Ok(output)) if output.failed_reason.is_none() => {
+                    // Scalar projections, empty searches and BELIEF results
+                    // need not include a versioned element. Rechecking the
+                    // elements alone cannot validate prose across a commit.
+                    dropped = snapshot_seq != before_pass;
                     // The public memory citations intentionally omit Evidence;
                     // scope and summary checks must inspect the full read trace.
                     // Reuse `output.chat_history` directly when intact (no
@@ -632,8 +637,8 @@ impl Space {
         }
         if dropped {
             warnings.push(
-                "the recall pass read unavailable, invalidated or out-of-scope memory; its \
-                 summary was replaced with verified items"
+                "memory changed during recall or a read was unavailable, invalidated or out of \
+                 scope. The summary was replaced with verified items"
                     .to_string(),
             );
         }

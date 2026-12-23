@@ -209,16 +209,13 @@ impl Space {
         now_ms: u64,
     ) -> MemoryGraphCounters {
         let formation = self.formation_status();
-        let known = (scope != MaintenanceScope::Full)
-            .then(|| {
-                self.db
-                    .get_extension_as::<MemoryGraphCounters>("memory_graph_counters")
-            })
-            .flatten()
-            .and_then(|counters| counters.orphans);
-        let orphans = match known {
-            Some(orphans) => Some(orphans),
-            None => assess::orphan_count(self).await,
+        let orphans = if scope == MaintenanceScope::Full {
+            assess::orphan_count(self).await
+        } else {
+            // A missing or failed census stays unknown until the next full cycle.
+            self.db
+                .get_extension_as::<MemoryGraphCounters>("memory_graph_counters")
+                .and_then(|counters| counters.orphans)
         };
         MemoryGraphCounters {
             concepts: formation.concepts as u64,

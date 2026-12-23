@@ -97,8 +97,8 @@ Supporting endpoints:
 | `POST` | `/v1/{space_id}/management/revoke_space_token` | Revoke a space token | `write` (CWT) |
 | `PATCH` | `/v1/{space_id}/management/update_space` | Update space information (name, description, public/private) | `write` (CWT) |
 | `PATCH` | `/v1/{space_id}/management/restart_formation` | Restart formation for a conversation (re-encode with updated model/config) | `write` (CWT) |
-| `GET` | `/v1/{space_id}/management/space_byok` | Get BYOK configuration for the space | `write` (CWT) |
-| `PATCH` | `/v1/{space_id}/management/space_byok` | Update BYOK configuration for the space | `write` (CWT) |
+| `GET` | `/v1/{space_id}/management/space_byok` | Get the BYOK configuration with a masked `api_key` | `write` (CWT) |
+| `PATCH` | `/v1/{space_id}/management/space_byok` | Send the current mask to keep the key. A stale mask returns `400`. Provider changes require the actual key. | `write` (CWT) |
 | `POST` | `/admin/{space_id}/update_space_tier` | Update a space tier | manager (CWT) |
 | `POST` | `/admin/create_space` | Create a new memory space | manager (CWT) |
 > Auth scopes in tables apply when authentication is enabled (`ED25519_PUBKEYS` is set).
@@ -593,6 +593,8 @@ not "no"), `coverage` names seven channels and any `pending_receipts`, and
 `action_eligible` says whether memory is sufficient — never whether you may act.
 Required constraints (and open commitments) always come back. Expand an item or the
 whole result with `{"target_ref": "<basis_ref or item ref>", "detail": "evidence"}`.
+Check `warnings` for a summary rebuilt from verified items when memory changed
+during live Recall.
 
 For a known Concept, send `input: {"target_ref":"C-1","mode":"answer"}` with no query. The host reads incoming and outgoing claims in one bounded plan, with final belief and visible Evidence. It honors `scope`, `time`, and `after` without a planning model call.
 Poll `{"mode": "attention", "attention_cursor": "<last cursor>"}` to receive due
@@ -608,8 +610,9 @@ is `agent_statement`); it never grades or promotes anything.
 
 **6. forget** `{"target_ref": "A-…" | "E-…" | "src-…", "mode": "payload_only" |
 "semantic"}` runs an ErasurePlan; `semantic` needs the owner's CWT. Report forgetting
-as done only when `result.status` is `completed`. Missing source ownership traces
-or unfinished source processing are reported as partial, not completed.
+as done only when `result.status` is `completed`. A `partial` result can mean the
+host could not verify source ownership, a pass may still save a transcript, or
+a usage-ledger deletion failed. Check `GET /v1/{space_id}/memory/plans/{plan_ref}`.
 
 Retrying a mutation with the same key replays the original receipt; the same key
 with different content fails `IdempotencyConflict`. Receipt progress is also at

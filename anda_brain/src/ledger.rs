@@ -144,6 +144,9 @@ impl UsageLedger {
 
     /// An entity's usage, including recalls not flushed yet.
     pub async fn get(&self, entity: &str) -> Result<Option<MemoryUsage>, DBError> {
+        // A flush moves counts from pending into storage. Read both sides
+        // under the same lock so the self-test sees each recall exactly once.
+        let _guard = self.write_lock.lock().await;
         let pending = self.pending.lock().get(entity).copied();
         let mut row = self.stored(entity).await?;
         if let Some(recalls) = pending {
@@ -541,6 +544,36 @@ pub(crate) mod v2 {
 mod tests {
     use super::*;
     use anda_db::database::DBConfig;
+
+    #[tokio::test]
+    async fn a_read_during_flush_sees_each_recall_once() {
+        let db = Arc::new(
+            AndaDB::create(
+                Arc::new(object_store::memory::InMemory::new()),
+                DBConfig {
+                    name: "ledger_read".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let ledger = UsageLedger::connect(&db).await.unwrap();
+        let ids = BTreeSet::from(["P-1".to_string()]);
+        ledger.record_recall(&ids, 10);
+        // Pause a flush after draining the entry but before the row write.
+        let guard = ledger.write_lock.lock().await;
+        let batch = ledger.pending.lock().remove("P-1").unwrap();
+        ledger.record_recall(&ids, 20);
+        let read = ledger.get("P-1");
+        let (row, ()) = tokio::join!(biased; read, async {
+            ledger.write_recalls("P-1", batch).await.unwrap();
+            drop(guard);
+        });
+        let row = row.unwrap().unwrap();
+        assert_eq!((row.recall_count, row.last_recalled_at), (2, 20));
+        db.close().await.unwrap();
+    }
 
     #[tokio::test]
     async fn a_v2_ledger_upgrades_in_place() {
