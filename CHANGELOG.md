@@ -2,7 +2,10 @@
 
 All notable changes to the Anda Brain project.
 
-## [Unreleased]
+## [0.15.0] — 2026-12-24
+
+The Rust service, Go CLI and integration skill share version 0.15.0. The
+Cloudflare Worker package stays at 0.1.4.
 
 ### Upgrade notes
 
