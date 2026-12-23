@@ -150,7 +150,7 @@ Maintenance 从不清除记忆、从不定义词汇、也从不给 Skill 评级�
 - **REST API**，请求和响应体支持 JSON、CBOR 或 Markdown。
 - **KIP Memory Interface**（`memory_basic`）：一个端点、五种意图——`observe`、`recall`、
   `revise`、`feedback`、`forget`——基于暂存的来源，提供幂等回执、`after` 屏障和有作用域的
-  召回简报。实时召回期间记忆发生变化时，宿主会用核实后的条目重新生成摘要。
+  召回简报。实时召回读到的内容在期间发生变化时，宿主会用核实后的条目重新生成摘要。
 - **MCP 服务**，支持 Streamable HTTP（`/mcp/{space_id}`）和 stdio，提供相同的记忆、注意力与
   Wiki 工具。
 - **[SKILL.md](./skills/anda-brain/SKILL.md)** 供智能体框架接入，每个部署也会在 `/SKILL.md`

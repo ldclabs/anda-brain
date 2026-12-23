@@ -593,8 +593,8 @@ not "no"), `coverage` names seven channels and any `pending_receipts`, and
 `action_eligible` says whether memory is sufficient — never whether you may act.
 Required constraints (and open commitments) always come back. Expand an item or the
 whole result with `{"target_ref": "<basis_ref or item ref>", "detail": "evidence"}`.
-Check `warnings` for a summary rebuilt from verified items when memory changed
-during live Recall.
+Check `warnings` for a summary rebuilt from verified items because something the
+live Recall read had changed.
 
 For a known Concept, send `input: {"target_ref":"C-1","mode":"answer"}` with no query. The host reads incoming and outgoing claims in one bounded plan, with final belief and visible Evidence. It honors `scope`, `time`, and `after` without a planning model call.
 Poll `{"mode": "attention", "attention_cursor": "<last cursor>"}` to receive due
@@ -613,8 +613,10 @@ is `agent_statement`); it never grades or promotes anything.
 as done only when `result.status` is `completed`. A `partial` result can mean the
 host could not verify source ownership, a pass may still save a transcript, or
 a usage-ledger deletion failed. Check `GET /v1/{space_id}/memory/plans/{plan_ref}`.
+Send a `partial` forget again with the same key after a short wait to clear the
+copies that were left; a new key fails, because the target is already gone.
 
-Retrying a mutation with the same key replays the original receipt; the same key
+Retrying any other mutation with the same key replays the original receipt; the same key
 with different content fails `IdempotencyConflict`. Receipt progress is also at
 `GET /v1/{space_id}/memory/receipts/{receipt_ref}`. MCP clients use
 `anda_brain_stage_memory_source`, `anda_brain_memory` (`{request}`) and

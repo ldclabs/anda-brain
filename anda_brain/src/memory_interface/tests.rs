@@ -1020,9 +1020,8 @@ async fn forget_does_not_certify_a_recall_before_its_tool_output_is_saved() {
             .await
     });
     entered.notified().await;
-    let response = f
-        .space
-        .memory_request(
+    let forget = || {
+        f.space.memory_request(
             NS,
             true,
             request(
@@ -1032,7 +1031,10 @@ async fn forget_does_not_certify_a_recall_before_its_tool_output_is_saved() {
                 json!({"target_ref": claim, "mode": "semantic"}),
             ),
         )
-        .await;
+    };
+    let response = forget().await;
+    // Nothing more can be cleared while the pass runs.
+    assert_eq!(forget().await.status, Status::Partial);
     release.notify_one();
     // Product deletion fences delivery, but the pass still saves its transcript.
     assert!(recall.await.unwrap().is_err());
@@ -1043,7 +1045,72 @@ async fn forget_does_not_certify_a_recall_before_its_tool_output_is_saved() {
         .unwrap();
     assert!(json!(stored.messages).to_string().contains(&claim));
     assert_eq!(response.status, Status::Partial, "{response:?}");
-    assert_eq!(response.result.unwrap()["status"], "partial");
+    let left = response.result.unwrap();
+    assert_eq!(left["status"], "partial");
+
+    // The claim is gone, so only the same key can name it again. Once the pass
+    // has ended, that clears its transcript and completes the forget.
+    let retried = forget().await;
+    assert_eq!(retried.status, Status::Succeeded, "{retried:?}");
+    assert_eq!(retried.receipt, response.receipt);
+    assert_eq!(
+        retried.progress.as_ref().unwrap().disposition,
+        Some(wire::Disposition::Erased)
+    );
+    assert!(retried.warnings.is_empty(), "{retried:?}");
+    let done = retried.result.unwrap();
+    assert_eq!(done["status"], "completed");
+    let stored = f
+        .space
+        .get_conversation(Some("recall".into()), 1)
+        .await
+        .unwrap();
+    assert!(!json!(stored.messages).to_string().contains(&claim));
+    let plan = f
+        .space
+        .memory_plan(NS, done["plan_ref"].as_str().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(plan["plan"]["status"], "completed");
+    assert!(
+        plan["host_surfaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|surface| surface["state"] == "erased"),
+        "{plan}"
+    );
+    f.space.close().await.unwrap();
+}
+
+/// Clearing the host's copies says nothing about sources nobody enumerated.
+#[tokio::test]
+async fn a_retried_forget_stays_partial_when_its_sources_are_unverified() {
+    let f = fixture("mi_forget_unverified").await;
+    let created = anda_kip::execute_request(
+        f.space.memory.nexus().as_ref(),
+        &crate::kip::request(r#"CREATE CONCEPT ?p { TYPE "Person" NAME "Ada" }"#),
+    )
+    .await;
+    let id = crate::kip::ok_result(&created).unwrap()["handles"]["p"].clone();
+    let forget = || {
+        f.space.memory_request(
+            NS,
+            true,
+            request(
+                "forget",
+                Some("forget:concept"),
+                None,
+                json!({"target_ref": id, "mode": "semantic"}),
+            ),
+        )
+    };
+    let first = forget().await;
+    assert_eq!(first.status, Status::Partial, "{first:?}");
+    let retried = forget().await;
+    assert_eq!(retried.status, Status::Partial, "{retried:?}");
+    assert_eq!(retried.result, first.result);
+    assert_eq!(retried.warnings, first.warnings);
     f.space.close().await.unwrap();
 }
 
@@ -2211,6 +2278,97 @@ async fn check_live_snapshot(projection: &str) {
             .any(|row| row["id"] == id && row["attributes"]["summary"] == "new rule")
     );
     assert!(expanded.uncertainties.is_empty(), "{expanded:?}");
+    f.space.close().await.unwrap();
+}
+
+/// Runs a recall whose pass makes one read, with `commit` landing between the
+/// read and the answer written from it.
+async fn recall_across_a_commit(f: &Fixture, read: &str, commit: &str) -> Response {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    f.script.read(read);
+    f.script.push(Step::Barrier {
+        entered: entered.clone(),
+        release: release.clone(),
+    });
+    f.script.push(Step::Final("the model's answer".into()));
+    let space = f.space.clone();
+    let recall = tokio::spawn(async move {
+        space
+            .memory_request(
+                NS,
+                false,
+                request("recall", None, None, json!({"query":"Which theme?"})),
+            )
+            .await
+    });
+    entered.notified().await;
+    let committed = anda_kip::execute_request(
+        f.space.memory.nexus().as_ref(),
+        &crate::kip::request(commit),
+    )
+    .await;
+    assert!(crate::kip::succeeded(&committed), "{committed:?}");
+    release.notify_one();
+    recall.await.unwrap()
+}
+
+/// A Space that is being written to commits during most passes. The answer the
+/// pass was paid for goes only when something it read answers differently.
+#[tokio::test]
+async fn a_recall_keeps_its_answer_unless_a_commit_changes_what_it_read() {
+    let f = fixture("mi_unrelated_commit").await;
+    let (_, claim) = observed_preference(&f).await;
+    let proposition = claims(&f.space, "dark").await[0]["proposition"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let belief = format!("FIND(?b) WHERE {{ ?b BELIEF (id: \"{proposition}\") }} LIMIT 1");
+    let miss = r#"SEARCH CONCEPT "zeppelin" LIMIT 5"#;
+    for (index, read) in [
+        &format!("FIND(?a) WHERE {{ ?a ASSERTION {{id: \"{claim}\"}} }} LIMIT 1"),
+        r#"FIND(?o.name) WHERE { ?o CONCEPT {type: "ColorScheme"} } LIMIT 5"#,
+        r#"FIND(COUNT(?e)) WHERE { ?e EVIDENCE {} }"#,
+        r#"SEARCH CONCEPT "dark" LIMIT 5"#,
+        miss,
+        &belief,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let commit = format!(r#"CREATE CONCEPT ?p {{ TYPE "Person" NAME "Guest {index}" }}"#);
+        let response = recall_across_a_commit(&f, read, &commit).await;
+        assert!(
+            briefing(&response).summary.contains("the model's answer"),
+            "{read}: {response:?}"
+        );
+        assert!(response.warnings.is_empty(), "{read}: {response:?}");
+    }
+
+    // What the pass did not find may exist now, and what it believed may not
+    // hold any more.
+    for (read, commit) in [
+        (
+            miss,
+            r#"CREATE CONCEPT ?p { TYPE "Person" NAME "zeppelin" }"#.to_string(),
+        ),
+        (
+            belief.as_str(),
+            format!("TRANSITION \"{claim}\" TO \"retracted\""),
+        ),
+    ] {
+        let response = recall_across_a_commit(&f, read, &commit).await;
+        assert!(
+            !briefing(&response).summary.contains("the model's answer"),
+            "{read}: {response:?}"
+        );
+        assert!(
+            json!(response.warnings)
+                .to_string()
+                .contains("summary was replaced"),
+            "{read}: {response:?}"
+        );
+    }
     f.space.close().await.unwrap();
 }
 

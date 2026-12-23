@@ -300,9 +300,10 @@ Mutations take an `idempotency_key` scoped to `(caller, Space, operation)` and r
 an immutable receipt whose progress moves `recorded` → `available` (with a
 disposition of `formed`, `evidence_only`, `skipped` or `erased`) or `failed`. A
 recall's `after` list waits for the caller's receipts until `budget.deadline_ms`.
-If the Space changes during live Recall, the host uses verified items to rebuild
-the summary. A semantic forget reports `partial` when an active pass may still
-save a copy or the host cannot verify deletion from the usage ledger.
+If what a live Recall read changes before it answers, the host uses verified items to
+rebuild the summary; other commits leave the answer alone. A semantic forget reports
+`partial` when an active pass may still save a copy or the host cannot verify deletion
+from the usage ledger. Sending it again under the same key clears what was left.
 Staged sources, keys, receipts, retained bases and plans belong to the caller and
 survive restart. `memory_experience`, `memory_learning` and `durable_brain_runtime`
 are not advertised; requiring them fails with `UnsupportedCapability`.

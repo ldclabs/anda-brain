@@ -12,9 +12,11 @@
 //! the probe miss cache. `completed` is reported only after the Nexus
 //! validated the plan's element and payload surfaces and the host verified its
 //! own; a legal hold is `blocked`; a target whose sources cannot be enumerated,
-//! or that a pass still running has read, is `partial`. A semantic forget is the owner's
-//! decision (MI §4, single-agent preset): a delegated Space token cannot ask
-//! for one.
+//! or a host copy that could not be cleared yet, is `partial`. Sending a
+//! partial forget again under its key clears the copies that were left, since
+//! the erased element can no longer be named as a target. A semantic forget is
+//! the owner's decision (MI §4, single-agent preset): a delegated Space token
+//! cannot ask for one.
 use super::*;
 use crate::product::{ChangeInput, ChangeKind};
 use anda_kip::memory::binding::{ForgetInput, ForgetMode, ForgetResult, ForgetStatus};
@@ -32,10 +34,40 @@ pub(crate) struct RetainedPlan {
     pub plan: Json,
     /// Host surfaces outside the Nexus: `(surface, ref, state)`.
     pub host_surfaces: Vec<(String, String, String)>,
+    /// Whether every target and source was enumerated and erased. Only then
+    /// can clearing the host's own copies complete the plan.
+    #[serde(default)]
+    pub sources_verified: bool,
 }
 
 /// How many stored records a forget reads at once while it looks for copies.
 const FORGET_SCAN_READS: usize = 8;
+
+/// Whether a forget erased what it could but not everything it names.
+fn is_partial(record: &intake::IntakeRecord) -> bool {
+    record
+        .result
+        .as_ref()
+        .is_some_and(|result| result["status"] == "partial")
+}
+
+/// The status and summary of an erasure, before its plan and host copies are
+/// checked. `unverified` says why the erasure itself is incomplete.
+fn erase_outcome(
+    unverified: Option<String>,
+    targets: usize,
+    surfaces: usize,
+) -> (ForgetStatus, String) {
+    match unverified {
+        Some(reason) => (ForgetStatus::Partial, reason),
+        None => (
+            ForgetStatus::Completed,
+            format!(
+                "Erased {targets} element(s) or payload(s) and {surfaces} host copy surface(s)."
+            ),
+        ),
+    }
+}
 
 fn target(reference: &str, surface: &str, state: &str) -> Json {
     json!({"ref": reference, "surface": surface, "state": state})
@@ -91,6 +123,11 @@ impl Space {
                 ));
             }
             drop(_gate);
+            let existing = if is_partial(&existing) {
+                self.retry_forget(receipt_ref).await?
+            } else {
+                existing
+            };
             return self.forget_response(request, existing).await;
         }
         let record = intake::IntakeRecord {
@@ -149,7 +186,7 @@ impl Space {
                 coverage_ref: plan_ref(&record.receipt.receipt_ref),
             })
         });
-        let partial = result["status"] == "partial";
+        let partial = is_partial(&record);
         let response = mutation_response(
             request,
             record.receipt.clone(),
@@ -237,11 +274,12 @@ impl Space {
                         }),
                         _ => None,
                     };
+                    // A retry replaces what the attempt before it reported.
+                    record
+                        .warnings
+                        .retain(|note| !note.starts_with("partial: "));
                     if *status == ForgetStatus::Partial {
-                        let note = format!("partial: {summary}");
-                        if !record.warnings.contains(&note) {
-                            record.warnings.push(note);
-                        }
+                        record.warnings.push(format!("partial: {summary}"));
                     }
                 }
                 Err(error) => {
@@ -265,6 +303,102 @@ impl Space {
             }
         }
         Err(journal_update_failed(last))
+    }
+
+    /// Clears the host copies a partial forget had to leave, and completes it
+    /// once nothing else stands in the way. A failed retry changes nothing: the
+    /// receipt stays partial and can be sent again.
+    async fn retry_forget(
+        self: &Arc<Self>,
+        receipt_ref: String,
+    ) -> Result<intake::IntakeRecord, KipError> {
+        let this = self.clone();
+        self.memory_interface
+            .tasks
+            .run(async move {
+                let memory = &this.memory_interface;
+                let _retry = memory.forget_retry.lock().await;
+                let record = memory
+                    .journal
+                    .read::<intake::IntakeRecord>(&intake::receipt_path(&receipt_ref)?)
+                    .await?
+                    .ok_or("receipt vanished")?
+                    .value;
+                if !is_partial(&record) {
+                    return Ok(record);
+                }
+                let outcome = this.erase_left_copies(&record).await?;
+                this.settle_forget(&receipt_ref, Ok(outcome))
+                    .await
+                    .map_err(Into::into)
+            })
+            .await
+            .map_err(kip_error)
+    }
+
+    async fn erase_left_copies(
+        &self,
+        record: &intake::IntakeRecord,
+    ) -> Result<(ForgetStatus, String, u64), KipError> {
+        let receipt_ref = record.receipt.receipt_ref.as_str();
+        let retained = self
+            .memory_interface
+            .journal
+            .read::<RetainedPlan>(&format!("plans/{}", &receipt_ref[5..]))
+            .await
+            .map_err(kip_error)?
+            .ok_or_else(|| KipError::internal_error("erasure plan vanished"))?
+            .value;
+        let targets = retained.plan["targets"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let erased_ids: BTreeSet<String> = targets
+            .iter()
+            .filter(|target| target["surface"] == "element" && target["state"] == "erased")
+            .filter_map(|target| target["ref"].as_str().map(str::to_string))
+            .collect();
+
+        let mut host_surfaces = Vec::new();
+        for (surface, reference, mut state) in retained.host_surfaces {
+            match surface.as_str() {
+                // Recounted below, over everything stored by now.
+                "summary" | "cache" => continue,
+                "replay" if state != "erased" => {
+                    if let Some(id) = reference
+                        .strip_prefix("formation:")
+                        .and_then(|id| id.parse().ok())
+                        && self.scrub_formation_conversation(id).await?
+                    {
+                        state = "erased".into();
+                    }
+                }
+                _ => {}
+            }
+            host_surfaces.push((surface, reference, state));
+        }
+        host_surfaces.extend(self.scrub_element_copies(&erased_ids).await?);
+
+        let unverified = (!retained.sources_verified).then(|| {
+            record
+                .result
+                .as_ref()
+                .and_then(|result| result["summary"].as_str())
+                .unwrap_or_default()
+                .to_string()
+        });
+        let (status, summary) = erase_outcome(unverified, targets.len(), host_surfaces.len());
+        self.finish_plan(
+            &retained.namespace,
+            receipt_ref,
+            retained.plan["scope"].as_str().unwrap_or_default(),
+            targets,
+            host_surfaces,
+            serde_json::from_value(retained.plan["source_event_refs"].clone()).unwrap_or_default(),
+            status,
+            summary,
+        )
+        .await
     }
 
     /// Runs the plan and returns its status, a summary and the sequence the
@@ -521,33 +655,12 @@ impl Space {
             };
             host_surfaces.push(("replay".into(), format!("formation:{id}"), state.into()));
         }
-        if !erased_ids.is_empty() {
-            host_surfaces.extend(self.scrub_transcripts(&erased_ids).await?);
-            let mut ledger_state = "erased";
-            for id in &erased_ids {
-                if let Err(err) = self.ledger.forget_entity(id).await {
-                    log::warn!(target: "brain", "forget could not clear usage for {id}: {err}");
-                    ledger_state = "pending";
-                }
-            }
-            self.miss_cache.clear();
-            host_surfaces.push(("cache".into(), "usage-ledger".into(), ledger_state.into()));
-        }
+        host_surfaces.extend(self.scrub_element_copies(&erased_ids).await?);
         let scope = match input.mode {
             ForgetMode::PayloadOnly => "payload_only",
             ForgetMode::Semantic => "semantic_forgetting",
         };
-        let (status, summary) = match partial {
-            Some(reason) => (ForgetStatus::Partial, reason),
-            None => (
-                ForgetStatus::Completed,
-                format!(
-                    "Erased {} element(s) or payload(s) and {} host copy surface(s).",
-                    nexus_targets.len(),
-                    host_surfaces.len()
-                ),
-            ),
-        };
+        let (status, summary) = erase_outcome(partial, nexus_targets.len(), host_surfaces.len());
         self.finish_plan(
             namespace,
             receipt_ref,
@@ -575,6 +688,7 @@ impl Space {
         mut status: ForgetStatus,
         mut summary: String,
     ) -> Result<(ForgetStatus, String, u64), KipError> {
+        let sources_verified = status == ForgetStatus::Completed;
         source_roots.sort();
         source_roots.dedup();
         let seq = self.memory_seq().await?;
@@ -609,7 +723,9 @@ impl Space {
             && status == ForgetStatus::Completed
         {
             status = ForgetStatus::Partial;
-            summary = "some host copies could not be verified erased".into();
+            summary = "some host copies could not be verified erased yet; send the same request \
+                       again under its idempotency key to clear them"
+                .into();
             plan["status"] = json!("partial");
         }
         let id = &receipt_ref[5..];
@@ -623,6 +739,7 @@ impl Space {
                     receipt_ref: receipt_ref.to_string(),
                     plan,
                     host_surfaces,
+                    sources_verified,
                 },
                 PutMode::Overwrite,
             )
@@ -886,6 +1003,28 @@ impl Space {
             .await
             .map(|c| c.messages.is_empty())
             .unwrap_or(false))
+    }
+
+    /// Clears the host's copies of erased elements: agent transcripts, usage
+    /// rows and cached misses.
+    async fn scrub_element_copies(
+        &self,
+        erased: &BTreeSet<String>,
+    ) -> Result<Vec<(String, String, String)>, KipError> {
+        if erased.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut surfaces = self.scrub_transcripts(erased).await?;
+        let mut ledger_state = "erased";
+        for id in erased {
+            if let Err(err) = self.ledger.forget_entity(id).await {
+                log::warn!(target: "brain", "forget could not clear usage for {id}: {err}");
+                ledger_state = "pending";
+            }
+        }
+        self.miss_cache.clear();
+        surfaces.push(("cache".into(), "usage-ledger".into(), ledger_state.into()));
+        Ok(surfaces)
     }
 
     /// Clears what agent transcripts kept of the erased elements: a pass

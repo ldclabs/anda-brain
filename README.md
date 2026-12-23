@@ -167,8 +167,8 @@ those belong to explicit, authorized paths.
 - **REST API** with JSON, CBOR or Markdown request/response bodies.
 - **KIP Memory Interface** (`memory_basic`): one endpoint, five intents — `observe`,
   `recall`, `revise`, `feedback`, `forget` — over staged sources, with idempotent
-  receipts, `after` barriers and scoped recall briefings. If memory changes during
-  live Recall, the host rebuilds the summary from verified items.
+  receipts, `after` barriers and scoped recall briefings. If what a live
+  Recall read changes meanwhile, the host rebuilds the summary from verified items.
 - **MCP server** over Streamable HTTP (`/mcp/{space_id}`) and stdio, with the same
   tools for memory, attention and wiki.
 - **[SKILL.md](./skills/anda-brain/SKILL.md)** for agent frameworks, also served by

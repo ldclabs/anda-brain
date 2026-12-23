@@ -47,8 +47,9 @@ All notable changes to the Anda Brain project.
 - Memory Interface briefings read the live indexes instead of rebuilding the current
   state from the version log, which grew with everything the Space ever recorded. A
   briefing without `time.as_of_seq` now reports the Space as the Recall pass left it, so
-  a change made during the pass is included. When the sequence advances, verified
-  items replace the model's summary even for reads that only returned a field.
+  a change made during the pass is included. When the sequence advances, the host
+  repeats the pass's reads, and verified items replace the model's summary only if one
+  answers differently, including reads that only returned a field.
 - The Primer, notes, history and time travel in a leading message. The system prompt of
   an agent is the same in every call, so a provider can cache it.
 - Recall usage is counted in memory and written by the periodic flush and on close. A
@@ -69,7 +70,8 @@ All notable changes to the Anda Brain project.
 - `forget` clears Maintenance transcripts and Formation passes that named an erased
   element, not only its own source's and Recall's, and drops the context agents carry
   over in memory. It answers `partial` if a running pass may still save a transcript
-  or a usage-ledger deletion fails.
+  or a usage-ledger deletion fails. Sending it again under the same key clears the
+  copies that were left and completes it.
 - The self-test reports a memory that search buries under others as not found. A full
   result page used to fail the whole self-test, so in a large Space the same memories
   were asked about in every cycle and no result was recorded.

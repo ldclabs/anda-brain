@@ -163,7 +163,7 @@ Facet；recall 只接纳上下文集包含于请求上下文集的记录（KIP S
 
 **幂等。** 变更的键作用域为 `(调用方, Space, operation)`；语义包括 operation、请求的作用域、
 input 以及来源身份和摘要，不含 `request_id` 与 `budget`。同键同义返回原 `receipt`（附当前进度），
-绝不重新抽取；同键异义返回 `IdempotencyConflict`。键、回执与暂存来源在重启后仍在。暂存省略 `observed_at` 时，重试复用首次观察时间。
+绝不重新抽取；对 `partial` 的 forget 还会清理剩余副本。同键异义返回 `IdempotencyConflict`。键、回执与暂存来源在重启后仍在。暂存省略 `observed_at` 时，重试复用首次观察时间。
 
 **进度。** 每个变更返回不可变的 `receipt`（`receipt_ref`、`operation`、`space_id`、`accepted_seq`）
 及当前 `progress`：
@@ -209,7 +209,9 @@ Formation 按 Space 队列顺序处理，前驱失败的后继直接失败，绝
 结果为 `ForgetResult`（`status`、`plan_ref`、`summary`、`coverage_ref`）。只有在 Nexus 依据实际
 存储校验计划、宿主核实所有副本后，才报告 `completed`（disposition 为 `erased`）。
 法律保留返回 `blocked`。来源信息不完整、使用账本删除失败或运行中的会话仍可能写入记录时，
-返回 `partial`。这包括尚未保存的工具回复。计划可在 `GET …/memory/plans/{plan_ref}` 读取。
+返回 `partial`。这包括尚未保存的工具回复。运行中的处理结束后，用同一个键重发 `partial` 请求：宿主会
+清理剩余副本并报告 `completed`。来源信息不完整时仍为 `partial`。换新键做不到这一点，因为被擦除的
+目标已不存在。计划可在 `GET …/memory/plans/{plan_ref}` 读取。
 来源目标还覆盖处理轨迹证明由它新建的 Event、Insight、Experience 和 Commitment。
 共享人物及选项概念保留。所有权轨迹缺失或处理未完成时报告 partial。
 `POST /memory/forget` 仍是不带计划的技术性元素清除端点。
@@ -269,7 +271,8 @@ MCP 以 `anda_brain_memory`（`{request}`）、`anda_brain_stage_memory_source` 
 `anda_brain_memory_receipt` 暴露同一绑定。
 
 Rust 简报的宿主读取与保留元素使用请求指定的 `time.as_of_seq`，未指定时使用 Recall 结束时的
-Space 序号。如果实时召回期间序号发生变化，宿主会用核实后的条目重新生成摘要并返回警告。
+Space 序号。如果实时召回期间序号发生变化，宿主会重做这一轮的读取，不调用
+模型；只有某项读取的结果不同，才用核实后的条目重新生成摘要并返回警告。
 此后的索引变化会使检索覆盖标为不完整。
 摘要检查包含 Evidence 读取与已失效的抽取，但不会把来源记录加入记忆使用计数。
 

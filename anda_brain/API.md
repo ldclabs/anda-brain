@@ -179,7 +179,8 @@ request's (KIP Spec §25.3). A task label or topic string never selects scope.
 **Idempotency.** A mutation's key is scoped to `(caller, Space, operation)`; its
 meaning is the operation, the requested scope, the input and the source's identity
 and digest — never `request_id` or `budget`. The same key and meaning returns the
-original `receipt` (with current progress) and never re-runs extraction; the same
+original `receipt` (with current progress) and never re-runs extraction; for a
+`partial` forget it also clears the copies that were left. The same
 key with another meaning is `IdempotencyConflict`. Keys, receipts and staged
 sources survive restart. When staging omits `observed_at`, a retry reuses the
 original observation time rather than assigning a new one.
@@ -245,7 +246,10 @@ The host reports `completed` (with an `erased` disposition) only after the Nexus
 validates the plan against storage and the host verifies its own copies. A legal
 hold returns `blocked`. Missing source information, a failed usage-ledger deletion
 or a running pass whose transcript may still change makes the result `partial`.
-The last case includes tool replies the pass has yet to save.
+The last case includes tool replies the pass has yet to save. Send a `partial`
+request again under the same key once running passes have ended: the host clears the
+copies that were left and reports `completed`. Missing source information stays
+`partial`. A new key cannot do this, because the erased target no longer exists.
 A source target also covers narrative Concepts newly created by its processing
 trace (Events, Insights, Experiences, Commitments), without deleting shared
 identity/option Concepts. Missing ownership traces or unfinished processing make
@@ -321,7 +325,8 @@ MCP exposes the same binding as `anda_brain_memory` (`{request}`),
 
 Rust briefings pin host reads and retained elements to the request's `time.as_of_seq`
 or to the Space sequence at the end of Recall. If the sequence advances during a
-live pass, the host rebuilds the summary from verified items and returns a warning.
+live pass, the host repeats the pass's reads without a model call. When one answers
+differently, it rebuilds the summary from verified items and returns a warning.
 Later index changes are reported as incomplete search coverage. Summary validation
 includes Evidence reads and invalidated extractions, without adding provenance
 records to the memory usage ledger.

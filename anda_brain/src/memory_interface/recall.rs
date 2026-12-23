@@ -289,6 +289,77 @@ impl Space {
         row
     }
 
+    /// Whether every read of a pass still answers the same, so that the prose
+    /// written from them holds for the Space as it stands now.
+    ///
+    /// A Space that is being written to commits during most passes, and few of
+    /// those commits touch what the question is about. Asking again costs a
+    /// few indexed reads; giving up the answer costs the whole model pass.
+    async fn reads_still_hold(&self, trace: &crate::assess::RecallTrace) -> bool {
+        let reads: Vec<_> = trace
+            .tools
+            .iter()
+            .map(|tool| self.read_still_holds(tool))
+            .collect();
+        futures::stream::iter(reads)
+            .buffer_unordered(8)
+            .all(futures::future::ready)
+            .await
+    }
+
+    async fn read_still_holds(&self, tool: &crate::assess::ToolTrace) -> bool {
+        use anda_engine::memory::{KipArgs, MemoryReadonly};
+        use anda_kip::OperationStatus::Succeeded;
+
+        if tool.is_error == Some(true) {
+            return true;
+        }
+        match tool.name.as_str() {
+            MemoryReadonly::NAME => {}
+            // Neither the protocol reference nor the wiki moves with the graph.
+            crate::kip_reference::KipReferenceTool::NAME => return true,
+            #[cfg(feature = "wiki")]
+            crate::wiki::WikiSearchTool::NAME | crate::wiki::WikiReadTool::NAME => return true,
+            _ => return false,
+        }
+        let Some(before) = tool
+            .output
+            .as_ref()
+            .and_then(|output| anda_kip::Response::deserialize(output).ok())
+        else {
+            return false;
+        };
+        // A read that failed gave the answer nothing to go stale.
+        if before.results.iter().all(|read| read.status != Succeeded) {
+            return true;
+        }
+        let Some(request) = KipArgs::deserialize(&tool.args)
+            .ok()
+            .and_then(|args| args.into_readonly_request().ok())
+            // Bound to the old snapshot, it would repeat itself.
+            .filter(|request| request.read.is_none())
+        else {
+            return false;
+        };
+        let Ok(now) = self.execute_kip_readonly(request).await else {
+            return false;
+        };
+        before.results.len() == now.results.len()
+            && before
+                .results
+                .iter()
+                .zip(&now.results)
+                .all(|(before, now)| {
+                    before.status != Succeeded
+                        || (now.status == Succeeded
+                        // A later page continues at the first page's snapshot.
+                        && now.context.as_ref().is_none_or(|c| c.cursor.is_none())
+                        && before.next_cursor.is_some() == now.next_cursor.is_some()
+                        && before.result.as_ref().map(without_coordinates)
+                            == now.result.as_ref().map(without_coordinates))
+                })
+    }
+
     async fn endpoint_text(
         &self,
         cache: &ReadCache,
@@ -552,10 +623,6 @@ impl Space {
             let as_of = Some(snapshot_seq);
             match pass {
                 Ok(Ok(output)) if output.failed_reason.is_none() => {
-                    // Scalar projections, empty searches and BELIEF results
-                    // need not include a versioned element. Rechecking the
-                    // elements alone cannot validate prose across a commit.
-                    dropped = snapshot_seq != before_pass;
                     // The public memory citations intentionally omit Evidence;
                     // scope and summary checks must inspect the full read trace.
                     // Reuse `output.chat_history` directly when intact (no
@@ -578,6 +645,15 @@ impl Space {
                     } else {
                         None
                     };
+                    // Scalar projections, empty searches and BELIEF results
+                    // need not include a versioned element. Rechecking the
+                    // elements alone cannot validate prose across a commit.
+                    if snapshot_seq != before_pass {
+                        dropped = match &trace {
+                            Some(trace) => !crate::boxed(self.reads_still_hold(trace)).await,
+                            None => true,
+                        };
+                    }
                     if let Some(trace) = trace {
                         for tool in trace.tools.iter().filter(|t| t.is_error != Some(true)) {
                             if let Some(value) = &tool.output {
@@ -637,8 +713,8 @@ impl Space {
         }
         if dropped {
             warnings.push(
-                "memory changed during recall or a read was unavailable, invalidated or out of \
-                 scope. The summary was replaced with verified items"
+                "what the recall pass read changed meanwhile, or was unavailable, invalidated or \
+                 out of scope. The summary was replaced with verified items"
                     .to_string(),
             );
         }
@@ -1789,6 +1865,28 @@ async fn live_search_only_populates_the_matching_snapshot() {
 fn hex_id() -> String {
     let bytes: [u8; 20] = rand::random();
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A read's result without what differs between two reads of unchanged memory:
+/// the coordinate it was taken at, how SEARCH scored it among everything else,
+/// and the strength computed for the instant of the read.
+fn without_coordinates(value: &Json) -> Json {
+    match value {
+        Json::Array(items) => items.iter().map(without_coordinates).collect(),
+        Json::Object(fields) => fields
+            .iter()
+            .filter(|(key, value)| match key.as_str() {
+                "basis" => value.get("snapshot_seq").is_none(),
+                "search_context" => value.get("index_seq").is_none(),
+                "retrieval" => value.get("score").is_none(),
+                "score" => !fields.contains_key("retrieval"),
+                "effective_strength" => false,
+                _ => true,
+            })
+            .map(|(key, value)| (key.clone(), without_coordinates(value)))
+            .collect(),
+        other => other.clone(),
+    }
 }
 
 /// The Recall pass's question, with the request's scope, times and

@@ -108,6 +108,9 @@ pub(crate) struct MemoryInterface {
     pub journal: crate::journal::Journal,
     /// Serializes intake, so a key is bound to one receipt.
     pub gate: tokio::sync::Mutex<()>,
+    /// Lets one retry at a time finish a partial forget, so a slower one never
+    /// reports less than what the other already completed.
+    pub forget_retry: tokio::sync::Mutex<()>,
     /// Owns host writes (feedback Evidence, forget, repair) so a dropped
     /// request never cancels a native commit halfway.
     pub tasks: crate::runtime::DurableTasks,
@@ -118,6 +121,7 @@ impl MemoryInterface {
         Arc::new(Self {
             journal: crate::journal::Journal::new(db.object_store(), JOURNAL_PREFIX.into()),
             gate: tokio::sync::Mutex::new(()),
+            forget_retry: tokio::sync::Mutex::new(()),
             tasks,
         })
     }
