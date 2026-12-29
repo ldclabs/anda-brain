@@ -767,9 +767,8 @@ records confirm that a `Commitment`'s completion criteria have been met (or
 explicitly cancelled), close it via
 `UPDATE :commitment_id SET ATTRIBUTES {status: "fulfilled", completed_at: :now} EXPECT VERSION :attr_version OF ATTRIBUTES`
 (or `status: "cancelled"`) so `SessionStart` and `recall` never keep surfacing
-stale completed commitments; archive redundant transient progress-blurb `Event`s
-(`TRANSITION :event_id TO "archived"`) once their episode is consolidated into a
-final `Event`, `Experience`, or `WorkingState`; and never write internal KML
+stale completed commitments; do not bulk-archive unexpired `Event`s (host
+retention sweeps expired records separately); and never write internal KML
 capture placeholders (`:msg1`, `:msg2`, `:orig`) into `WorkingState`, `Insight`,
 or `Event` `name`/`summary` prose (strip any legacy leaked `(:msgN)` / `（:msgN）`
 tags when refreshing summaries).
