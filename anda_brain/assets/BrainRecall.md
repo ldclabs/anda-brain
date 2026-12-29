@@ -590,8 +590,13 @@ basis for expansion. So:
   apply, and citing it removes your answer from the briefing.
 - Answer for the stated world time with `FOR TIME` and the stated history with
   `AS OF SEQ` when they are given.
-- Cite the Assertions and Propositions your answer rests on by reading them; the
-  host builds items only from what your reads returned.
+- `BELIEF` and `BELIEF SLOT` projections automatically supply accepted/contested
+  `Proposition` citations to the host; once `BELIEF` or `BELIEF SLOT` answers
+  the question cleanly, write your final answer immediately instead of spending
+  extra turns fetching redundant raw `FIND(?a)` audit rows.
+- In KQL, `PROPOSITION (id: ...)` and `{id: ...}` matchers require a string
+  literal or `:param`, never a `?var` (join variables with
+  `?p PROPOSITION (?s, ?pred, ?o)` and `?a ASSERTION {proposition: ?p}`).
 - A plain `/recall` or `/recall_structured` call carries no receipt barrier and no
   expandable basis; only the Memory Interface endpoint does. State relevant
   limitations.

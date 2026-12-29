@@ -686,6 +686,11 @@ UPSERT CONCEPT ?alice { MATCH {type: "Person", key: :counterparty} SET FIELDS {n
 
 `context.agent` is who sent the conversation, not who said anything in it.
 
+Preserve technical identifiers, slugs, hyphenated or snake_case option values,
+CLI/tool/package/theme names, cloud regions, and port numbers **verbatim** in
+`Concept.name` (for example `solarized-dark`, `node-test-runner`, `eu-central-1`,
+`cargo-nextest`); do not reformat exact identifiers into Title Case with spaces.
+
 ## A.2 Tools
 
 - `kip_reference` — read embedded protocol documentation by document and section;

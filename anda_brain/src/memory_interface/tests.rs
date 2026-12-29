@@ -2654,3 +2654,92 @@ async fn belief_slot_trace_populates_readable_accepted_proposition_items() {
     );
     f.space.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn partial_batch_and_turn_limit_still_recover_verified_belief_slot_items() {
+    let f = fixture("mi_partial_turn_limit").await;
+    f.space
+        .update(crate::types::UpdateSpaceInput {
+            memory_policy: Some(crate::types::MemoryPolicy {
+                recall_max_rounds: 2,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let created = anda_kip::execute_request(
+        f.space.memory.nexus().as_ref(),
+        &crate::kip::request(
+            r#"MUTATE {
+                CREATE CONCEPT ?alice { TYPE "Person" NAME "Alice" }
+                CREATE CONCEPT ?runner { TYPE "Choice" NAME "node-test-runner" SET ATTRIBUTES {kind: "test_runner"} }
+                CREATE EVIDENCE ?e1 {
+                    SET FIELDS {
+                        evidence_class: "user_statement",
+                        payload: "Alice prefers node-test-runner",
+                        observed_at: "2026-11-02T10:00:00.000Z"
+                    }
+                }
+                ASSERT ?a1 (?alice, "prefers", ?runner) {
+                    by: ?alice,
+                    mode: "stated",
+                    evidence: ?e1,
+                    at: "2026-11-02T10:00:00.000Z"
+                }
+            }"#,
+        ),
+    )
+    .await;
+    assert!(crate::kip::succeeded(&created), "{created:?}");
+    let alice = crate::kip::ok_result(&created).unwrap()["handles"]["alice"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Turn 1: partial batch where op 1 BELIEF SLOT succeeds and op 2 fails at runtime
+    // (returning a KIP "status": "partial" envelope with tool.is_error = true).
+    f.script.push(Step::Read(json!({
+        "operations": [
+            format!(r#"FIND(?s) WHERE {{ ?a CONCEPT {{id: "{alice}"}} ?s BELIEF SLOT (?a, "prefers", "test_runner") }}"#),
+            r#"FIND(?c) WHERE { ?c CONCEPT {type: "NonexistentDraftType"} }"#
+        ]
+    })));
+    // Turn 2: another tool call exhausts recall_max_rounds (2) -> TurnLimit failure.
+    f.script.read("DESCRIBE PRIMER");
+
+    let recalled = f
+        .space
+        .memory_request(
+            NS,
+            false,
+            request(
+                "recall",
+                None,
+                None,
+                json!({"mode": "answer", "query": "Which test_runner does Alice prefer?"}),
+            ),
+        )
+        .await;
+    assert_eq!(recalled.status, Status::Partial, "{recalled:?}");
+    let b = briefing(&recalled);
+    assert!(
+        !b.coverage.complete,
+        "turn-capped recall must stay incomplete"
+    );
+    assert!(!b.coverage.action_eligible);
+    assert!(
+        b.uncertainties
+            .iter()
+            .any(|u| u.contains("did not complete")),
+        "missing turn-limit uncertainty: {:?}",
+        b.uncertainties
+    );
+    assert!(
+        b.summary.contains("node-test-runner")
+            && b.items.iter().any(|i| i.text.contains("node-test-runner")),
+        "verified BELIEF SLOT item should survive partial batch + turn limit: {b:?}"
+    );
+    f.space.close().await.unwrap();
+}

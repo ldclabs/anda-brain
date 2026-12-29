@@ -175,6 +175,13 @@ fn reference_id(value: &Json) -> Option<&str> {
     value.as_str().or_else(|| value["id"].as_str())
 }
 
+fn is_partial_kip_batch(output: Option<&Json>) -> bool {
+    output.is_some_and(|v| {
+        v.get("kip").and_then(Json::as_str) == Some("2.0")
+            && v.get("status").and_then(Json::as_str) == Some("partial")
+    })
+}
+
 /// Walks successful tool outputs for `BELIEF` / `BELIEF SLOT` projection
 /// objects carrying a `proposition_id` with an active (`accepted` or
 /// `contested`) status so `memory_recall` still emits human-readable Fact
@@ -190,6 +197,24 @@ fn collect_projected_propositions(value: &Json, visit: &mut impl FnMut(&str)) {
             if map.get("error").is_some_and(|e| !e.is_null())
                 || map.get("status").and_then(Json::as_str) == Some("failed")
             {
+                return;
+            }
+            if map.contains_key("kip") {
+                if map.get("kip").and_then(Json::as_str) != Some("2.0")
+                    || !matches!(
+                        map.get("status").and_then(Json::as_str),
+                        Some("succeeded" | "partial")
+                    )
+                {
+                    return;
+                }
+                if let Some(Json::Array(results)) = map.get("results") {
+                    for result in results {
+                        if result.get("status").and_then(Json::as_str) == Some("succeeded") {
+                            collect_projected_propositions(result, visit);
+                        }
+                    }
+                }
                 return;
             }
             if let Some(Json::String(prop_id)) = map.get("proposition_id")
@@ -656,12 +681,17 @@ impl Space {
             }
             let as_of = Some(snapshot_seq);
             match pass {
-                Ok(Ok(output)) if output.failed_reason.is_none() => {
+                Ok(Ok(output)) => {
+                    let pass_failed = output.failed_reason.is_some();
+                    if let Some(reason) = output.failed_reason {
+                        evidence_plan = Plan::failed("unsupported");
+                        uncertainties.push(format!("the recall pass did not complete: {reason}"));
+                    }
                     // The public memory citations intentionally omit Evidence;
                     // scope and summary checks must inspect the full read trace.
-                    // Reuse `output.chat_history` directly when intact (no
-                    // compaction dropped earlier turns), avoiding a redundant
-                    // DB fetch + JSON deserialization of the conversation.
+                    // Even when a pass hits a turn limit, harvest verified
+                    // in-scope reads already completed before stopping (never
+                    // adopting unverified prose when `pass_failed` is true).
                     let mut reads = std::collections::BTreeMap::new();
                     let trace = if crate::agents::runner_history_is_complete(&output.chat_history) {
                         Some(crate::assess::RecallTrace::from_messages(
@@ -689,7 +719,9 @@ impl Space {
                         };
                     }
                     if let Some(trace) = trace {
-                        for tool in trace.tools.iter().filter(|t| t.is_error != Some(true)) {
+                        for tool in trace.tools.iter().filter(|t| {
+                            t.is_error != Some(true) || is_partial_kip_batch(t.output.as_ref())
+                        }) {
                             if let Some(value) = &tool.output {
                                 crate::assess::collect_element_objects(value, &mut |id, row| {
                                     reads.insert(id.to_string(), version_of(&json!(row)));
@@ -725,16 +757,12 @@ impl Space {
                             None => {}
                         }
                     }
-                    if !dropped {
+                    if !pass_failed && !dropped {
                         summary = output.content;
                     }
-                }
-                Ok(Ok(output)) => {
-                    evidence_plan = Plan::failed("unsupported");
-                    uncertainties.push(format!(
-                        "the recall pass did not complete: {}",
-                        output.failed_reason.unwrap_or_default()
-                    ));
+                    if pass_failed {
+                        dropped = false;
+                    }
                 }
                 Ok(Err(error)) => {
                     evidence_plan = Plan::failed("unsupported");
