@@ -4,8 +4,15 @@ Guidance for coding agents working in this repository.
 
 ## Agent Workflow
 
-- Work independently as the current agent. Do not spawn or delegate work to
-  subagents.
+- For routine, self-contained edits, work directly as the current agent without
+  unnecessary delegation. Multi-agent workflows and subagents (`/boost`,
+  `/teamwork`, `/swarm`, `run_workflow`, or explicit user authorization) are
+  encouraged for complex architecture reviews, cross-repository full-stack
+  alignment (`KIP` / `anda-db` / `anda-brain`), independent read-only
+  conformance or invariant verification, and iterative dogfooding/evaluation
+  loops. Prevent concurrent overlapping edits to shared files, and serialize
+  asset sync or codegen (`scripts/sync-kip-assets.mjs`, `codegen:prompts`) in a
+  single coordinating agent.
 - Before editing, run `git status --short`, confirm the current branch, and
   inspect existing diffs in the files you intend to change. Preserve the user's
   existing work; do not overwrite or revert unrelated files or changes.
