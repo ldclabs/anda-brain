@@ -544,6 +544,25 @@ impl Space {
                     if nexus.store.get_element(parsed).await?.state() == "purged" {
                         continue;
                     }
+                    // Never pre-purge a Concept referenced by an active Proposition
+                    // before `product_delete`, or `authorized_cascade` would erase
+                    // the Proposition before `product_delete` reads it.
+                    let mut has_active_prop = false;
+                    for r in nexus.store.referrers(DEFAULT_SPACE, parsed).await? {
+                        if r.kind == anda_kip::ElementKind::Proposition
+                            && nexus
+                                .store
+                                .get_element(r)
+                                .await
+                                .is_ok_and(|el| el.state() != "purged")
+                        {
+                            has_active_prop = true;
+                            break;
+                        }
+                    }
+                    if has_active_prop {
+                        continue;
+                    }
                     let response = self
                         .run_kip_settlement(crate::kip::request_with(
                             "PURGE :id REFERENCE POLICY \"authorized_cascade\" CONFIRM \"PURGE\"",
@@ -1109,8 +1128,7 @@ impl Space {
                         let type_name = c.schema_ref.rsplit('/').next().unwrap_or("");
                         if type_name == "Choice" {
                             candidate_choices.insert(cur_id.clone());
-                        }
-                        if !matches!(type_name, "Person" | "Organization" | "SelfModel") {
+                        } else if !matches!(type_name, "Person" | "Organization" | "SelfModel") {
                             owned_dependents.insert(cur_id.clone());
                         }
                     }

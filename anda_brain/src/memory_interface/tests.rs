@@ -2497,7 +2497,7 @@ async fn semantic_forget_purges_activity_outputs_and_orphaned_choice_concepts() 
             CREATE CONCEPT ?ev { TYPE "Event" NAME "Codename note" SET ATTRIBUTES {event_class: "statement", summary: "codename-zephyr-7741", started_at: "2026-09-01T00:05:00.000Z"} }
             CREATE ACTIVITY ?act {
                 SET FIELDS {activity_class: "extraction", status: "completed"}
-                SET STRUCTURAL {("inputs", :msg1) ("outputs", ?ev) ("outputs", ?a)}
+                SET STRUCTURAL {("inputs", :msg1) ("outputs", ?ev) ("outputs", ?choice) ("outputs", ?a)}
             }
         }"#,
     );
