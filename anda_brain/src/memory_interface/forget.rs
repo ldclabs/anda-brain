@@ -503,6 +503,86 @@ impl Space {
                 }
                 claims.sort();
                 claims.dedup();
+                let (extra_dependents, candidate_choices) = self
+                    .semantic_closure_before_delete(&claims, &evidence_targets)
+                    .await?;
+                owned_concepts.extend(extra_dependents);
+
+                // Refuse early with zero writes if any element in the semantic
+                // closure carries an active legal hold.
+                for id in claims
+                    .iter()
+                    .chain(evidence_targets.iter())
+                    .chain(owned_concepts.iter())
+                {
+                    if self.held(id).await {
+                        return self
+                            .finish_plan(
+                                namespace,
+                                receipt_ref,
+                                "semantic_forgetting",
+                                nexus_targets,
+                                host_surfaces,
+                                source_roots,
+                                ForgetStatus::Blocked,
+                                format!("a legal hold retains {id} or its closure"),
+                            )
+                            .await;
+                    }
+                }
+
+                // Purge owned narrative/work Concept dependents before
+                // `product_delete` so direct `Concept -> Evidence` edges do
+                // not trigger `product_prepare`'s conservative Concept guard.
+                let pre_purge_concepts: Vec<String> = owned_concepts
+                    .iter()
+                    .filter(|id| id.starts_with("C-"))
+                    .cloned()
+                    .collect();
+                for id in pre_purge_concepts {
+                    let parsed: ElementId = id.parse()?;
+                    if nexus.store.get_element(parsed).await?.state() == "purged" {
+                        continue;
+                    }
+                    let response = self
+                        .run_kip_settlement(crate::kip::request_with(
+                            "PURGE :id REFERENCE POLICY \"authorized_cascade\" CONFIRM \"PURGE\"",
+                            crate::kip::param("id", id.as_str()),
+                        ))
+                        .await
+                        .map_err(kip_error)?;
+                    if !crate::kip::succeeded(&response) {
+                        let error = crate::kip::error_message(&response);
+                        if error.contains("LegalHold") || error.contains("legal hold") {
+                            return self
+                                .finish_plan(
+                                    namespace,
+                                    receipt_ref,
+                                    "semantic_forgetting",
+                                    nexus_targets,
+                                    host_surfaces,
+                                    source_roots,
+                                    ForgetStatus::Blocked,
+                                    format!("a legal hold retains {id}"),
+                                )
+                                .await;
+                        }
+                        return Err(KipError::internal_error(error));
+                    }
+                    for change in crate::kip::ok_result(&response)
+                        .and_then(|r| r.get("changes"))
+                        .and_then(Json::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter(|change| change["op"] == "purge")
+                    {
+                        if let Some(purged) = change["id"].as_str() {
+                            nexus_targets.push(target(purged, "element", "erased"));
+                            erased_ids.insert(purged.to_string());
+                        }
+                    }
+                }
+
                 for claim in &claims {
                     if erased_ids.contains(claim) {
                         continue;
@@ -541,6 +621,45 @@ impl Space {
                             nexus_targets.push(target(claim, "element", "pending"));
                         }
                         Err(error) => return Err(kip_error(error)),
+                    }
+                }
+                // Purge Choice Concepts left completely unreferenced after
+                // their Proposition(s) were erased so forgotten values cannot
+                // survive as orphan Concept rows.
+                for choice_id in candidate_choices {
+                    if erased_ids.contains(&choice_id) {
+                        continue;
+                    }
+                    let Ok(parsed) = choice_id.parse::<ElementId>() else {
+                        continue;
+                    };
+                    if nexus
+                        .store
+                        .get_element(parsed)
+                        .await
+                        .is_ok_and(|el| el.state() == "purged")
+                    {
+                        continue;
+                    }
+                    let referrers = nexus.store.referrers(DEFAULT_SPACE, parsed).await?;
+                    let mut still_referenced = false;
+                    for r in referrers {
+                        let rid = r.to_string();
+                        if erased_ids.contains(&rid) || owned_concepts.contains(&rid) {
+                            continue;
+                        }
+                        if nexus
+                            .store
+                            .get_element(r)
+                            .await
+                            .is_ok_and(|el| el.state() != "purged")
+                        {
+                            still_referenced = true;
+                            break;
+                        }
+                    }
+                    if !still_referenced {
+                        owned_concepts.insert(choice_id);
                     }
                 }
                 // Anything the product deletion did not reach: the target
@@ -885,7 +1004,7 @@ impl Space {
                         .await
                         && matches!(
                             row.schema_ref.rsplit('/').next(),
-                            Some("Event" | "Insight" | "Experience" | "Commitment")
+                            Some("Event" | "Insight" | "Experience" | "Commitment" | "SleepTask")
                         )
                     {
                         if trace.created.contains(reference) {
@@ -920,6 +1039,147 @@ impl Space {
             }
         }
         Ok(found)
+    }
+
+    /// Collects Activity-linked owned dependents and candidate orphan `Choice`
+    /// Concepts before `product_delete` purges the Proposition and Activity rows.
+    async fn semantic_closure_before_delete(
+        &self,
+        claims: &[String],
+        evidence_targets: &[String],
+    ) -> Result<(BTreeSet<String>, BTreeSet<String>), KipError> {
+        let nexus = self.memory.nexus();
+        let mut seed_evidence: BTreeSet<String> = evidence_targets.iter().cloned().collect();
+        let mut owned_dependents: BTreeSet<String> = BTreeSet::new();
+        let mut candidate_choices: BTreeSet<String> = BTreeSet::new();
+
+        let inspect_proposition_choice = async |prop_id: &str, choices: &mut BTreeSet<String>| {
+            if let Ok(parsed) = prop_id.parse::<ElementId>()
+                && let Ok(Element::Proposition(prop)) = nexus.store.get_element(parsed).await
+                && let Some(obj_id) = prop.object.as_str().or_else(|| prop.object["id"].as_str())
+                && let Ok(obj_parsed) = obj_id.parse::<ElementId>()
+                && obj_parsed.kind == anda_kip::ElementKind::Concept
+                && let Ok(Element::Concept(c)) = nexus.store.get_element(obj_parsed).await
+                && c.schema_ref.rsplit('/').next() == Some("Choice")
+            {
+                choices.insert(obj_id.to_string());
+            }
+        };
+
+        for claim in claims {
+            if let Ok(parsed) = claim.parse::<ElementId>()
+                && let Ok(Element::Assertion(row)) = nexus.store.get_element(parsed).await
+            {
+                seed_evidence.extend(row.evidence_ids.iter().cloned());
+                inspect_proposition_choice(&row.proposition_id, &mut candidate_choices).await;
+            }
+        }
+        for ev_id in &seed_evidence {
+            if let Ok(parsed) = ev_id.parse::<ElementId>()
+                && let Ok(refs) = nexus.store.referrers(DEFAULT_SPACE, parsed).await
+            {
+                for r in refs {
+                    if let Ok(Element::Assertion(row)) = nexus.store.get_element(r).await {
+                        inspect_proposition_choice(&row.proposition_id, &mut candidate_choices)
+                            .await;
+                    }
+                }
+            }
+        }
+
+        let mut queue: Vec<(String, bool)> =
+            seed_evidence.iter().map(|id| (id.clone(), false)).collect();
+        let mut visited: BTreeSet<(String, bool)> = BTreeSet::new();
+        while let Some((cur_id, from_output)) = queue.pop() {
+            if visited.len() >= 256 || !visited.insert((cur_id.clone(), from_output)) {
+                continue;
+            }
+            let Ok(parsed) = cur_id.parse::<ElementId>() else {
+                continue;
+            };
+            let Ok(cur_el) = nexus.store.get_element(parsed).await else {
+                continue;
+            };
+            if cur_el.state() == "purged" {
+                continue;
+            }
+            if from_output {
+                match &cur_el {
+                    Element::Concept(c) => {
+                        let type_name = c.schema_ref.rsplit('/').next().unwrap_or("");
+                        if type_name == "Choice" {
+                            candidate_choices.insert(cur_id.clone());
+                        }
+                        if !matches!(type_name, "Person" | "Organization" | "SelfModel") {
+                            owned_dependents.insert(cur_id.clone());
+                        }
+                    }
+                    Element::Activity(act) => {
+                        owned_dependents.insert(cur_id.clone());
+                        for out in &act.outputs {
+                            if let Some(out_id) = out.as_str().or_else(|| out["id"].as_str()) {
+                                queue.push((out_id.to_string(), true));
+                            }
+                        }
+                    }
+                    Element::Assertion(_) | Element::Proposition(_) | Element::Evidence(_) => {
+                        owned_dependents.insert(cur_id.clone());
+                    }
+                }
+            }
+
+            let expand_refs = matches!(
+                cur_el,
+                Element::Evidence(_)
+                    | Element::Activity(_)
+                    | Element::Assertion(_)
+                    | Element::Proposition(_)
+            ) || owned_dependents.contains(&cur_id);
+            if !expand_refs {
+                continue;
+            }
+
+            let Ok(referrers) = nexus.store.referrers(DEFAULT_SPACE, parsed).await else {
+                continue;
+            };
+            for ref_id in referrers {
+                let Ok(ref_el) = nexus.store.get_element(ref_id).await else {
+                    continue;
+                };
+                if ref_el.state() == "purged" {
+                    continue;
+                }
+                let rid = ref_id.to_string();
+                match &ref_el {
+                    Element::Activity(act) => {
+                        owned_dependents.insert(rid.clone());
+                        queue.push((rid, false));
+                        for out in &act.outputs {
+                            if let Some(out_id) = out.as_str().or_else(|| out["id"].as_str()) {
+                                queue.push((out_id.to_string(), true));
+                            }
+                        }
+                    }
+                    Element::Concept(c) => {
+                        if matches!(
+                            c.schema_ref.rsplit('/').next(),
+                            Some("Event" | "Insight" | "Experience" | "Commitment" | "SleepTask")
+                        ) {
+                            owned_dependents.insert(rid.clone());
+                            queue.push((rid, false));
+                        }
+                    }
+                    Element::Assertion(_) | Element::Proposition(_) => {
+                        if owned_dependents.contains(&cur_id) {
+                            owned_dependents.insert(rid.clone());
+                            queue.push((rid, false));
+                        }
+                    }
+                    Element::Evidence(_) => {}
+                }
+            }
+        }
+        Ok((owned_dependents, candidate_choices))
     }
 
     /// Deletes one claim's closure through the product path, returning the

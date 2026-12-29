@@ -2418,3 +2418,149 @@ async fn a_current_recall_reads_no_version_log() {
     assert!(log.stats().get_count > before);
     f.space.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn semantic_forget_purges_activity_outputs_and_orphaned_choice_concepts() {
+    let f = fixture("mi_forget_activity_choice").await;
+    let source1 = f
+        .space
+        .stage_memory_source(
+            NS,
+            StageSourceInput {
+                messages: vec![Message {
+                    role: "user".into(),
+                    content: vec!["Alice prefers bun for package_manager.".to_string().into()],
+                    ..Default::default()
+                }],
+                observed_at: Some("2026-09-01T00:00:00.000Z".into()),
+                kind: SourceKind::Message,
+                order: None,
+                idempotency_key: "fc1".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .source_ref;
+    f.script.write(
+        r#"MUTATE {
+            UPSERT CONCEPT ?alice { MATCH {type: "Person", key: "alice"} SET FIELDS {name: "Alice"} }
+            UPSERT CONCEPT ?bun { MATCH {type: "Choice", key: "bun"} SET FIELDS {name: "bun"} SET ATTRIBUTES {kind: "package_manager"} }
+            ASSERT ?a (?alice, "prefers", ?bun) { by: ?alice, mode: "stated", evidence: :msg1, at: "2026-09-01T00:00:00.000Z" }
+        }"#,
+    );
+    f.script.done();
+    let obs1 = f
+        .space
+        .memory_request(
+            NS,
+            true,
+            request(
+                "observe",
+                Some("obs:fc1"),
+                None,
+                json!({"source_ref": source1}),
+            ),
+        )
+        .await;
+    let p1 = wait_available(&f.space, &obs1.receipt.unwrap().receipt_ref).await;
+    assert_eq!(p1.phase, Phase::Available, "{p1:?}");
+    assert_eq!(p1.disposition, Some(wire::Disposition::Formed), "{p1:?}");
+
+    let source2 = f
+        .space
+        .stage_memory_source(
+            NS,
+            StageSourceInput {
+                messages: vec![Message {
+                    role: "user".into(),
+                    content: vec![
+                        "Alice prefers codename-zephyr-7741 for prototype_codename."
+                            .to_string()
+                            .into(),
+                    ],
+                    ..Default::default()
+                }],
+                observed_at: Some("2026-09-01T00:05:00.000Z".into()),
+                kind: SourceKind::Message,
+                order: None,
+                idempotency_key: "fc2".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .source_ref;
+    f.script.write(
+        r#"MUTATE {
+            UPSERT CONCEPT ?alice { MATCH {type: "Person", key: "alice"} SET FIELDS {name: "Alice"} }
+            UPSERT CONCEPT ?choice { MATCH {type: "Choice", key: "codename-zephyr-7741"} SET FIELDS {name: "codename-zephyr-7741"} SET ATTRIBUTES {kind: "prototype_codename"} }
+            ASSERT ?a (?alice, "prefers", ?choice) { by: ?alice, mode: "stated", evidence: :msg1, at: "2026-09-01T00:05:00.000Z" }
+            CREATE CONCEPT ?ev { TYPE "Event" NAME "Codename note" SET ATTRIBUTES {event_class: "statement", summary: "codename-zephyr-7741", started_at: "2026-09-01T00:05:00.000Z"} }
+            CREATE ACTIVITY ?act {
+                SET FIELDS {activity_class: "extraction", status: "completed"}
+                SET STRUCTURAL {("inputs", :msg1) ("outputs", ?ev) ("outputs", ?a)}
+            }
+        }"#,
+    );
+    f.script.done();
+    let obs2 = f
+        .space
+        .memory_request(
+            NS,
+            true,
+            request(
+                "observe",
+                Some("obs:fc2"),
+                None,
+                json!({"source_ref": source2}),
+            ),
+        )
+        .await;
+    let p2 = wait_available(&f.space, &obs2.receipt.unwrap().receipt_ref).await;
+    assert_eq!(p2.phase, Phase::Available, "{p2:?}");
+    assert_eq!(p2.disposition, Some(wire::Disposition::Formed), "{p2:?}");
+
+    let rows = claims(&f.space, "codename-zephyr-7741").await;
+    let target_assertion = rows[0]["id"].as_str().unwrap().to_string();
+    let forgot = f
+        .space
+        .memory_request(
+            NS,
+            true,
+            request(
+                "forget",
+                Some("forget:fc2"),
+                None,
+                json!({"target_ref": target_assertion, "mode": "semantic"}),
+            ),
+        )
+        .await;
+    assert_eq!(forgot.status, Status::Succeeded, "{forgot:?}");
+    assert_eq!(forgot.result.as_ref().unwrap()["status"], "completed");
+
+    // Orphaned Choice and Activity-linked Event must both be purged while Alice and bun stay active.
+    let concepts = f
+        .space
+        .execute_kip_readonly(crate::kip::request(
+            "FIND(?c.name) WHERE { ?c CONCEPT {} } LIMIT 50",
+        ))
+        .await
+        .unwrap();
+    let names: Vec<String> = crate::kip::ok_result(&concepts)
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    assert!(names.iter().any(|n| n == "Alice"), "{names:?}");
+    assert!(names.iter().any(|n| n == "bun"), "{names:?}");
+    assert!(
+        !names.iter().any(|n| n == "codename-zephyr-7741"),
+        "orphaned Choice survived forget: {names:?}"
+    );
+    assert!(
+        !names.iter().any(|n| n == "Codename note"),
+        "Activity-linked Event survived forget: {names:?}"
+    );
+    f.space.close().await.unwrap();
+}
