@@ -248,6 +248,13 @@ fn dependency_caveat(row: &Json) -> Option<String> {
     matches!(status, "needs_review" | "unverifiable").then(|| status.to_string())
 }
 
+fn is_sole_missing_basis_reason(validity: &Json) -> bool {
+    validity["reasons"].as_array().is_some_and(|reasons| {
+        reasons.len() == 1
+            && reasons[0].as_str() == Some("exact producing DependencyBasis unavailable")
+    })
+}
+
 impl Space {
     async fn rows(&self, request: anda_kip::Request) -> Result<Vec<Json>, KipError> {
         Ok(self.live_rows(request, None).await?.unwrap_or_default())
@@ -346,6 +353,120 @@ impl Space {
         let row = self.element_row(id, as_of).await;
         cache.rows.lock().insert(key, row.clone());
         row
+    }
+
+    /// Distinguishes genuine derived artifacts (consolidated from upstream
+    /// mutable Assertions/Concepts or carrying a `DependencyBasis`) from
+    /// first-hand `Insight`s directly extracted by Formation from intact raw
+    /// `Evidence`. Any actual `"needs_review"` state or upstream mutable
+    /// premise without `DependencyBasis` continues to raise a caveat.
+    async fn effective_dependency_caveat(
+        &self,
+        cache: &ReadCache,
+        row: &Json,
+        as_of: Option<u64>,
+    ) -> Option<String> {
+        let status = dependency_caveat(row)?;
+        if status != "unverifiable" {
+            return Some(status);
+        }
+        let validity = &row["_system"]["dependency_validity"];
+        let is_insight =
+            row["kind"] == "concept" && row["schema_ref"].as_str().map(local) == Some("Insight");
+        if !is_insight
+            || row["_system"]["state"] != "active"
+            || row["_system"]["recording_validity"]["status"] == "invalidated"
+            || !is_sole_missing_basis_reason(validity)
+        {
+            return Some(status);
+        }
+        if let Some(structural) = row["structural"].as_object() {
+            for (edge, targets) in structural {
+                if local(edge) == "derived_from"
+                    && targets
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(reference_id)
+                        .any(|r| !r.starts_with("E-"))
+                {
+                    return Some(status);
+                }
+            }
+        }
+        let Some(id) = row["id"].as_str() else {
+            return Some(status);
+        };
+        let Ok(activities) = self
+            .rows_as_of(as_of, |at| {
+                kip::request_with(
+                    format!(
+                        "FIND(?x) WHERE {{ ?x ACTIVITY {{}} STRUCTURAL (?x, \"outputs\", :target) }}{at} LIMIT 16"
+                    ),
+                    kip::param("target", json!({"id": id})),
+                )
+            })
+            .await
+        else {
+            return Some(status);
+        };
+        if activities.len() >= 16 {
+            return Some(status);
+        }
+
+        let mut evidence_ids: Vec<String> = row["governance"]["authority_lineage"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Json::as_str)
+            .filter(|r| r.starts_with("E-"))
+            .map(str::to_string)
+            .collect();
+
+        for act in &activities {
+            let class = act["activity_class"].as_str().unwrap_or("");
+            if !matches!(class, "extraction" | "reflection") {
+                return Some(status);
+            }
+            if act["facets"]
+                .as_object()
+                .is_some_and(|f| f.keys().any(|k| local(k) == "DependencyBasis"))
+            {
+                return Some(status);
+            }
+            let inputs = act["inputs"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            if inputs.is_empty() && evidence_ids.is_empty() {
+                return Some(status);
+            }
+            for input in inputs {
+                let Some(inp_id) = reference_id(input) else {
+                    return Some(status);
+                };
+                if !inp_id.starts_with("E-") {
+                    return Some(status);
+                }
+                if !evidence_ids.iter().any(|e| e == inp_id) {
+                    evidence_ids.push(inp_id.to_string());
+                }
+            }
+        }
+
+        for ev_id in &evidence_ids {
+            let Some(ev) = self.cached_row(cache, ev_id, as_of).await else {
+                return Some("unverifiable".to_string());
+            };
+            if ev["kind"] != "evidence" {
+                return Some("unverifiable".to_string());
+            }
+            if ev["_system"]["state"] != "active"
+                || ev["lifecycle"]["status"] == "corrected"
+                || ev["status"] == "corrected"
+                || ev["_system"]["recording_validity"]["status"] == "invalidated"
+            {
+                return Some("needs_review".to_string());
+            }
+        }
+        None
     }
 
     /// Whether every read of a pass still answers the same, so that the prose
@@ -659,18 +780,23 @@ impl Space {
         } else if let Some(query) = input.query.as_deref().filter(|q| !q.trim().is_empty()) {
             let remaining = until.saturating_duration_since(tokio::time::Instant::now());
             let prompt = recall_prompt(query, mode, &scope, valid_at.as_deref(), as_of, &input);
-            let pass = tokio::time::timeout(
-                remaining,
-                crate::boxed(self.query(
-                    crate::agents::SELF_USER_ID,
-                    StringOr::Value(BrainRecallInput {
-                        query: prompt,
-                        context: None,
-                        budget: None,
-                    }),
-                )),
-            )
-            .await;
+            let pass = if remaining.is_zero() {
+                Err(())
+            } else {
+                tokio::time::timeout(
+                    remaining,
+                    crate::boxed(self.query(
+                        crate::agents::SELF_USER_ID,
+                        StringOr::Value(BrainRecallInput {
+                            query: prompt,
+                            context: None,
+                            budget: None,
+                        }),
+                    )),
+                )
+                .await
+                .map_err(|_| ())
+            };
             // The pass takes seconds and a Space keeps forming memory
             // meanwhile. Without a fixed sequence the briefing reports the
             // Space as the pass left it: the host re-reads everything it
@@ -831,11 +957,14 @@ impl Space {
         // Dependencies: every returned derived item's own validity.
         let mut unverified = Vec::new();
         let mut dependency_warnings = Vec::new();
-        for candidate in &candidates {
+        for candidate in &mut candidates {
+            let mut candidate_invalid = false;
             for (id, _) in &candidate.pins {
                 if let Some(row) = self.cached_row(&cache, id, as_of).await
-                    && let Some(status) = dependency_caveat(&row)
+                    && let Some(status) =
+                        crate::boxed(self.effective_dependency_caveat(&cache, &row, as_of)).await
                 {
+                    candidate_invalid = true;
                     let note = format!(
                         "{id} depends on memory that changed ({status}); review before relying on it"
                     );
@@ -854,6 +983,15 @@ impl Space {
                         required: true,
                     });
                 }
+            }
+            if candidate_invalid
+                && candidate
+                    .pins
+                    .first()
+                    .is_some_and(|(id, _)| id.starts_with("C-"))
+                && matches!(candidate.item.role, ItemRole::Fact | ItemRole::Constraint)
+            {
+                candidate.item.epistemic_status = EpistemicStatus::Uncertain;
             }
         }
         candidates.extend(dependency_warnings);
@@ -917,9 +1055,9 @@ impl Space {
                 .await
             }
         };
-        let summary_for = |kept: usize| {
+        let summary_for = |kept: usize, summary_cap: usize| {
             if !summary.trim().is_empty() {
-                return truncate(&summary, 4096);
+                return truncate(&summary, summary_cap);
             }
             if kept == 0 && !candidates.is_empty() {
                 return "Memory items did not fit the output budget.".to_string();
@@ -944,7 +1082,7 @@ impl Space {
         // Required items sort first, so a briefing keeps a prefix of the
         // candidates; every optional item past it marks its channel truncated
         // by the budget.
-        let briefing_of = |kept: usize| {
+        let briefing_of = |kept: usize, summary_cap: usize| {
             let mut plans = plans;
             for removed in &candidates[kept..] {
                 let channel = match removed.item.role {
@@ -978,7 +1116,7 @@ impl Space {
                 })
                 .collect();
             let briefing = Briefing {
-                summary: summary_for(kept),
+                summary: summary_for(kept, summary_cap),
                 items,
                 uncertainties: dedup(uncertainties.clone()),
                 basis_ref: basis_id.clone(),
@@ -991,14 +1129,34 @@ impl Space {
             };
             (briefing, plans)
         };
-        let fitting = |kept: usize| -> Result<Option<(Briefing, _)>, KipError> {
-            let (briefing, plans) = briefing_of(kept);
-            Ok((count_tokens(&briefing)? <= max_tokens as usize).then_some((briefing, plans)))
-        };
+        let fitting_at =
+            |kept: usize, summary_cap: usize| -> Result<Option<(Briefing, _)>, KipError> {
+                let (briefing, plans) = briefing_of(kept, summary_cap);
+                Ok((count_tokens(&briefing)? <= max_tokens as usize).then_some((briefing, plans)))
+            };
         let required = candidates.iter().take_while(|c| c.required).count();
-        let Some((kept, (mut briefing, plans))) =
-            crate::recall_budget::longest_fitting(required, candidates.len(), fitting)?
-        else {
+        // When the model produced a verbose narrative `summary`, compact that
+        // prose first before dropping structured channel items (which would
+        // mark channels incomplete and forfeit `action_eligible`).
+        let mut selected = None;
+        if !summary.trim().is_empty() && !candidates.is_empty() {
+            for cap in [4096, 1536, 640, 256] {
+                if let Some(pair) = fitting_at(candidates.len(), cap)? {
+                    selected = Some((candidates.len(), pair));
+                    break;
+                }
+            }
+        }
+        let fallback_cap = if !summary.trim().is_empty() && selected.is_none() {
+            512
+        } else {
+            4096
+        };
+        let fitting = |kept: usize| fitting_at(kept, fallback_cap);
+        let Some((kept, (mut briefing, plans))) = (match selected {
+            Some(found) => Some(found),
+            None => crate::recall_budget::longest_fitting(required, candidates.len(), fitting)?,
+        }) else {
             return Err(KipError::result_limit_exceeded(format!(
                 "the required constraints, warnings and coverage need more than {max_tokens} \
                  tokens under {}",
@@ -1773,20 +1931,25 @@ fn concept_item(row: &Json, required: bool) -> Option<Candidate> {
             format!("Constraint: {summary}"),
             true,
         ),
-        "Commitment" => (
-            ItemRole::Constraint,
-            EpistemicStatus::Accepted,
-            None,
-            format!(
-                "Open commitment ({}): {summary}{}",
-                attributes["status"].as_str().unwrap_or("pending"),
-                attributes["due_at"]
-                    .as_str()
-                    .map(|due| format!(", due {due}"))
-                    .unwrap_or_default()
-            ),
-            required,
-        ),
+        "Commitment" => {
+            let status = attributes["status"].as_str().unwrap_or("pending");
+            if !matches!(status, "pending" | "blocked") {
+                return None;
+            }
+            (
+                ItemRole::Constraint,
+                EpistemicStatus::Accepted,
+                None,
+                format!(
+                    "Open commitment ({status}): {summary}{}",
+                    attributes["due_at"]
+                        .as_str()
+                        .map(|due| format!(", due {due}"))
+                        .unwrap_or_default()
+                ),
+                required,
+            )
+        }
         "Experience" | "Event" => {
             let outcome = attributes["outcome_status"].as_str().unwrap_or("unknown");
             let failed = matches!(outcome, "failure" | "aborted");
@@ -1828,12 +1991,25 @@ fn concept_item(row: &Json, required: bool) -> Option<Candidate> {
         }
         "Insight" => (
             ItemRole::Fact,
-            EpistemicStatus::Uncertain,
+            EpistemicStatus::Accepted,
             None,
             format!("Insight: {summary}"),
             required,
         ),
         _ => return None,
+    };
+    let evidence_refs: Vec<String> = if type_name == "Insight" {
+        row["governance"]["authority_lineage"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Json::as_str)
+            .filter(|r| r.starts_with("E-"))
+            .take(32)
+            .map(str::to_string)
+            .collect()
+    } else {
+        vec![]
     };
     Some(Candidate {
         item: MemoryItem {
@@ -1841,7 +2017,7 @@ fn concept_item(row: &Json, required: bool) -> Option<Candidate> {
             text: truncate(&text, 4096),
             role,
             epistemic_status: status,
-            evidence_refs: vec![],
+            evidence_refs,
             action_eligible: false,
             standing,
         },

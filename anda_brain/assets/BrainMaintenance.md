@@ -761,6 +761,18 @@ where `:input_pins` lists `{id, version}` for every element cited in `("inputs",
 Keep cycles concise: batch read-only assessment queries into one `operations`
 array, and when `assessment.revised_roots` is empty do not spend extra turns
 retrofitting `dependency_validation` Activities onto unrevised Formation records.
+During Commitment review, compare every `pending` or `blocked` `Commitment`
+against newer `Event`s, `Assertion`s, and `Evidence` in the Space: when later
+records confirm that a `Commitment`'s completion criteria have been met (or
+explicitly cancelled), close it via
+`UPDATE :commitment_id SET ATTRIBUTES {status: "fulfilled", completed_at: :now} EXPECT VERSION :attr_version OF ATTRIBUTES`
+(or `status: "cancelled"`) so `SessionStart` and `recall` never keep surfacing
+stale completed commitments; archive redundant transient progress-blurb `Event`s
+(`TRANSITION :event_id TO "archived"`) once their episode is consolidated into a
+final `Event`, `Experience`, or `WorkingState`; and never write internal KML
+capture placeholders (`:msg1`, `:msg2`, `:orig`) into `WorkingState`, `Insight`,
+or `Event` `name`/`summary` prose (strip any legacy leaked `(:msgN)` / `（:msgN）`
+tags when refreshing summaries).
 Do not relabel incomplete traversal as complete or treat notes/history as current
 validated cognition. Refreshing mutable cognition needs its new version and
 producer; dependency_validation cannot replace an Assertion's original premises.

@@ -231,6 +231,36 @@ fn transition_is_activity(transition: &anda_kip::Transition) -> bool {
     )
 }
 
+/// Extracts an unambiguous speaker Concept key from staged `role == "user"`
+/// messages when the host supplied one (such as `"workspace_user"` or `"alice"`).
+fn inferred_source_counterparty(messages: &[anda_core::Message]) -> Option<String> {
+    let mut candidate: Option<&str> = None;
+    for msg in messages {
+        if msg.role != "user" {
+            continue;
+        }
+        let Some(raw) = msg.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if raw.len() > 128
+            || raw.chars().any(char::is_control)
+            || raw == "$self"
+            || matches!(
+                raw.to_ascii_lowercase().as_str(),
+                "user" | "assistant" | "system" | "tool"
+            )
+        {
+            continue;
+        }
+        match candidate {
+            None => candidate = Some(raw),
+            Some(prev) if prev == raw => {}
+            Some(_) => return None,
+        }
+    }
+    candidate.map(str::to_string)
+}
+
 /// The intent a Formation pass runs under, for the write gate.
 #[derive(Clone)]
 pub(crate) struct IntentState(pub Option<Arc<MemoryIntent>>);
@@ -521,10 +551,18 @@ impl Space {
             error: None,
         };
         let Some(id) = record.conversation else {
-            return Ok((
-                recorded(Some("intake is being recorded".into())),
-                record.clone(),
-            ));
+            let reason = if record.receipt.operation == Operation::Forget && record.result.is_some()
+            {
+                record
+                    .result
+                    .as_ref()
+                    .and_then(|r| r["summary"].as_str())
+                    .map(str::to_string)
+                    .or_else(|| Some("erasure coverage is partial".into()))
+            } else {
+                Some("intake is being recorded".into())
+            };
+            return Ok((recorded(reason), record.clone()));
         };
         let conversation = match self.memory.get_conversation(id).await {
             Ok(conversation) => conversation,
@@ -855,7 +893,9 @@ impl Space {
         loop {
             let notified = self.processing_notify.notified();
             let (progress, record) = self.settled(record).await?;
-            if progress.phase != wire::Phase::Recorded {
+            if progress.phase != wire::Phase::Recorded
+                || (record.receipt.operation == Operation::Forget && record.result.is_some())
+            {
                 return Ok((progress, record));
             }
             let remaining = until.saturating_duration_since(tokio::time::Instant::now());
@@ -1104,9 +1144,18 @@ impl Space {
         source: &sources::ResolvedSource,
         intent: MemoryIntent,
     ) -> Result<(), KipError> {
+        let mut context = source.host.as_ref().and_then(|host| host.context.clone());
+        if context
+            .as_ref()
+            .and_then(|ctx| ctx.counterparty.as_ref())
+            .is_none()
+            && let Some(actor) = inferred_source_counterparty(&source.messages)
+        {
+            context.get_or_insert_with(Default::default).counterparty = Some(actor);
+        }
         let input = crate::types::FormationInput {
             messages: source.messages.clone(),
-            context: source.host.as_ref().and_then(|host| host.context.clone()),
+            context,
             timestamp: Some(source.observed_at.clone()),
         };
         let output = self

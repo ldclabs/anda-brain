@@ -34,7 +34,7 @@ use anda_brain::{
     },
     parse_ed25519_pubkeys,
     payload::AppError,
-    space::AppState,
+    space::{AppState, AutoSleepConfig},
     types::ModelConfig as BrainModelConfig,
 };
 
@@ -156,6 +156,20 @@ struct Cli {
     /// Opt-in loopback-only conformance harness admin endpoints (never enable in production)
     #[arg(long, env = "ANDA_BRAIN_CONFORMANCE_HARNESS", default_value_t = false)]
     conformance_harness: bool,
+
+    /// Unmaintained Formation count that triggers automatic background sleep Maintenance
+    /// (defaults to 8 in `local` daemon mode; 0 disables)
+    #[arg(long, env = "BRAIN_AUTO_SLEEP_FORMATIONS")]
+    auto_sleep_formations: Option<u64>,
+
+    /// Formation idle window (milliseconds) that triggers automatic background sleep Maintenance
+    /// when unmaintained memory exists (defaults to 90000 in `local` daemon mode; 0 disables)
+    #[arg(long, env = "BRAIN_AUTO_SLEEP_IDLE_MS")]
+    auto_sleep_idle_ms: Option<u64>,
+
+    /// Poll interval (milliseconds) for background idle-window sleep checks (default 15000)
+    #[arg(long, env = "BRAIN_AUTO_SLEEP_TICK_MS")]
+    auto_sleep_tick_ms: Option<u64>,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -713,6 +727,7 @@ fn build_app_state(cli: &Cli) -> Result<(AppState, String), BoxError> {
         cli.sharding_idx,
     )
     .with_judge_model(judge_model_from_env())
+    .with_auto_sleep(auto_sleep_from_cli(cli))
     // One LLM budget for the whole process: the HTTP LLM routes and the MCP
     // LLM tools (HTTP and stdio alike) drain this same semaphore.
     .with_llm_concurrency(cli.llm_max_concurrency);
@@ -742,6 +757,25 @@ fn build_app_state(cli: &Cli) -> Result<(AppState, String), BoxError> {
     }
 
     Ok((app_state, db_type))
+}
+
+fn auto_sleep_from_cli(cli: &Cli) -> AutoSleepConfig {
+    let mut cfg = if matches!(cli.command, Some(Commands::Local { .. })) && !cli.conformance_harness
+    {
+        AutoSleepConfig::local_daemon_default()
+    } else {
+        AutoSleepConfig::default()
+    };
+    if let Some(formations) = cli.auto_sleep_formations {
+        cfg.formations_threshold = (formations > 0).then_some(formations);
+    }
+    if let Some(idle_ms) = cli.auto_sleep_idle_ms {
+        cfg.idle_window = (idle_ms > 0).then(|| Duration::from_millis(idle_ms));
+    }
+    if let Some(tick_ms) = cli.auto_sleep_tick_ms.filter(|&ms| ms > 0) {
+        cfg.tick_interval = Duration::from_millis(tick_ms);
+    }
+    cfg
 }
 
 /// Independent judge model for the service path (plan M9), from the same
@@ -1020,6 +1054,9 @@ mod tests {
             mcp_http_auto_create_space: false,
             mcp_http_auto_create_tier: 1,
             conformance_harness: false,
+            auto_sleep_formations: None,
+            auto_sleep_idle_ms: None,
+            auto_sleep_tick_ms: None,
             command: None,
         }
     }

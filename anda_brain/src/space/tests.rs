@@ -3748,6 +3748,68 @@ async fn hooks_schedule_maintenance_at_thresholds() {
     assert_eq!(space.maintenance_for_test().get_processed_at().full, 168);
 }
 
+#[tokio::test]
+async fn auto_sleep_idle_window_triggers_background_maintenance_once_per_formation_watermark() {
+    let app = test_app_state_with_final_model("auto_sleep_idle").with_auto_sleep(
+        crate::space::AutoSleepConfig {
+            formations_threshold: None,
+            idle_window: Some(Duration::from_millis(80)),
+            tick_interval: Duration::from_millis(50),
+        },
+    );
+    let cancel = CancellationToken::new();
+    let bg_app = app.clone();
+    let bg_cancel = cancel.clone();
+    let bg_handle = tokio::spawn(async move {
+        bg_app.start_background_tasks(bg_cancel).await;
+    });
+
+    let _ = create_loaded_space(&app, "auto_sleep_idle").await;
+    let space = app.load_space("auto_sleep_idle", false).await.unwrap();
+    space
+        .ingest(
+            SELF_USER_ID,
+            StringOr::Value(FormationInput {
+                messages: vec![Message {
+                    role: "user".into(),
+                    content: vec!["Remember we prefer cargo-nextest.".to_string().into()],
+                    ..Default::default()
+                }],
+                context: None,
+                timestamp: Some("2026-12-29T18:00:00.000Z".into()),
+            }),
+        )
+        .await
+        .unwrap();
+
+    // Wait for Formation + idle-window background Maintenance to complete without manual POST /maintenance.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if space.formation.get_processed() == Some(1)
+            && space.maintenance_for_test().get_processed_at().quick == 1
+            && !space.is_processing()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for idle-window auto-sleep maintenance: formation={:?}, maint={:?}",
+            space.formation.get_processed(),
+            space.maintenance_for_test().get_processed_at()
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(space.maintenance_for_test().get_processed(), Some(1));
+
+    // Additional idle ticks must NOT re-run maintenance when no new Formation arrived.
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    assert_eq!(space.maintenance_for_test().get_processed(), Some(1));
+
+    cancel.cancel();
+    bg_handle.await.unwrap();
+    space.close().await.unwrap();
+}
+
 /// M4 acceptance: an exported OKF bundle plus its manifest replays into
 /// an empty space with every document checksum intact.
 #[cfg(feature = "wiki")]

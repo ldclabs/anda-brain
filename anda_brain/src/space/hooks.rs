@@ -53,6 +53,31 @@ fn due_scope(
     .map(|(scope, ..)| scope)
 }
 
+fn due_scope_for(
+    formation_id: DocumentId,
+    at: &crate::types::MaintenanceAt,
+    auto_sleep: &AutoSleepConfig,
+    attempted: impl Fn(MaintenanceScope) -> DocumentId,
+) -> Option<MaintenanceScope> {
+    if let Some(every_quick) = auto_sleep.formations_threshold.filter(|&n| n > 0) {
+        let full_every = every_quick.saturating_mul(3).clamp(every_quick, 168);
+        let retry_after = every_quick.max(1);
+        let maintained = at.full.max(at.quick).max(at.daydream);
+        return [
+            (MaintenanceScope::Full, at.full, full_every),
+            (MaintenanceScope::Quick, maintained, every_quick),
+        ]
+        .into_iter()
+        .find(|(scope, processed, every)| {
+            let att = attempted(*scope);
+            formation_id >= processed + every
+                && (att <= *processed || formation_id >= att + retry_after)
+        })
+        .map(|(scope, ..)| scope);
+    }
+    due_scope(formation_id, at, attempted)
+}
+
 // grcov-excl-start: async_trait rewrites this impl into generated futures; behavior is covered by hook and agent scheduling tests.
 #[async_trait::async_trait]
 impl BrainHook for Hooks {
@@ -165,6 +190,9 @@ impl BrainHook for Hooks {
                 if conversation.status == ConversationStatus::Completed
                     && let Some(space) = self.space()
                 {
+                    space
+                        .last_formation_at_ms
+                        .store(space.clock.now_ms(), Ordering::Release);
                     space.miss_cache.clear();
                 }
             }
@@ -220,9 +248,10 @@ impl BrainHook for Hooks {
         if !space.automatic || space.engine.is_cancelled() {
             return None;
         }
-        let scope = due_scope(
+        let scope = due_scope_for(
             formation_id,
             &space.maintenance.get_processed_at(),
+            &space.auto_sleep,
             |scope| space.maintenance.get_attempted_at(scope),
         )?;
 
@@ -294,6 +323,42 @@ mod tests {
         };
         assert_eq!(
             due_scope(211, &done, full_failed),
+            Some(MaintenanceScope::Quick)
+        );
+    }
+
+    #[test]
+    fn auto_sleep_formations_threshold_schedules_quick_and_full_with_backoff() {
+        let cfg = AutoSleepConfig {
+            formations_threshold: Some(8),
+            idle_window: None,
+            tick_interval: Duration::from_secs(15),
+        };
+        let at = MaintenanceAt {
+            full: 1,
+            quick: 0,
+            daydream: 0,
+            start_at: 1000,
+        };
+        let never = |_| 0;
+        assert_eq!(due_scope_for(8, &at, &cfg, never), None);
+        assert_eq!(
+            due_scope_for(9, &at, &cfg, never),
+            Some(MaintenanceScope::Quick)
+        );
+        assert_eq!(
+            due_scope_for(25, &at, &cfg, never),
+            Some(MaintenanceScope::Full)
+        );
+
+        // Failed Quick at 9 backs off until 9 + 8 = 17.
+        let quick_failed = |scope| match scope {
+            MaintenanceScope::Quick => 9,
+            _ => 0,
+        };
+        assert_eq!(due_scope_for(16, &at, &cfg, quick_failed), None);
+        assert_eq!(
+            due_scope_for(17, &at, &cfg, quick_failed),
             Some(MaintenanceScope::Quick)
         );
     }

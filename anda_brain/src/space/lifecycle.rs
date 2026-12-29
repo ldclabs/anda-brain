@@ -37,12 +37,19 @@ impl AppState {
             let mut flush_tick = tokio::time::interval(flush_interval);
             flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             flush_tick.tick().await;
+            let sleep_enabled = self.auto_sleep.is_enabled();
+            let mut sleep_tick = tokio::time::interval(self.auto_sleep.effective_tick_interval());
+            sleep_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            sleep_tick.tick().await;
             loop {
                 tokio::select! {
                     biased;
                     _ = cancel_token.cancelled() => return,
                     _ = flush_tick.tick() => {
                         self.flush_and_evict_once(unix_ms(), idle_timeout_ms).await;
+                    }
+                    _ = sleep_tick.tick(), if sleep_enabled => {
+                        self.kick_auto_sleep_once().await;
                     }
                     _ = retry_tick.tick() => {
                         self.retry_closing_evictions(unix_ms(), idle_timeout_ms).await;
@@ -78,6 +85,24 @@ impl AppState {
             }
         }
         while tasks.join_next().await.is_some() {}
+    }
+
+    async fn kick_auto_sleep_once(&self) {
+        let entries: Vec<Arc<SpaceEntry>> = {
+            let spaces = self.spaces.read().await;
+            spaces.values().cloned().collect()
+        };
+        for entry in entries {
+            if entry.closing.load(Ordering::Acquire) {
+                continue;
+            }
+            if let Some(space) = entry.cell.get()
+                && space.recovery_started.load(Ordering::Acquire)
+            {
+                space.kick_scheduled_maintenance();
+                space.kick_pending_formation();
+            }
+        }
     }
 
     /// Retries spaces whose previous eviction `close()` failed so a transient
@@ -411,6 +436,7 @@ impl Space {
         autostart: bool,
         clock: Arc<crate::runtime::BusinessClock>,
         automatic: bool,
+        auto_sleep: AutoSleepConfig,
         prompts: crate::agents::prompts::AgentPrompts,
         #[cfg(feature = "autonomous")] attention_directory: Arc<crate::attention::Directory>,
         #[cfg(feature = "autonomous")] attention_policy: crate::attention::AttentionPolicy,
@@ -817,6 +843,8 @@ impl Space {
             engine,
             pinned,
             automatic,
+            auto_sleep,
+            last_formation_at_ms: AtomicU64::new(0),
             clock,
             tasks,
             native_tasks,
@@ -853,6 +881,19 @@ impl Space {
             } else {
                 log::error!(target: "brain", space_id = this.id; "failed to initialize BYOK model from config: {:?}", cfg);
             }
+        }
+
+        if let Some(processed_id) = this.formation.get_processed().filter(|&id| id > 0) {
+            let anchor_ms = this
+                .memory
+                .get_conversation(processed_id)
+                .await
+                .map(|c| c.updated_at)
+                .ok()
+                .filter(|&ts| ts > 0)
+                .unwrap_or_else(|| this.clock.now_ms());
+            this.last_formation_at_ms
+                .store(anchor_ms, Ordering::Release);
         }
 
         if autostart {

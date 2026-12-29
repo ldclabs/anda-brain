@@ -95,6 +95,53 @@ impl SpaceEntry {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AutoSleepConfig {
+    /// Unmaintained Formation count that triggers an automatic background
+    /// Maintenance cycle (`None` keeps the standard `21 / 42 / 168` cadence).
+    pub formations_threshold: Option<u64>,
+    /// Quiet period after the latest completed Formation before an unmaintained
+    /// Space automatically runs background sleep consolidation.
+    pub idle_window: Option<Duration>,
+    /// Background poll interval for `idle_window` sleep checks.
+    pub tick_interval: Duration,
+}
+
+impl Default for AutoSleepConfig {
+    fn default() -> Self {
+        Self {
+            formations_threshold: None,
+            idle_window: None,
+            tick_interval: Duration::from_secs(15),
+        }
+    }
+}
+
+impl AutoSleepConfig {
+    /// Persistent local daemon defaults (`anda_brain local`): consolidate after
+    /// 8 new Formations or after 90 seconds of Formation idle time.
+    pub fn local_daemon_default() -> Self {
+        Self {
+            formations_threshold: Some(8),
+            idle_window: Some(Duration::from_secs(90)),
+            tick_interval: Duration::from_secs(15),
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.formations_threshold.is_some_and(|n| n > 0)
+            || self.idle_window.is_some_and(|d| !d.is_zero())
+    }
+
+    pub fn effective_tick_interval(&self) -> Duration {
+        let base = self.tick_interval.max(Duration::from_millis(50));
+        match self.idle_window {
+            Some(w) if !w.is_zero() => base.min((w / 2).max(Duration::from_millis(50))),
+            _ => base,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     spaces: Arc<RwLock<BTreeMap<String, Arc<SpaceEntry>>>>,
@@ -113,6 +160,7 @@ pub struct AppState {
     prompts: crate::agents::prompts::AgentPrompts,
     clock: Arc<crate::runtime::BusinessClock>,
     automatic: bool,
+    pub(crate) auto_sleep: AutoSleepConfig,
     #[cfg(feature = "autonomous")]
     attention_directory: Arc<crate::attention::Directory>,
     #[cfg(feature = "autonomous")]
@@ -188,6 +236,7 @@ impl AppState {
             prompts: Default::default(),
             clock: Arc::new(crate::runtime::BusinessClock::default()),
             automatic: true,
+            auto_sleep: AutoSleepConfig::default(),
             llm_semaphore: Arc::new(tokio::sync::Semaphore::new(DEFAULT_LLM_MAX_CONCURRENCY)),
             llm_request_semaphore: Arc::new(tokio::sync::Semaphore::new(
                 DEFAULT_LLM_MAX_CONCURRENCY,
@@ -251,6 +300,13 @@ impl AppState {
     pub fn with_llm_concurrency(mut self, max: usize) -> Self {
         self.llm_semaphore = Arc::new(tokio::sync::Semaphore::new(max.max(1)));
         self.llm_request_semaphore = Arc::new(tokio::sync::Semaphore::new(max.max(1)));
+        self
+    }
+
+    /// Configures automatic background sleep consolidation thresholds and
+    /// idle-window checks for loaded Spaces (consuming builder).
+    pub fn with_auto_sleep(mut self, config: AutoSleepConfig) -> Self {
+        self.auto_sleep = config;
         self
     }
 
@@ -517,6 +573,7 @@ impl AppState {
                     autostart,
                     self.clock.clone(),
                     self.automatic,
+                    self.auto_sleep,
                     self.prompts.clone(),
                     #[cfg(feature = "autonomous")]
                     self.attention_directory.clone(),
@@ -605,6 +662,8 @@ pub struct Space {
     pub(crate) maintenance: Arc<MaintenanceAgent>,
     pinned: bool,
     automatic: bool,
+    pub(crate) auto_sleep: AutoSleepConfig,
+    pub(crate) last_formation_at_ms: AtomicU64,
     clock: Arc<crate::runtime::BusinessClock>,
     tasks: crate::runtime::RuntimeTasks,
     /// Shared Space-wide durable write owner: nested calls inside an already
@@ -1639,53 +1698,83 @@ impl Space {
         Ok(report)
     }
 
-    /// Whether this Space is overdue a maintenance cycle on the clock.
-    ///
-    /// Maintenance was reachable only by counting formation conversations
-    /// (daydream every 21, quick every 42, full every 168) or by an explicit
-    /// request. A Space that stops ingesting therefore stopped metabolizing
-    /// altogether: no Commitment review, no retention expiry, no self-test —
-    /// and the reference policy's triggers are "scheduled, threshold, or
-    /// change-driven", not threshold alone. Waiting is supposed to be active.
-    ///
-    /// A Space that has never formed anything is never overdue: there is
-    /// nothing to metabolize, and firing a cycle at every freshly created
-    /// Space would spend a model call to discover that.
+    #[cfg(test)]
     fn maintenance_overdue(&self, now_ms: u64) -> bool {
-        let last = self.maintenance.get_processed_at().start_at;
-        if last == 0 {
-            // Never maintained. Due only once something has been formed —
-            // `get_processed` is the formation watermark, not a count of
-            // requests, so this is "memory exists" rather than "traffic
-            // happened".
-            return self.formation.get_processed().unwrap_or(0) > 0;
-        }
-        now_ms.saturating_sub(last) >= MAINTENANCE_MAX_INTERVAL_MS
+        self.scheduled_maintenance_scope(now_ms).is_some()
     }
 
-    /// Runs a scheduled maintenance cycle when the clock says one is due.
-    ///
-    /// `Full` rather than a cheaper scope on purpose: the passes a quiet Space
-    /// is missing — retention expiry, the schema census — are the full-only
-    /// ones, so a time-driven cycle that ran `quick` would fire on schedule
-    /// and still not do the work the schedule exists for.
+    /// Selects the scheduled maintenance scope due for this Space right now,
+    /// combining the 24h clock floor with optional `AutoSleepConfig`
+    /// unmaintained-formation and idle-window sleep consolidation triggers.
+    fn scheduled_maintenance_scope(&self, now_ms: u64) -> Option<MaintenanceScope> {
+        let formation_id = self.formation.get_processed().unwrap_or(0);
+        if formation_id == 0 {
+            return None;
+        }
+        let at = self.maintenance.get_processed_at();
+        let maintained_id = at.full.max(at.quick).max(at.daydream);
+        let max_attempted = [
+            MaintenanceScope::Full,
+            MaintenanceScope::Quick,
+            MaintenanceScope::Daydream,
+        ]
+        .into_iter()
+        .map(|s| self.maintenance.get_attempted_at(s))
+        .max()
+        .unwrap_or(0);
+
+        if formation_id > maintained_id && max_attempted < formation_id {
+            if let Some(threshold) = self.auto_sleep.formations_threshold.filter(|&n| n > 0)
+                && formation_id >= maintained_id + threshold
+            {
+                let full_every = threshold.saturating_mul(3).max(threshold);
+                return Some(if formation_id >= at.full + full_every {
+                    MaintenanceScope::Full
+                } else {
+                    MaintenanceScope::Quick
+                });
+            }
+            if let Some(idle) = self.auto_sleep.idle_window.filter(|d| !d.is_zero()) {
+                let idle_ms = u64::try_from(idle.as_millis()).unwrap_or(u64::MAX);
+                let last_form_ms = self.last_formation_at_ms.load(Ordering::Acquire);
+                if last_form_ms > 0 && now_ms.saturating_sub(last_form_ms) >= idle_ms {
+                    return Some(if formation_id >= at.full + 24 {
+                        MaintenanceScope::Full
+                    } else {
+                        MaintenanceScope::Quick
+                    });
+                }
+            }
+        }
+
+        if at.start_at == 0 {
+            if self.auto_sleep.idle_window.is_some_and(|d| !d.is_zero()) {
+                return None;
+            }
+            return Some(MaintenanceScope::Full);
+        }
+        (now_ms.saturating_sub(at.start_at) >= MAINTENANCE_MAX_INTERVAL_MS)
+            .then_some(MaintenanceScope::Full)
+    }
+
+    /// Runs a scheduled maintenance cycle when the clock or auto-sleep policy
+    /// says one is due.
     ///
     /// Everything that could go wrong here is already guarded: `maintenance`
     /// claims the single-flight slot and refuses if formation or another cycle
     /// holds it, so a busy Space simply waits for the next tick.
     fn kick_scheduled_maintenance(self: &Arc<Self>) {
-        if !self.automatic
-            || self.engine.is_cancelled()
-            || self.is_processing()
-            || !self.maintenance_overdue(self.clock.now_ms())
-        {
+        if !self.automatic || self.engine.is_cancelled() || self.is_processing() {
             return;
         }
+        let Some(scope) = self.scheduled_maintenance_scope(self.clock.now_ms()) else {
+            return;
+        };
         let space = self.clone();
         self.tasks.spawn(async move {
             let input = MaintenanceInput {
                 trigger: "scheduled".to_string(),
-                scope: MaintenanceScope::Full,
+                scope,
                 timestamp: Some(rfc3339_datetime_now()),
                 parameters: None,
                 formation_id: 0,
@@ -1695,8 +1784,9 @@ impl Space {
                 Ok(output) => log::info!(
                     target: "brain",
                     space_id = space.id,
+                    scope:display = scope,
                     conversation = output.conversation;
-                    "scheduled maintenance started on the clock"
+                    "scheduled maintenance started"
                 ),
                 // "already in progress" is the ordinary answer on a busy
                 // Space, not a fault: the slot is held and the next tick

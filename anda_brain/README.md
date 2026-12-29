@@ -740,6 +740,9 @@ Every option is a flag and an environment variable; a `.env` file is read at sta
 | `LLM_MAX_CONCURRENCY` | `--llm-max-concurrency` | `64` | Model-call cap across Spaces (background work included); excess model-driving requests get 429 |
 | `BRAIN_RUNTIME_CONFIG` | `--runtime-config` | — | Path to a versioned JSON runtime configuration (≤ 1 MiB); requires the `autonomous` feature |
 | `DB_CACHE_MAX_BYTES` | — | `268435456` | AndaDB storage cache byte cap per Space (256 MiB) |
+| `BRAIN_AUTO_SLEEP_FORMATIONS` | `--auto-sleep-formations` | `8` (`local`), — (other) | Unmaintained Formation count that triggers automatic background sleep Maintenance (`0` disables) |
+| `BRAIN_AUTO_SLEEP_IDLE_MS` | `--auto-sleep-idle-ms` | `90000` (`local`), — (other) | Quiet period (ms) after the latest completed Formation before automatic background sleep Maintenance runs (`0` disables) |
+| `BRAIN_AUTO_SLEEP_TICK_MS` | `--auto-sleep-tick-ms` | `15000` | Background poll interval (ms) for idle-window sleep checks |
 | `MCP_HTTP_ENABLED` | `--mcp-http-enabled` | `true` | Mount Streamable HTTP MCP |
 | `MCP_HTTP_PATH_PREFIX` | `--mcp-http-path-prefix` | `/mcp` | Clients connect to `{prefix}/{space_id}` |
 | `MCP_HTTP_ALLOWED_HOSTS` | `--mcp-http-allowed-hosts` | — | Allowed `Host` values for remote MCP (`*` = any) |

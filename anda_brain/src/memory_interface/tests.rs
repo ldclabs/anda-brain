@@ -2743,3 +2743,361 @@ async fn partial_batch_and_turn_limit_still_recover_verified_belief_slot_items()
     );
     f.space.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn first_hand_insights_are_action_eligible_while_derived_or_corrected_ones_are_flagged() {
+    let f = fixture("mi_first_hand_insight").await;
+    let nexus = f.space.memory.nexus();
+    let created = anda_kip::execute_request(
+        nexus.as_ref(),
+        &crate::kip::request(
+            r#"MUTATE {
+                CREATE EVIDENCE ?ev {
+                    CLIENT KEY "ev:first-hand"
+                    SET FIELDS {
+                        evidence_class: "user_statement",
+                        payload: "Never use oneOf in MCP schemas, and route via routing.json.",
+                        observed_at: "2026-12-29T18:00:00.000Z"
+                    }
+                }
+                CREATE CONCEPT ?rule {
+                    TYPE "Insight"
+                    NAME "No oneOf in MCP schemas"
+                    SET ATTRIBUTES {
+                        insight_class: "constraint",
+                        summary: "Never use oneOf, anyOf, or allOf in model-facing MCP schemas."
+                    }
+                }
+                CREATE CONCEPT ?lesson {
+                    TYPE "Insight"
+                    NAME "Dynamic workspace routing"
+                    SET ATTRIBUTES {
+                        summary: "Route long-lived MCP calls via PLUGIN_DATA/routing.json."
+                    }
+                }
+                CREATE ACTIVITY ?extract {
+                    SET FIELDS { activity_class: "extraction", status: "completed" }
+                    SET STRUCTURAL {
+                        ("inputs", ?ev)
+                        ("outputs", ?rule)
+                        ("outputs", ?lesson)
+                    }
+                }
+            }"#,
+        ),
+    )
+    .await;
+    assert!(crate::kip::succeeded(&created), "{created:?}");
+    let handles = &crate::kip::ok_result(&created).unwrap()["handles"];
+    let ev_id = handles["ev"].as_str().unwrap().to_string();
+    let lesson_id = handles["lesson"].as_str().unwrap().to_string();
+
+    // Action recall citing the general first-hand Insight (plus exact-channel constraint Insight)
+    // must succeed with action_eligible == true and zero false unverifiable warnings.
+    f.script.read(&format!(
+        r#"FIND(?c) WHERE {{ ?c CONCEPT {{id: "{lesson_id}"}} }} LIMIT 1"#
+    ));
+    f.script.push(Step::Final(
+        "Follow the MCP schema and routing rules.".into(),
+    ));
+    let recalled = f
+        .space
+        .memory_request(
+            NS,
+            false,
+            request(
+                "recall",
+                None,
+                None,
+                json!({"mode": "action", "query": "What MCP rules apply?"}),
+            ),
+        )
+        .await;
+    assert_eq!(recalled.status, Status::Succeeded, "{recalled:?}");
+    let b = briefing(&recalled);
+    assert!(b.coverage.complete, "{b:?}");
+    assert!(b.coverage.action_eligible, "{b:?}");
+    assert!(b.coverage.unverified_preconditions.is_empty(), "{b:?}");
+    assert!(
+        b.items
+            .iter()
+            .any(|i| i.role == wire::ItemRole::Constraint && i.action_eligible),
+        "{b:?}"
+    );
+    assert!(
+        b.items.iter().any(|i| i.role == wire::ItemRole::Fact
+            && i.text.contains("routing.json")
+            && i.epistemic_status == wire::EpistemicStatus::Accepted
+            && i.action_eligible),
+        "{b:?}"
+    );
+
+    // Once the underlying raw Evidence is corrected, the first-hand Insight must become needs_review.
+    let corrected = anda_kip::execute_request(
+        nexus.as_ref(),
+        &crate::kip::request_with(
+            r#"MUTATE {
+                CREATE EVIDENCE ?ev2 {
+                    CLIENT KEY "ev:first-hand-v2"
+                    SET FIELDS {
+                        evidence_class: "user_statement",
+                        payload: "Updated routing note",
+                        observed_at: "2026-12-29T19:00:00.000Z"
+                    }
+                }
+                TRANSITION :old_ev TO "corrected" BY ?ev2
+            }"#,
+            crate::kip::param("old_ev", ev_id),
+        ),
+    )
+    .await;
+    assert!(crate::kip::succeeded(&corrected), "{corrected:?}");
+
+    f.script.push(Step::Final("Review updated source.".into()));
+    let after_ev_correction = f
+        .space
+        .memory_request(
+            NS,
+            false,
+            request(
+                "recall",
+                None,
+                None,
+                json!({"mode": "action", "query": "What MCP rules apply?"}),
+            ),
+        )
+        .await;
+    assert_eq!(after_ev_correction.status, Status::Succeeded);
+    let b_corr = briefing(&after_ev_correction);
+    assert!(b_corr.coverage.complete);
+    assert!(!b_corr.coverage.action_eligible);
+    assert!(
+        b_corr
+            .coverage
+            .unverified_preconditions
+            .iter()
+            .any(|u| u.contains("needs_review")),
+        "{b_corr:?}"
+    );
+
+    // A derived semantic_consolidation Insight from an upstream Concept/Assertion without
+    // DependencyBasis must still be flagged unverifiable.
+    let f2 = fixture("mi_derived_insight_unverifiable").await;
+    let nexus2 = f2.space.memory.nexus();
+    let derived = anda_kip::execute_request(
+        nexus2.as_ref(),
+        &crate::kip::request(
+            r#"MUTATE {
+                CREATE CONCEPT ?ev_node {
+                    TYPE "Event"
+                    NAME "Outage"
+                    SET ATTRIBUTES { summary: "Prod outage" }
+                }
+                CREATE CONCEPT ?derived_rule {
+                    TYPE "Insight"
+                    NAME "Derived constraint"
+                    SET ATTRIBUTES { insight_class: "constraint", summary: "Freeze deploys" }
+                }
+                CREATE ACTIVITY ?cons {
+                    SET FIELDS { activity_class: "semantic_consolidation", status: "completed" }
+                    SET STRUCTURAL {
+                        ("inputs", ?ev_node)
+                        ("outputs", ?derived_rule)
+                    }
+                }
+            }"#,
+        ),
+    )
+    .await;
+    assert!(crate::kip::succeeded(&derived), "{derived:?}");
+    f2.script.push(Step::Final("Check freeze.".into()));
+    let derived_recall = f2
+        .space
+        .memory_request(
+            NS,
+            false,
+            request(
+                "recall",
+                None,
+                None,
+                json!({"mode": "action", "query": "Can we deploy?"}),
+            ),
+        )
+        .await;
+    assert_eq!(derived_recall.status, Status::Succeeded);
+    let b_der = briefing(&derived_recall);
+    assert!(b_der.coverage.complete);
+    assert!(!b_der.coverage.action_eligible);
+    assert!(
+        b_der
+            .coverage
+            .unverified_preconditions
+            .iter()
+            .any(|u| u.contains("unverifiable")),
+        "{b_der:?}"
+    );
+
+    f.space.close().await.unwrap();
+    f2.space.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn staged_user_message_name_binds_workspace_user_counterparty() {
+    let f = fixture("mi_workspace_user_counterparty").await;
+    f.script.done();
+    let staged = f
+        .space
+        .stage_memory_source(
+            NS,
+            StageSourceInput {
+                messages: vec![anda_core::Message {
+                    role: "user".into(),
+                    name: Some("workspace_user".into()),
+                    content: vec!["Use cargo-nextest for Rust tests.".to_string().into()],
+                    ..Default::default()
+                }],
+                observed_at: Some("2026-12-29T18:00:00.000Z".into()),
+                kind: SourceKind::Message,
+                order: None,
+                idempotency_key: "stage-ws-user".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let observed = f
+        .space
+        .memory_request(
+            NS,
+            false,
+            request(
+                "observe",
+                Some("obs-ws-user"),
+                None,
+                json!({"source_ref": staged.source_ref}),
+            ),
+        )
+        .await;
+    let receipt = observed.receipt.unwrap().receipt_ref;
+    wait_available(&f.space, &receipt).await;
+
+    let persons = anda_kip::execute_request(
+        f.space.memory.nexus().as_ref(),
+        &crate::kip::request(
+            r#"FIND(?p.key, ?p.name) WHERE { ?p CONCEPT {type: "Person", key: "workspace_user"} }"#,
+        ),
+    )
+    .await;
+    assert_eq!(
+        crate::kip::ok_result(&persons).unwrap(),
+        &json!([["workspace_user", "User"]])
+    );
+    f.space.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn fulfilled_commitments_are_excluded_and_verbose_summary_compacts_before_dropping_items() {
+    let f = fixture("mi_closed_commitment_and_summary_compaction").await;
+    let nexus = f.space.memory.nexus();
+    let seeded = anda_kip::execute_request(
+        nexus.as_ref(),
+        &crate::kip::request(
+            r#"MUTATE {
+                CREATE EVIDENCE ?ev {
+                    CLIENT KEY "ev:summary-compaction"
+                    SET FIELDS {
+                        evidence_class: "user_statement",
+                        payload: "SQL handlers must use parameterized bindings.",
+                        observed_at: "2026-12-29T18:00:00.000Z"
+                    }
+                }
+                CREATE CONCEPT ?rule {
+                    TYPE "Insight"
+                    NAME "SQL parameterization constraint"
+                    SET ATTRIBUTES {
+                        insight_class: "constraint",
+                        summary: "RPC handlers must never interpolate raw SQL strings."
+                    }
+                }
+                CREATE CONCEPT ?closed {
+                    TYPE "Commitment"
+                    NAME "Phase-2 release gate"
+                    SET ATTRIBUTES {
+                        status: "fulfilled",
+                        summary: "PHASE2_CLOSED_COMMITMENT_CANARY: finish v2 11/11 evaluation gate."
+                    }
+                }
+                CREATE CONCEPT ?open {
+                    TYPE "Commitment"
+                    NAME "Phase-3 TLS check"
+                    SET ATTRIBUTES {
+                        status: "pending",
+                        summary: "PHASE3_OPEN_COMMITMENT_CANARY: verify TLS handshake rotation."
+                    }
+                }
+                CREATE CONCEPT ?exp {
+                    TYPE "Experience"
+                    NAME "SQL migration benchmark"
+                    SET ATTRIBUTES {
+                        goal: "SQL query handler benchmark",
+                        outcome_status: "success",
+                        summary: "Sqlx parameterized queries passed all regression suites with 2ms p95 latency."
+                    }
+                }
+                CREATE ACTIVITY ?act {
+                    SET FIELDS { activity_class: "extraction", status: "completed" }
+                    SET STRUCTURAL {
+                        ("inputs", ?ev)
+                        ("outputs", ?rule)
+                    }
+                }
+            }"#,
+        ),
+    )
+    .await;
+    assert!(crate::kip::succeeded(&seeded), "{seeded:?}");
+
+    // The RecallAgent pass reads all Concepts (including the fulfilled Commitment)
+    // and emits a verbose ~3,800-byte CJK narrative summary that would exceed a
+    // 1,600-token budget unless `summary` compacts before dropping `Experience` items.
+    f.script
+        .read(r#"FIND(?c) WHERE { ?c CONCEPT {} } LIMIT 20"#);
+    f.script.push(Step::Final(
+        "详细架构综述：请严格遵守参数化 SQL 绑定与证书轮换检查规范。".repeat(45),
+    ));
+
+    let mut req = request(
+        "recall",
+        None,
+        None,
+        json!({"mode": "action", "query": "SQL query handler rules"}),
+    );
+    req.budget = Some(wire::Budget {
+        max_output_tokens: Some(1600),
+        deadline_ms: Some(10_000),
+        tokenizer: None,
+    });
+    let recalled = f.space.memory_request(NS, false, req).await;
+    assert_eq!(recalled.status, Status::Succeeded, "{recalled:?}");
+    let b = briefing(&recalled);
+    assert!(b.coverage.complete, "{b:?}");
+    assert!(b.coverage.action_eligible, "{b:?}");
+    assert!(
+        !b.items
+            .iter()
+            .any(|i| i.text.contains("PHASE2_CLOSED_COMMITMENT_CANARY")),
+        "Fulfilled commitments must not be rendered as Open commitments: {b:?}"
+    );
+    assert!(
+        b.items
+            .iter()
+            .any(|i| i.text.contains("PHASE3_OPEN_COMMITMENT_CANARY")),
+        "Pending commitments must still surface: {b:?}"
+    );
+    assert!(
+        b.items
+            .iter()
+            .any(|i| i.role == wire::ItemRole::Experience && i.text.contains("Sqlx")),
+        "Optional Experience channel items must be preserved by compacting verbose summary first: {b:?}"
+    );
+    f.space.close().await.unwrap();
+}

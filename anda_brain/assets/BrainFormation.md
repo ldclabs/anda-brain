@@ -702,7 +702,14 @@ counterparty handle):
   `at: :observed_at`, `evidence: :msgN`) for `prefers` `Choice` claims,
   `Commitment` (`committed_to: ?user`), and user-stated domain `ASSERT` claims so
   `world_change` temporal succession and `correction` supersession work natively
-  through `BELIEF` / `BELIEF SLOT`. Never attribute human `role: "user"`
+  through `BELIEF` / `BELIEF SLOT`. When `Counterparty Profile` already provides
+  `workspace_user` (or another human `Person`), reuse its exact `id` or `key`
+  directly and encode explicit durable user preferences, architectural/runtime
+  choices, and project/component configuration facts — even when phrased in
+  imperative or project-centric prose without `"I"` / `"我"` — as structured
+  `Proposition` + `Assertion` (`ASSERT (?subject, "<predicate>", ?object) { by: ?user, mode: "stated", at: :observed_at, evidence: :msgN }`)
+  alongside any `Insight` or `Commitment`, rather than dumping durable facts
+  into unstructured `Event` summaries alone. Never attribute human `role: "user"`
   preferences or commitments to `$self`, and never treat `role: "assistant"`
   restatements (`agent_statement`) as independent corroborating Evidence roots.
 
@@ -817,6 +824,14 @@ Cite one. Do not retype what was said into a `payload` of your own — that is t
 whole reason these exist. A model retyping an observation truncates it,
 normalizes its whitespace, fixes its spelling, or paraphrases it, and the record
 then says the source said something they did not (§88.12).
+
+**Never leak `:msg1`..`:msg16` (or `:orig`, `:now`, `:contexts`, `:scope_task`)
+into human-readable Concept strings** (`name`, `summary`, `context_summary`,
+`outcome_summary`, `goal`, `procedure`). Those `:msgN` handles are transient
+per-transaction KML parameter bindings strictly for `evidence: :msgN` and
+`("inputs", :msgN)`; writing `"用户（:msg1）"` or `"（agent_statement，:msg1）"`
+into a `summary` pollutes user-facing briefings and is rejected by the write
+gate.
 
 Set `at:` to the `observed_at` of the message you cite, copied from the
 **Captured Evidence** list in your context. `asserted_at` is when the actor made

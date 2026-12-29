@@ -260,11 +260,16 @@ impl FormationAgent {
                 return Ok(existing);
             }
         }
+        let default_display = if counterparty == "workspace_user" {
+            "User".to_string()
+        } else {
+            counterparty.clone()
+        };
         let parameters = Map::from_iter([
             ("key".to_string(), Json::from(counterparty.clone())),
             (
                 "name".to_string(),
-                Json::from(name.unwrap_or_else(|| counterparty.clone())),
+                Json::from(name.unwrap_or(default_display)),
             ),
         ]);
         let command = if preserve_name {

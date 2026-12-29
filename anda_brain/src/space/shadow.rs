@@ -193,6 +193,7 @@ impl AppState {
             prompts: self.prompts.clone(),
             clock: self.clock.clone(),
             automatic: false,
+            auto_sleep: AutoSleepConfig::default(),
             llm_semaphore: self.llm_semaphore.clone(),
             llm_request_semaphore: self.llm_request_semaphore.clone(),
             ed25519_pubkeys: self.ed25519_pubkeys.clone(),

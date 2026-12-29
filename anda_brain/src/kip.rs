@@ -808,6 +808,15 @@ pub(crate) async fn execute_cognition_commands(
                 .with_request_id(request.request_id.clone());
         }
         let parameters = operation_parameters(request, index);
+        if let Some(refusal) = leaked_capture_placeholder(
+            command,
+            parameters.as_ref(),
+            &captured,
+            request.ingest.as_ref(),
+        ) {
+            return Response::from(KipError::constraint_violation(refusal))
+                .with_request_id(request.request_id.clone());
+        }
         if let Some(refusal) = unsupported_cognitive_write(command, parameters.as_ref()) {
             return Response::from(KipError::unsupported_capability(refusal))
                 .with_request_id(request.request_id.clone());
@@ -843,6 +852,125 @@ fn operation_parameters(request: &Request, index: usize) -> Option<Map<String, J
             Some(merged)
         }
     }
+}
+
+fn contains_placeholder_token(text: &str, key: &str) -> bool {
+    let needle = format!(":{key}");
+    text.match_indices(&needle).any(|(idx, _)| {
+        let after = idx + needle.len();
+        text.as_bytes()
+            .get(after)
+            .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+    })
+}
+
+/// Prevents transient KML ingestion parameter handles (`:msg1`..`:msg16`) from
+/// leaking into human-readable Concept `name` / `summary` fields unless the
+/// captured source text itself literally discussed `:msgN`.
+fn leaked_capture_placeholder(
+    command: &Command,
+    parameters: Option<&Map<String, Json>>,
+    captured: &[&str],
+    ingest: Option<&IngestContext>,
+) -> Option<String> {
+    use anda_kip::MutationValue;
+    if captured.is_empty() {
+        return None;
+    }
+    let Command::Kml(statement) = command else {
+        return None;
+    };
+    let resolve_scalar = |scalar: &Scalar| -> Option<String> {
+        match scalar {
+            Scalar::Literal(KipValue::String(s)) => Some(s.clone()),
+            Scalar::Param(name) => parameters
+                .and_then(|p| p.get(name))
+                .and_then(Json::as_str)
+                .map(str::to_string),
+            _ => None,
+        }
+    };
+    let resolve_mutation = |val: &MutationValue| -> Option<String> {
+        match val {
+            MutationValue::Value(KipValue::String(s)) => Some(s.clone()),
+            MutationValue::Param(name) => parameters
+                .and_then(|p| p.get(name))
+                .and_then(Json::as_str)
+                .map(str::to_string),
+            _ => None,
+        }
+    };
+
+    const PROSE_ATTRS: [&str; 4] = ["summary", "context_summary", "outcome_summary", "goal"];
+    let mut texts: Vec<(&str, String)> = Vec::new();
+    for clause in &statement.clauses {
+        match clause {
+            MutationClause::CreateConcept(c) => {
+                if let Some(name) = c.name.as_ref().and_then(resolve_scalar) {
+                    texts.push(("name", name));
+                }
+                for (field, val) in c.set_fields.iter().flatten() {
+                    if field == "name"
+                        && let Some(s) = resolve_mutation(val)
+                    {
+                        texts.push(("name", s));
+                    }
+                }
+                for (attr, val) in c.set_attributes.iter().flatten() {
+                    if PROSE_ATTRS.contains(&attr.as_str())
+                        && let Some(s) = resolve_mutation(val)
+                    {
+                        texts.push((attr.as_str(), s));
+                    }
+                }
+            }
+            MutationClause::UpsertConcept(c) => {
+                for (field, val) in c.set_fields.iter().flatten() {
+                    if field == "name"
+                        && let Some(s) = resolve_mutation(val)
+                    {
+                        texts.push(("name", s));
+                    }
+                }
+                for (attr, val) in c.set_attributes.iter().flatten() {
+                    if PROSE_ATTRS.contains(&attr.as_str())
+                        && let Some(s) = resolve_mutation(val)
+                    {
+                        texts.push((attr.as_str(), s));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if texts.is_empty() {
+        return None;
+    }
+
+    let source_blob = ingest
+        .map(|ing| {
+            ing.evidence
+                .iter()
+                .filter_map(|e| e.payload.as_ref().map(Json::to_string))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+
+    for key in captured {
+        if contains_placeholder_token(&source_blob, key) {
+            continue;
+        }
+        for (field, text) in &texts {
+            if contains_placeholder_token(text, key) {
+                return Some(format!(
+                    "do not write transient capture handle `:{key}` into human-readable Concept \
+                     `{field}` prose; cite `:{key}` only in `evidence:` or Activity `inputs`"
+                ));
+            }
+        }
+    }
+    None
 }
 
 /// Facets a model plan cannot write: validated learning records and protected
@@ -2022,5 +2150,74 @@ mod tests {
         let command = selection.parse_operations().unwrap().remove(0);
         let parameters = operation_parameters(&selection, 0).unwrap();
         assert!(maintenance_refusal(&command, Some(&parameters)).is_some());
+    }
+
+    #[test]
+    fn capture_placeholder_leakage_is_blocked_unless_source_mentions_it() {
+        let observation = observation_ingest(
+            &[
+                said("user", "Set the acceptance bar for our memory daemon."),
+                said("assistant", "Aligned on the acceptance criteria."),
+            ],
+            "2026-12-29T18:00:00.000Z",
+            "origin:test",
+            None,
+        )
+        .unwrap();
+        let captured: Vec<&str> = observation
+            .evidence
+            .iter()
+            .map(|e| e.key.as_str())
+            .collect();
+
+        let leaked_inline = anda_kip::parse_kip(
+            r#"CREATE CONCEPT ?c { TYPE "Insight" NAME "Rule" SET ATTRIBUTES { summary: "用户（:msg1）设定的把关面（:msg2）" } }"#,
+        )
+        .unwrap();
+        assert!(
+            leaked_capture_placeholder(&leaked_inline, None, &captured, Some(&observation))
+                .is_some()
+        );
+
+        let leaked_param = anda_kip::parse_kip(
+            r#"UPSERT CONCEPT ?c { MATCH { type: "Event", key: "ev-1" } SET ATTRIBUTES { summary: :sum } }"#,
+        )
+        .unwrap();
+        assert!(
+            leaked_capture_placeholder(
+                &leaked_param,
+                Some(&param("sum", "出自 agent_statement（:msg1）")),
+                &captured,
+                Some(&observation),
+            )
+            .is_some()
+        );
+
+        // `:msg10` must not false-match `:msg1`.
+        let msg10_only = anda_kip::parse_kip(
+            r#"CREATE CONCEPT ?c { TYPE "Insight" NAME "Rule" SET ATTRIBUTES { summary: "Token :msg10 is unrelated" } }"#,
+        )
+        .unwrap();
+        assert!(
+            leaked_capture_placeholder(&msg10_only, None, &captured, Some(&observation)).is_none()
+        );
+
+        // When the captured source text itself discusses `:msg1`, verbatim mention is allowed.
+        let meta_obs = observation_ingest(
+            &[said("user", "Fix the bug where :msg1 leaked into summary.")],
+            "2026-12-29T18:05:00.000Z",
+            "origin:meta",
+            None,
+        )
+        .unwrap();
+        let meta_captured: Vec<&str> = meta_obs.evidence.iter().map(|e| e.key.as_str()).collect();
+        let allowed_meta = anda_kip::parse_kip(
+            r#"CREATE CONCEPT ?c { TYPE "Insight" NAME "Fix :msg1 leak" SET ATTRIBUTES { summary: "Forbid :msg1 leakage in summary" } }"#,
+        )
+        .unwrap();
+        assert!(
+            leaked_capture_placeholder(&allowed_meta, None, &meta_captured, Some(&meta_obs),)
+                .is_none()
+        );
     }
 }
