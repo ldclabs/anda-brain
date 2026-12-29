@@ -175,6 +175,40 @@ fn reference_id(value: &Json) -> Option<&str> {
     value.as_str().or_else(|| value["id"].as_str())
 }
 
+/// Walks successful tool outputs for `BELIEF` / `BELIEF SLOT` projection
+/// objects carrying a `proposition_id` with an active (`accepted` or
+/// `contested`) status so `memory_recall` still emits human-readable Fact
+/// items even when `RecallAgent` uses `BELIEF SLOT` without raw `FIND(?a)`.
+fn collect_projected_propositions(value: &Json, visit: &mut impl FnMut(&str)) {
+    match value {
+        Json::Array(items) => {
+            for item in items {
+                collect_projected_propositions(item, visit);
+            }
+        }
+        Json::Object(map) => {
+            if map.get("error").is_some_and(|e| !e.is_null())
+                || map.get("status").and_then(Json::as_str) == Some("failed")
+            {
+                return;
+            }
+            if let Some(Json::String(prop_id)) = map.get("proposition_id")
+                && prop_id.starts_with("P-")
+                && matches!(
+                    map.get("status").and_then(Json::as_str),
+                    Some("accepted" | "contested")
+                )
+            {
+                visit(prop_id);
+            }
+            for child in map.values() {
+                collect_projected_propositions(child, visit);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn version_of(row: &Json) -> u64 {
     row["_system"]["version"].as_u64().unwrap_or(0)
 }
@@ -660,6 +694,9 @@ impl Space {
                                 crate::assess::collect_element_objects(value, &mut |id, row| {
                                     reads.insert(id.to_string(), version_of(&json!(row)));
                                 });
+                                collect_projected_propositions(value, &mut |prop_id| {
+                                    reads.entry(prop_id.to_string()).or_insert(0);
+                                });
                             }
                         }
                     }
@@ -1074,6 +1111,9 @@ impl Space {
                     .await
                     .ok()?;
                 let status = status_of(belief["status"].as_str().unwrap_or(""));
+                if status == EpistemicStatus::Insufficient {
+                    return None;
+                }
                 let evidence: Vec<String> = belief["support"]
                     .as_array()
                     .into_iter()
@@ -1082,8 +1122,10 @@ impl Space {
                     .map(str::to_string)
                     .take(32)
                     .collect();
-                let subject = row["subject"].to_string();
-                let object = row["object"].to_string();
+                let (subject, object) = tokio::join!(
+                    self.endpoint_text(cache, &row["subject"], scope, as_of),
+                    self.endpoint_text(cache, &row["object"], scope, as_of),
+                );
                 let predicate = row["predicate_ref"].as_str().map(local).unwrap_or("?");
                 Some(Some(Candidate {
                     item: MemoryItem {

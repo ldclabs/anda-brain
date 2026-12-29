@@ -143,6 +143,11 @@ impl WikiService {
         self.writes.is_busy()
     }
 
+    /// True when the Space has at least one committed wiki document.
+    pub fn has_docs(&self) -> bool {
+        !self.docs.is_empty()
+    }
+
     #[cfg(test)]
     pub async fn shutdown(&self) {
         self.writes.shutdown().await;

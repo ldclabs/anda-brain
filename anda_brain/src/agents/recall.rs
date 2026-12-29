@@ -250,6 +250,8 @@ pub struct RecallAgent {
     utility: Option<std::sync::Weak<crate::consequence::utility::UtilityRuntime>>,
     #[cfg(feature = "autonomous")]
     receipts: Option<Arc<crate::recall_receipt::RecallReceipts>>,
+    #[cfg(feature = "wiki")]
+    wiki: Option<Arc<crate::wiki::WikiService>>,
     prompt: Arc<str>,
     pub conversations: Conversations,
     /// The collection backing `conversations`. `Conversations` wraps document
@@ -291,6 +293,8 @@ impl RecallAgent {
             receipts: None,
             #[cfg(feature = "autonomous")]
             utility: None,
+            #[cfg(feature = "wiki")]
+            wiki: None,
             clock: Arc::new(crate::runtime::BusinessClock::default()),
             primer_cache: Arc::new(super::PrimerCache::default()),
             conversations,
@@ -318,6 +322,12 @@ impl RecallAgent {
         utility: std::sync::Weak<crate::consequence::utility::UtilityRuntime>,
     ) -> Self {
         self.utility = Some(utility);
+        self
+    }
+
+    #[cfg(feature = "wiki")]
+    pub(crate) fn with_wiki(mut self, wiki: Arc<crate::wiki::WikiService>) -> Self {
+        self.wiki = Some(wiki);
         self
     }
 
@@ -671,24 +681,44 @@ impl RecallAgent {
             |_| json!({"notes": "unavailable", "meaning": "not evidence of absence"}),
         );
 
+        // Gate wiki tools out of the per-pass tool schema when the Space's wiki
+        // holds zero documents, preventing futile multi-turn empty wiki_search loops.
+        let wiki_empty = {
+            #[cfg(feature = "wiki")]
+            {
+                self.wiki.as_ref().is_some_and(|w| !w.has_docs())
+            }
+            #[cfg(not(feature = "wiki"))]
+            {
+                false
+            }
+        };
+        let mut active_tools = self.tool_dependencies();
+        if wiki_empty {
+            #[cfg(feature = "wiki")]
+            active_tools.retain(|name| name != WikiSearchTool::NAME && name != WikiReadTool::NAME);
+        }
+
         // add bounded history conversations to provide context without bloating
         // every recall request.
+        let primer_str = primer.to_string();
+        let notes_str = serde_json::to_string(&notes).unwrap_or_default();
+        let counterparty_str = serde_json::to_string(&counterparty_info).unwrap_or_default();
+        let datetime_str = local_date_hour(self.clock.now_ms()).unwrap_or_default();
+        let mut sections: Vec<(&str, &str)> = vec![
+            ("`DESCRIBE PRIMER` Result", &primer_str),
+            ("Your Notes", &notes_str),
+            ("Counterparty profile", &counterparty_str),
+            ("Current Datetime", &datetime_str),
+        ];
+        if wiki_empty {
+            sections.push((
+                "Wiki Status",
+                "0 documents stored in this Space; skip wiki lookups and query Cognitive Nexus directly.",
+            ));
+        }
         let chat_history = super::pass_context(
-            &[
-                ("`DESCRIBE PRIMER` Result", &primer.to_string()),
-                (
-                    "Your Notes",
-                    &serde_json::to_string(&notes).unwrap_or_default(),
-                ),
-                (
-                    "Counterparty profile",
-                    &serde_json::to_string(&counterparty_info).unwrap_or_default(),
-                ),
-                (
-                    "Current Datetime",
-                    &local_date_hour(self.clock.now_ms()).unwrap_or_default(),
-                ),
-            ],
+            &sections,
             super::history_context_message("history_recall", self.context_history(), now_ms),
             now_ms,
         );
@@ -702,7 +732,7 @@ impl RecallAgent {
                 .into_owned(),
                 prompt,
                 chat_history,
-                tools: ctx.tool_definitions(Some(&self.tool_dependencies())),
+                tools: ctx.tool_definitions(Some(&active_tools)),
                 tool_choice_required: false,
                 effort: Some(ModelEffort::Medium),
                 ..Default::default()
@@ -1494,5 +1524,88 @@ mod tests {
             }
             space.close().await.unwrap();
         }
+    }
+
+    #[cfg(feature = "wiki")]
+    #[tokio::test]
+    async fn empty_wiki_gates_wiki_tools_until_a_document_is_committed() {
+        let seen_tools: Arc<std::sync::Mutex<Vec<Vec<String>>>> = Default::default();
+        #[derive(Debug)]
+        struct ToolCaptureCompleter(Arc<std::sync::Mutex<Vec<Vec<String>>>>);
+        impl CompletionFeaturesDyn for ToolCaptureCompleter {
+            fn model_name(&self) -> String {
+                "recall-empty-wiki-gate-test-model".to_string()
+            }
+
+            fn completion(
+                &self,
+                req: CompletionRequest,
+            ) -> BoxPinFut<Result<AgentOutput, BoxError>> {
+                let names = req.tools.iter().map(|t| t.name.clone()).collect();
+                self.0.lock().unwrap().push(names);
+                Box::pin(async {
+                    Ok(AgentOutput {
+                        content: "done".into(),
+                        ..Default::default()
+                    })
+                })
+            }
+        }
+
+        let app = test_app_state_with_completer(
+            "recall_empty_wiki_gate",
+            ToolCaptureCompleter(seen_tools.clone()),
+        );
+        let space = create_loaded_space(&app, "recall_empty_wiki_gate").await;
+        let ctx = space.ctx_for_test(SELF_USER_ID, RecallAgent::NAME).unwrap();
+
+        Agent::<AgentCtx>::run(
+            space.recall.as_ref(),
+            ctx.clone(),
+            recall_prompt("check empty wiki", None),
+            vec![],
+        )
+        .await
+        .unwrap();
+
+        space
+            .wiki
+            .commit(
+                "tester".to_string(),
+                crate::wiki::WikiCommitInput {
+                    title: "Policy".to_string(),
+                    content: "# Policy\n\nRotate keys monthly.\n".to_string(),
+                    ..Default::default()
+                },
+                anda_engine::unix_ms(),
+            )
+            .await
+            .unwrap();
+
+        Agent::<AgentCtx>::run(
+            space.recall.as_ref(),
+            ctx,
+            recall_prompt("check populated wiki", None),
+            vec![],
+        )
+        .await
+        .unwrap();
+
+        let captured = seen_tools.lock().unwrap().clone();
+        assert_eq!(captured.len(), 2);
+        assert!(
+            !captured[0]
+                .iter()
+                .any(|t| t == "wiki_search" || t == "wiki_read"),
+            "empty wiki should gate wiki tools: {:?}",
+            captured[0]
+        );
+        assert!(
+            captured[1].iter().any(|t| t == "wiki_search")
+                && captured[1].iter().any(|t| t == "wiki_read"),
+            "populated wiki should expose wiki tools: {:?}",
+            captured[1]
+        );
+        space.close().await.unwrap();
     }
 }

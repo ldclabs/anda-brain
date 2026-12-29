@@ -689,6 +689,8 @@ impl Space {
         let recall_agent = recall_agent
             .with_receipts(recall_receipts.clone())
             .with_utility(Arc::downgrade(&utility));
+        #[cfg(feature = "wiki")]
+        let recall_agent = recall_agent.with_wiki(wiki.clone());
         let recall = Arc::new(recall_agent);
         let maintenance = Arc::new(
             MaintenanceAgent::new(

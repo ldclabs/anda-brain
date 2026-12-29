@@ -731,7 +731,15 @@ Before defining:
    `kip://local/draft@0.0.0`, and it is as usable as any other.
 2. A near-synonym is not a new symbol. `ships_to` and `shipping_address_is` split
    one memory into two that no query will ever join.
-3. Only then define. Send a request made of `DEFINE`s only — at most eight —
+3. Do **not** call `DEFINE CONCEPT TYPE` merely to attach an optional `about`,
+   `mentions`, or `involves` target on a `Commitment`, `Insight`, `Event`, or
+   `Choice` preference (for example minting a draft `Project` or `Service` type
+   when a project or repository name is only contextual text in
+   `Commitment.attributes.summary` or `Choice.attributes.kind`). Reserve
+   `DEFINE CONCEPT TYPE` for durable domain entities that participate as
+   subjects or objects of truth-sensitive `PROPOSITION` / `ASSERT` claims when
+   no standard type (`Person`, `Organization`, `Place`, `Topic`, `Choice`) fits.
+4. Only then define. Send a request made of `DEFINE`s only — at most eight —
    before the `MUTATE` that uses them; each commits on its own and resolves from
    the next request:
 

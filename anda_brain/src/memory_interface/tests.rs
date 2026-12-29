@@ -2564,3 +2564,93 @@ async fn semantic_forget_purges_activity_outputs_and_orphaned_choice_concepts() 
     );
     f.space.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn belief_slot_trace_populates_readable_accepted_proposition_items() {
+    let f = fixture("mi_belief_slot_citation").await;
+    let created = anda_kip::execute_request(
+        f.space.memory.nexus().as_ref(),
+        &crate::kip::request(
+            r#"MUTATE {
+                CREATE CONCEPT ?alice { TYPE "Person" NAME "Alice" }
+                CREATE CONCEPT ?old { TYPE "Choice" NAME "Dana-Chen" SET ATTRIBUTES {kind: "oncall_lead"} }
+                CREATE CONCEPT ?new { TYPE "Choice" NAME "Eli-Patel" SET ATTRIBUTES {kind: "oncall_lead"} }
+                CREATE EVIDENCE ?e1 {
+                    SET FIELDS {
+                        evidence_class: "user_statement",
+                        payload: "Alice prefers Dana-Chen",
+                        observed_at: "2026-10-10T10:00:00.000Z"
+                    }
+                }
+                CREATE EVIDENCE ?e2 {
+                    SET FIELDS {
+                        evidence_class: "user_statement",
+                        payload: "Effective 2026-11-10, Eli-Patel replaced Dana-Chen",
+                        observed_at: "2026-11-10T09:00:00.000Z"
+                    }
+                }
+                ASSERT ?a1 (?alice, "prefers", ?old) {
+                    by: ?alice,
+                    mode: "stated",
+                    evidence: ?e1,
+                    at: "2026-10-10T10:00:00.000Z"
+                }
+                ASSERT ?a2 (?alice, "prefers", ?new) {
+                    by: ?alice,
+                    mode: "stated",
+                    evidence: ?e2,
+                    at: "2026-11-10T09:00:00.000Z",
+                    valid: {from: "2026-11-10T00:00:00.000Z"}
+                }
+            }"#,
+        ),
+    )
+    .await;
+    assert!(crate::kip::succeeded(&created), "{created:?}");
+    let handles = &crate::kip::ok_result(&created).unwrap()["handles"];
+    let alice = handles["alice"].as_str().unwrap();
+
+    // RecallAgent queries BELIEF SLOT without fetching raw Assertion rows.
+    f.script.read(&format!(
+        r#"FIND(?s) WHERE {{ ?a CONCEPT {{id: "{alice}"}} ?s BELIEF SLOT (?a, "prefers", "oncall_lead") }}"#
+    ));
+    f.script.done();
+
+    let recalled = f
+        .space
+        .memory_request(
+            NS,
+            false,
+            request(
+                "recall",
+                None,
+                None,
+                json!({"mode": "answer", "query": "Who is primary oncall_lead?"}),
+            ),
+        )
+        .await;
+    assert_eq!(recalled.status, Status::Succeeded, "{recalled:?}");
+    let b = briefing(&recalled);
+    let facts: Vec<_> = b
+        .items
+        .iter()
+        .filter(|i| i.role == wire::ItemRole::Fact)
+        .collect();
+    assert_eq!(
+        facts.len(),
+        1,
+        "only accepted slot candidate should appear: {facts:?}"
+    );
+    assert_eq!(facts[0].epistemic_status, wire::EpistemicStatus::Accepted);
+    assert!(
+        facts[0].text.contains("Alice") && facts[0].text.contains("Eli-Patel"),
+        "expected readable endpoint names, got: {}",
+        facts[0].text
+    );
+    assert!(
+        !facts[0].text.contains("{\"id\":"),
+        "proposition text must not leak raw endpoint JSON: {}",
+        facts[0].text
+    );
+    f.space.close().await.unwrap();
+}
