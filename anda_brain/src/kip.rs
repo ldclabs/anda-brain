@@ -958,6 +958,12 @@ fn unsupported_cognitive_write(
 
 /// Why the cognition-only path refuses this command, if it does.
 fn cognition_refusal(command: &Command, parameters: Option<&Map<String, Json>>) -> Option<String> {
+    if matches!(command, Command::Control(_)) {
+        return Some(
+            "formation cannot issue CONTROL operations; control actions are host-governed"
+                .to_string(),
+        );
+    }
     let Command::Kml(statement) = command else {
         return None;
     };
@@ -1197,6 +1203,12 @@ fn maintenance_refusal(
     command: &Command,
     parameters: Option<&Map<String, Json>>,
 ) -> Option<String> {
+    if matches!(command, Command::Control(_)) {
+        return Some(
+            "maintenance cannot issue CONTROL operations; control actions are host-governed"
+                .to_string(),
+        );
+    }
     let Command::Kml(statement) = command else {
         return None;
     };

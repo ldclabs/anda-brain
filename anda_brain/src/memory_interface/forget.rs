@@ -985,6 +985,14 @@ impl Space {
     /// Replaces a Formation conversation's copy of its source with a
     /// redaction marker, keeping the processing record.
     async fn scrub_formation_conversation(&self, id: u64) -> Result<bool, KipError> {
+        if self
+            .memory_interface
+            .conformance
+            .pause_forget_host_scrub
+            .load(Ordering::Relaxed)
+        {
+            return Ok(false);
+        }
         let Ok(conversation) = self.memory.get_conversation(id).await else {
             return Ok(false);
         };

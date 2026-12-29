@@ -86,7 +86,10 @@ const target = join(root, 'src', 'assets.generated.ts')
 const bundle = JSON.parse(readFileSync(join(root, 'assets/kip-reference.json'), 'utf8'))
 // Protocol references track the anda_kip the Rust service resolves, not the
 // independently versioned TS engine.
-const protocol = readFileSync(join(root, '../Cargo.lock'), 'utf8').match(/\nname = "anda_kip"\nversion = "([^"]+)"/)?.[1]
+const lock = readFileSync(join(root, '../Cargo.lock'), 'utf8')
+const brainBlock = lock.match(/\nname = "anda_brain"\n[\s\S]*?(?:\n\[\[package\]\]|\n?$)/)?.[0] ?? ''
+const protocol = brainBlock.match(/"anda_kip ([^"]+)"/)?.[1]
+  ?? lock.match(/\nname = "anda_kip"\nversion = "([^"]+)"/)?.[1]
 if (bundle.version !== protocol) throw new Error(`Reference bundle ${bundle.version} must match the anda_kip ${protocol} in Cargo.lock`)
 if (readFileSync(join(root, 'assets/BrainFormationReview.md'), 'utf8') !== readFileSync(join(root, '../anda_brain/assets/BrainFormationReview.md'), 'utf8')) throw new Error('Formation review policy must match Rust')
 const imports = []

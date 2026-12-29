@@ -153,6 +153,10 @@ struct Cli {
     #[arg(long, env = "MCP_HTTP_AUTO_CREATE_TIER", default_value_t = 1)]
     mcp_http_auto_create_tier: u32,
 
+    /// Opt-in loopback-only conformance harness admin endpoints (never enable in production)
+    #[arg(long, env = "ANDA_BRAIN_CONFORMANCE_HARNESS", default_value_t = false)]
+    conformance_harness: bool,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -554,6 +558,29 @@ fn build_router(
                 routing::get(get_runtime_status),
             );
     }
+    if cli.conformance_harness {
+        router = router
+            .route(
+                "/admin/{space_id}/conformance/kip",
+                routing::post(post_conformance_kip),
+            )
+            .route(
+                "/admin/{space_id}/conformance/put_artifact",
+                routing::post(post_conformance_put_artifact),
+            )
+            .route(
+                "/admin/{space_id}/conformance/capsule_import",
+                routing::post(post_conformance_capsule_import),
+            )
+            .route(
+                "/admin/{space_id}/conformance/schema_closure",
+                routing::post(post_conformance_schema_closure),
+            )
+            .route(
+                "/admin/{space_id}/conformance/host_control",
+                routing::post(post_conformance_host_control),
+            );
+    }
     // Error bodies are always JSON; only success bodies follow the
     // Accept header (content negotiation happens in `AppResponse`).
     let mut router = router.layer(CompressionLayer::new());
@@ -738,11 +765,17 @@ fn build_service_runtime(
     cli: &Cli,
     cancel_token: CancellationToken,
 ) -> Result<ServiceRuntime, BoxError> {
+    let addr: SocketAddr = cli.addr.parse()?;
+    if cli.conformance_harness && !addr.ip().is_loopback() {
+        return Err(
+            "ANDA_BRAIN_CONFORMANCE_HARNESS / --conformance-harness may only bind to a loopback address"
+                .into(),
+        );
+    }
     let (app_state, db_type) = build_app_state(cli)?;
     let app = build_router(app_state.clone(), cli, cancel_token)
         .layer(build_cors(&cli.cors_origins)?)
         .with_state(app_state.clone());
-    let addr: SocketAddr = cli.addr.parse()?;
 
     Ok(ServiceRuntime {
         app_state,
@@ -985,6 +1018,7 @@ mod tests {
             mcp_http_allowed_origins: String::new(),
             mcp_http_auto_create_space: false,
             mcp_http_auto_create_tier: 1,
+            conformance_harness: false,
             command: None,
         }
     }

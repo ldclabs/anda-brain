@@ -2,6 +2,7 @@ use super::{
     AppState, Hooks, MAINTENANCE_MAX_INTERVAL_MS, Space, SpaceEntry, init_conversation_collection,
     init_resource_collection, settlement_error_messages,
 };
+use crate::engine_memory::{KipArgs, MemoryReadonly};
 use crate::settlement;
 use crate::{
     agents::{BrainHook, FormationAgent, MaintenanceAgent, SELF_USER_ID, TimedMemoryReadonly},
@@ -21,7 +22,7 @@ use anda_core::{
 use anda_db::collection::CollectionConfig;
 use anda_engine::{
     context::BaseCtx,
-    memory::{Conversation, ConversationRef, ConversationStatus, KipArgs, MemoryReadonly},
+    memory::{Conversation, ConversationRef, ConversationStatus},
     model::{CompletionFeaturesDyn, Model, Models},
     unix_ms,
 };
@@ -1238,8 +1239,8 @@ async fn usage_ledger_counts_recalls_and_corrections_without_touching_the_graph(
 /// proves it is a branch and not a bypass.
 #[tokio::test(flavor = "multi_thread")]
 async fn each_writing_agent_reaches_its_own_half_of_the_gate() {
+    use crate::engine_memory::KipArgs;
     use anda_core::Tool;
-    use anda_engine::memory::KipArgs;
 
     let app = test_app_state("formation_gate");
     let space = create_loaded_space(&app, "formation_gate").await;
@@ -1370,8 +1371,8 @@ WHERE { ?c CONCEPT {type: "Person", key: "victim"} } LIMIT 1"#;
 /// installed symbol.
 #[tokio::test(flavor = "multi_thread")]
 async fn formation_drafts_vocabulary_that_only_an_owner_promotes() {
+    use crate::engine_memory::KipArgs;
     use anda_core::Tool;
-    use anda_engine::memory::KipArgs;
 
     let app = test_app_state("draft_vocabulary");
     let space = create_loaded_space(&app, "draft_vocabulary").await;
@@ -1558,8 +1559,8 @@ async fn formation_drafts_vocabulary_that_only_an_owner_promotes() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_runtime_mints_the_observation_the_model_only_cites() {
+    use crate::engine_memory::KipArgs;
     use anda_core::Tool;
-    use anda_engine::memory::KipArgs;
 
     let app = test_app_state("formation_ingest");
     let space = create_loaded_space(&app, "formation_ingest").await;

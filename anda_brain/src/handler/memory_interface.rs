@@ -47,20 +47,34 @@ pub async fn post_memory(
         .map_err(|_| {
             AppError::bad_request("expected a Memory Interface request object".to_string())
         })?;
-    let (space, caller) = if incoming.request.operation == Operation::Recall {
-        ReadTarget::Recall
-            .admit(&app, &space_id, &token, sharding, unix_ms())
+    let (space, caller) = match incoming.request.operation {
+        Operation::Recall => {
+            ReadTarget::Recall
+                .admit(&app, &space_id, &token, sharding, unix_ms())
+                .await?
+        }
+        Operation::Status => {
+            credentialed(
+                &app,
+                &space_id,
+                &token,
+                sharding,
+                TokenScope::Read,
+                unix_ms(),
+            )
             .await?
-    } else {
-        credentialed(
-            &app,
-            &space_id,
-            &token,
-            sharding,
-            TokenScope::Write,
-            unix_ms(),
-        )
-        .await?
+        }
+        _ => {
+            credentialed(
+                &app,
+                &space_id,
+                &token,
+                sharding,
+                TokenScope::Write,
+                unix_ms(),
+            )
+            .await?
+        }
     };
     let request = match incoming.resolve() {
         Ok(request) => request,

@@ -47,6 +47,7 @@ pub(crate) mod cognitive;
 #[cfg(feature = "autonomous")]
 pub mod consequence;
 pub(crate) mod cwt;
+pub(crate) mod engine_memory;
 pub mod handler;
 pub(crate) mod kip;
 pub(crate) mod kip_reference;

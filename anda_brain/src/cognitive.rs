@@ -2,9 +2,10 @@
 //!
 //! No identity, evaluator, observer policy or external-tool capability comes
 //! from these arguments. Those remain trusted host configuration.
+use crate::engine_memory::MemoryManagement;
 use anda_cognitive_nexus::nexus::DEFAULT_SPACE;
 use anda_core::{BoxError, FunctionDefinition, Json, Resource, Tool, ToolEffect, ToolOutput};
-use anda_engine::{context::BaseCtx, memory::MemoryManagement, unix_ms};
+use anda_engine::{context::BaseCtx, unix_ms};
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::{Arc, LazyLock};

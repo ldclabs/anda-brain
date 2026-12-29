@@ -89,12 +89,12 @@ name = "anda_brain"
 version = "0.15.0"
 dependencies = [
  "aes-gcm",
- "anda_cognitive_nexus",
+ "anda_cognitive_nexus 0.18.0",
  "anda_core",
  "anda_db",
  "anda_db_tfs",
  "anda_engine",
- "anda_kip",
+ "anda_kip 0.17.0",
  "anda_object_store",
  "async-trait",
  "axum",
@@ -137,7 +137,33 @@ dependencies = [
  "anda_db",
  "anda_db_schema",
  "anda_db_tfs",
- "anda_kip",
+ "anda_kip 0.16.3",
+ "async-trait",
+ "futures",
+ "hex",
+ "jiff",
+ "jsonschema",
+ "log",
+ "parking_lot 0.13.0",
+ "rand 0.10.5",
+ "regex",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "sha3",
+ "tokio",
+ "unicode-normalization",
+]
+
+[[package]]
+name = "anda_cognitive_nexus"
+version = "0.18.0"
+dependencies = [
+ "anda_db",
+ "anda_db_schema",
+ "anda_db_tfs",
+ "anda_kip 0.17.0",
  "async-trait",
  "futures",
  "hex",
@@ -185,8 +211,6 @@ dependencies = [
 [[package]]
 name = "anda_db"
 version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "591eeefc98eb004c8c2c8d32db3d4efc4aaea8d9dd2f5ce86a0b9b9356bb21f8"
 dependencies = [
  "anda_db_btree",
  "anda_db_hnsw",
@@ -212,8 +236,6 @@ dependencies = [
 [[package]]
 name = "anda_db_btree"
 version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b67f78fd2a880c63aefb1a85ca3ab2a4adf7c91f76ddf273b40bb891ba99c17"
 dependencies = [
  "cbor2",
  "dashmap",
@@ -229,8 +251,6 @@ dependencies = [
 [[package]]
 name = "anda_db_derive"
 version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a29722e599adf0bd3aac95e3c8085f1374a83e99ff797364f64d3cf90200639d"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -241,8 +261,6 @@ dependencies = [
 [[package]]
 name = "anda_db_hnsw"
 version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "57b0ab5342b09b69963ee0d532f963e8d09bc8f7c23f2ffc4ff52ba013551ec9"
 dependencies = [
  "cbor2",
  "croaring",
@@ -259,8 +277,6 @@ dependencies = [
 [[package]]
 name = "anda_db_schema"
 version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9174992538f0000de365ca7d7eb74fda05dbdec92ca97c4961f0f47a8bc513d0"
 dependencies = [
  "anda_db_derive",
  "base64 0.23.1",
@@ -275,8 +291,6 @@ dependencies = [
 [[package]]
 name = "anda_db_tfs"
 version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "55611f7056aa7535148d89f54fcd40369f132b6f602dc6da6dd990610fdc4172"
 dependencies = [
  "cbor2",
  "frostem",
@@ -295,12 +309,12 @@ version = "0.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5e9a082477b9ada9e5d68ed77ee036f86948f13ef43b69608011baa78295bcf3"
 dependencies = [
- "anda_cognitive_nexus",
+ "anda_cognitive_nexus 0.17.0",
  "anda_core",
  "anda_db",
  "anda_db_schema",
  "anda_db_tfs",
- "anda_kip",
+ "anda_kip 0.16.3",
  "arc-swap",
  "async-trait",
  "bytes",
@@ -358,10 +372,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "anda_kip"
+version = "0.17.0"
+dependencies = [
+ "async-trait",
+ "jiff",
+ "jsonschema",
+ "ryu-js",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.23",
+]
+
+[[package]]
 name = "anda_object_store"
 version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eeaf191bc3dab0bf59cec590f5b12407fecbea7cbd8d88f6f2febc020b07c7f6"
 dependencies = [
  "aes-gcm",
  "async-stream",

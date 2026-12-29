@@ -350,7 +350,15 @@ async fn published_v011_object_store_upgrades_and_reopens() {
         json!(["fixture_alice preferred fixture_light (KIP 1.x)."])
     );
     for (key, expected) in [("fixture_dark", false), ("fixture_light", true)] {
-        let belief = read(&nexus, &format!(r#"FIND(?b.status) WHERE {{ ?s CONCEPT {{type: "Person", key: "fixture_alice"}} ?o CONCEPT {{type: "Preference", key: "{key}"}} ?p PROPOSITION (?s, "kip://legacy/nexus@1.1.0/legacy_prefers", ?o) ?b BELIEF (?p) }}"#)).await;
+        // Under baseline policy v4 (KIP §49), migrated `mode: "imported"` claims
+        // are excluded by default and admitted only with `include_imported: true`.
+        let default_belief = read(&nexus, &format!(r#"FIND(?b.status) WHERE {{ ?s CONCEPT {{type: "Person", key: "fixture_alice"}} ?o CONCEPT {{type: "Preference", key: "{key}"}} ?p PROPOSITION (?s, "kip://legacy/nexus@1.1.0/legacy_prefers", ?o) ?b BELIEF (?p) }}"#)).await;
+        assert_eq!(
+            default_belief,
+            json!(["insufficient"]),
+            "{key}: {default_belief}"
+        );
+        let belief = read(&nexus, &format!(r#"FIND(?b.status) WHERE {{ ?s CONCEPT {{type: "Person", key: "fixture_alice"}} ?o CONCEPT {{type: "Preference", key: "{key}"}} ?p PROPOSITION (?s, "kip://legacy/nexus@1.1.0/legacy_prefers", ?o) ?b BELIEF (?p) }} WITH EPISTEMIC {{ include_imported: true }}"#)).await;
         assert_eq!(belief[0] == "accepted", expected, "{key}: {belief}");
     }
     let counts = (

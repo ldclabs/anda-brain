@@ -38,8 +38,8 @@ anda_engine = "0.22"
 anda_object_store = "0.15"
 anda_db = { version = "0.15", features = ["full"] }
 anda_db_tfs = { version = "0.15", features = ["full"] }
-anda_cognitive_nexus = "0.17"
-anda_kip = "0.16"
+anda_cognitive_nexus = "0.18"
+anda_kip = "0.17"
 cbor2 = "1"
 jiff = { version = "1", default-features = false }
 cose2 = "1"
@@ -84,13 +84,15 @@ schemars = "1"
 [patch.crates-io]
 # anda_core = { path = "../anda/anda_core" }
 # anda_engine = { path = "../anda/anda_engine" }
-# anda_cognitive_nexus = { path = "../anda-db/rs/anda_cognitive_nexus" }
-# anda_db = { path = "../anda-db/rs/anda_db" }
-# anda_db_schema = { path = "../anda-db/rs/anda_db_schema" }
-# anda_db_tfs = { path = "../anda-db/rs/anda_db_tfs" }
-# anda_db_utils = { path = "../anda-db/rs/anda_db_utils" }
-# anda_object_store = { path = "../anda-db/rs/anda_object_store" }
-# anda_kip = { path = "../anda-db/rs/anda_kip" }
+anda_cognitive_nexus = { path = "../anda-db/rs/anda_cognitive_nexus" }
+anda_db = { path = "../anda-db/rs/anda_db" }
+anda_db_btree = { path = "../anda-db/rs/anda_db_btree" }
+anda_db_derive = { path = "../anda-db/rs/anda_db_derive" }
+anda_db_hnsw = { path = "../anda-db/rs/anda_db_hnsw" }
+anda_db_schema = { path = "../anda-db/rs/anda_db_schema" }
+anda_db_tfs = { path = "../anda-db/rs/anda_db_tfs" }
+anda_object_store = { path = "../anda-db/rs/anda_object_store" }
+anda_kip = { path = "../anda-db/rs/anda_kip" }
 
 [profile.dev.package."*"]
 # Shrink dependency code and unwind tables so macOS debug builds fit the

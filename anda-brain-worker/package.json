@@ -17,7 +17,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@ldclabs/kip-do": "^0.15.0"
+    "@ldclabs/kip-do": "^0.16.0"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "^1.10.2",

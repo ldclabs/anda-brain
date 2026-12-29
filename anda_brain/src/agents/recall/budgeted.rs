@@ -865,6 +865,9 @@ impl RecallAgent {
                             .into());
                     }
                     Command::Kml(_) => return Err("Recall is read-only".into()),
+                    Command::Control(_) => {
+                        return Err("Recall cannot issue CONTROL operations".into());
+                    }
                 };
                 *limit = Some(capped_limit(
                     limit.as_ref(),

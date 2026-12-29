@@ -172,13 +172,18 @@ pub fn probe_observation(
                     );
                 };
                 let projection = Projection::deserialize(row)?;
+                let inconsistent_slot = match (projection.status, projection.slot_status) {
+                    // An accepted candidate must agree with an accepted slot (Spec §21.11);
+                    // a slot itself is never `rejected` (only rejected candidates make the slot `uncertain`).
+                    (BeliefStatus::Accepted, Some(slot)) => slot != BeliefStatus::Accepted,
+                    (_, Some(BeliefStatus::Rejected)) => true,
+                    _ => false,
+                };
                 if projection
                     .basis
                     .as_ref()
                     .is_none_or(|basis| basis.policy.id.is_empty())
-                    || projection
-                        .slot_status
-                        .is_some_and(|status| status != projection.status)
+                    || inconsistent_slot
                 {
                     return Err("BELIEF projection is missing its basis or carries inconsistent final status".into());
                 }

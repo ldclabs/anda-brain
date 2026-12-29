@@ -1108,7 +1108,7 @@ async fn r3_native_admission_rejects_a_revision_replaced_after_gate() {
     .await;
     let basis = &kip::ok_result(&projection).unwrap()[0]["basis"];
     seed_kip(&space,kip::request_with(r#"CREATE ACTIVITY ?validation {SET FIELDS {activity_class:"dependency_validation",status:"completed"}
-      SET FACET "DependencyBasis" {basis_seq: :seq,policy_basis: :basis,groups:[{role:"context",pins:[{id: :anchor,version:1}]}]}
+      SET FACET "DependencyBasis" {basis_seq: :seq,policy_basis: :basis,groups:[{role:"all_of",pins:[{id: :anchor,version:1}]}]}
       SET STRUCTURAL {("inputs",:anchor) ("outputs",:first) ("outputs",:second)}}"#,json!({"seq":basis["snapshot_seq"],"basis":basis,"anchor":anchor,"first":first,"second":second}).as_object().unwrap().clone())).await;
     p.context
         .lock()

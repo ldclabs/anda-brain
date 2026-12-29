@@ -28,6 +28,7 @@ pub enum SourceKind {
     #[default]
     Message,
     ToolTrace,
+    Document,
     Artifact,
 }
 

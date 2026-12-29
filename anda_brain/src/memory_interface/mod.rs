@@ -33,7 +33,10 @@ use anda_kip::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use crate::space::Space;
 
@@ -103,6 +106,16 @@ pub const MAX_DEADLINE_MS: u64 = 120_000;
 /// The smallest useful response this binding promises to fit.
 pub const MINIMUM_RESPONSE_TOKENS: u64 = 256;
 
+/// Opt-in test/conformance toggles used only by the loopback conformance harness.
+/// Always `false` in production deployments.
+#[derive(Default)]
+pub(crate) struct ConformanceFlags {
+    pub withhold_recording_repair: AtomicBool,
+    pub unserved_failures_channel: AtomicBool,
+    pub pause_forget_host_scrub: AtomicBool,
+    pub simulate_index_lag: AtomicBool,
+}
+
 /// The Memory Interface state of one Space.
 pub(crate) struct MemoryInterface {
     pub journal: crate::journal::Journal,
@@ -114,6 +127,8 @@ pub(crate) struct MemoryInterface {
     /// Owns host writes (feedback Evidence, forget, repair) so a dropped
     /// request never cancels a native commit halfway.
     pub tasks: crate::runtime::DurableTasks,
+    /// Opt-in conformance fault-injection toggles (default all `false`).
+    pub conformance: ConformanceFlags,
 }
 
 impl MemoryInterface {
@@ -123,6 +138,7 @@ impl MemoryInterface {
             gate: tokio::sync::Mutex::new(()),
             forget_retry: tokio::sync::Mutex::new(()),
             tasks,
+            conformance: ConformanceFlags::default(),
         })
     }
 }
@@ -251,6 +267,30 @@ impl Space {
         descriptor(self.id())
     }
 
+    /// Updates opt-in conformance harness flags on this Space (never exposed unless
+    /// `--conformance-harness` is explicitly enabled on loopback).
+    pub(crate) fn set_conformance_flags(
+        &self,
+        withhold_recording_repair: Option<bool>,
+        unserved_failures_channel: Option<bool>,
+        pause_forget_host_scrub: Option<bool>,
+        simulate_index_lag: Option<bool>,
+    ) {
+        let flags = &self.memory_interface.conformance;
+        if let Some(v) = withhold_recording_repair {
+            flags.withhold_recording_repair.store(v, Ordering::Relaxed);
+        }
+        if let Some(v) = unserved_failures_channel {
+            flags.unserved_failures_channel.store(v, Ordering::Relaxed);
+        }
+        if let Some(v) = pause_forget_host_scrub {
+            flags.pause_forget_host_scrub.store(v, Ordering::Relaxed);
+        }
+        if let Some(v) = simulate_index_lag {
+            flags.simulate_index_lag.store(v, Ordering::Relaxed);
+        }
+    }
+
     /// Serves one Memory Interface request for `namespace`. Every failure is
     /// a `failed` Response carrying a KIP error, never a transport error.
     /// `owner` is whether the caller holds an owner credential, which a
@@ -293,8 +333,88 @@ impl Space {
             wire::Intent::Forget(input) => {
                 crate::boxed(self.memory_forget(namespace, owner, request, input)).await
             }
+            wire::Intent::Stage(input) => {
+                crate::boxed(self.memory_stage(namespace, request, input)).await
+            }
+            wire::Intent::Status(input) => {
+                crate::boxed(self.memory_receipt_status(namespace, request, input)).await
+            }
             intent => crate::boxed(self.memory_intake(namespace, request, intent)).await,
         }
+    }
+
+    async fn memory_stage(
+        self: &Arc<Self>,
+        namespace: &str,
+        request: &Request,
+        input: wire::StageInput,
+    ) -> Result<Response, KipError> {
+        let idempotency_key = request
+            .idempotency_key
+            .clone()
+            .ok_or_else(|| KipError::invalid_request_envelope("stage requires idempotency_key"))?;
+        let messages = stage_messages_from_content(input.content, input.source_actor.as_deref());
+        let kind = match input.kind.unwrap_or_default() {
+            wire::SourceKind::Message => SourceKind::Message,
+            wire::SourceKind::ToolTrace => SourceKind::ToolTrace,
+            wire::SourceKind::Document => SourceKind::Document,
+            wire::SourceKind::Artifact => SourceKind::Artifact,
+        };
+        let order = input.source_order.map(|order| SourceOrder {
+            stream_ref: order.stream_ref,
+            event_ref: order.event_ref,
+            ordinal: order.ordinal,
+            predecessor_receipts: order.predecessor_receipts,
+        });
+        let staged = self
+            .stage_memory_source(
+                namespace,
+                StageSourceInput {
+                    messages,
+                    observed_at: input.observed_at,
+                    kind,
+                    order,
+                    idempotency_key,
+                },
+            )
+            .await?;
+        Ok(Response {
+            kip_memory: wire::KIP_MEMORY_VERSION.into(),
+            request_id: request.request_id.clone(),
+            operation: Operation::Stage,
+            status: Status::Succeeded,
+            receipt: None,
+            progress: None,
+            result: Some(json!(wire::StageResult {
+                source_ref: staged.source_ref,
+                source_digest: staged.source_digest,
+                captured_at: staged.captured_at,
+            })),
+            error: None,
+            warnings: Vec::new(),
+        })
+    }
+
+    async fn memory_receipt_status(
+        self: &Arc<Self>,
+        namespace: &str,
+        request: &Request,
+        input: wire::StatusInput,
+    ) -> Result<Response, KipError> {
+        let record = self.intake_record(namespace, &input.receipt_ref).await?;
+        let progress = self.progress_of(&record).await?;
+        let receipt = record.receipt;
+        Ok(Response {
+            kip_memory: wire::KIP_MEMORY_VERSION.into(),
+            request_id: request.request_id.clone(),
+            operation: Operation::Status,
+            status: Status::Succeeded,
+            receipt: Some(receipt.clone()),
+            progress: Some(progress.clone()),
+            result: Some(json!(wire::StatusResult { receipt, progress })),
+            error: None,
+            warnings: Vec::new(),
+        })
     }
 
     /// Reads a receipt's current progress for its owner. Another caller, or
@@ -476,4 +596,93 @@ pub(crate) fn mutation_response(
 pub(crate) fn with_status(mut response: Response, status: Status) -> Response {
     response.status = status;
     response
+}
+
+fn default_stage_role_and_name(source_actor: Option<&str>) -> (String, Option<String>) {
+    match source_actor {
+        Some(actor @ ("user" | "assistant" | "system" | "tool")) => (actor.to_string(), None),
+        Some(actor) => ("user".to_string(), Some(actor.to_string())),
+        None => ("user".to_string(), None),
+    }
+}
+
+fn message_from_json(value: Json, source_actor: Option<&str>) -> anda_core::Message {
+    let (default_role, default_name) = default_stage_role_and_name(source_actor);
+    match value {
+        Json::String(text) => anda_core::Message {
+            role: default_role,
+            name: default_name,
+            content: vec![text.into()],
+            ..Default::default()
+        },
+        Json::Object(map) => {
+            if let Some(role) = map.get("role").and_then(Json::as_str)
+                && let Some(content) = map.get("content")
+            {
+                let mut normalized = map.clone();
+                if let Some(text) = content.as_str() {
+                    normalized.insert("content".into(), json!([{ "type": "Text", "text": text }]));
+                }
+                if let Ok(mut message) =
+                    serde_json::from_value::<anda_core::Message>(Json::Object(normalized))
+                {
+                    if message.name.is_none() {
+                        message.name = default_name;
+                    }
+                    return message;
+                }
+                let text = content
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| content.to_string());
+                return anda_core::Message {
+                    role: role.to_string(),
+                    name: map
+                        .get("name")
+                        .and_then(Json::as_str)
+                        .map(str::to_string)
+                        .or(default_name),
+                    content: vec![text.into()],
+                    ..Default::default()
+                };
+            }
+            anda_core::Message {
+                role: default_role,
+                name: default_name,
+                content: vec![Json::Object(map).to_string().into()],
+                ..Default::default()
+            }
+        }
+        other => anda_core::Message {
+            role: default_role,
+            name: default_name,
+            content: vec![other.to_string().into()],
+            ..Default::default()
+        },
+    }
+}
+
+fn stage_messages_from_content(
+    content: Json,
+    source_actor: Option<&str>,
+) -> Vec<anda_core::Message> {
+    match content {
+        Json::Array(items) if !items.is_empty() => items
+            .into_iter()
+            .map(|item| message_from_json(item, source_actor))
+            .collect(),
+        Json::Object(mut map)
+            if map
+                .get("messages")
+                .and_then(Json::as_array)
+                .is_some_and(|items| !items.is_empty()) =>
+        {
+            let items = map.remove("messages").unwrap().as_array().cloned().unwrap();
+            items
+                .into_iter()
+                .map(|item| message_from_json(item, source_actor))
+                .collect()
+        }
+        other => vec![message_from_json(other, source_actor)],
+    }
 }

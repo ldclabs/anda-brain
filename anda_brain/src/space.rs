@@ -1,3 +1,4 @@
+use crate::engine_memory::{MemoryManagement, MemoryTool};
 use anda_cognitive_nexus::CognitiveNexus;
 use anda_core::{AgentInput, AgentOutput, BoxError, ContentPart, Principal, Resource, Usage};
 use anda_db::{
@@ -12,7 +13,7 @@ use anda_db_tfs::jieba_tokenizer;
 use anda_engine::{
     engine::Engine,
     management::Management,
-    memory::{Conversation, ConversationStatus, Conversations, MemoryManagement, MemoryTool},
+    memory::{Conversation, ConversationStatus, Conversations},
     model::{Model, ModelConfig as EngineModelConfig, Models, reqwest},
     rfc3339_datetime_now, unix_ms,
 };

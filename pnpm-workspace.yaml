@@ -1,5 +1,8 @@
 packages:
   - 'anda-brain-worker'
+overrides:
+  '@ldclabs/kip-lang': 'file:../KIP/packages/kip-lang'
+  '@ldclabs/kip-do': 'file:../anda-db/ts/kip-do'
 allowBuilds:
   # Build script not needed; denied so `pnpm install` stays non-interactive in CI.
   '@whiskeysockets/baileys': false

@@ -42,7 +42,7 @@ export async function handleMemory(env: Env, brain: BrainRpc, spaceId: string, b
     const operation = envelope?.operation
     const requestId = envelope?.request_id
     return failed({
-      operation: typeof operation === 'string' && ['recall', 'observe', 'revise', 'feedback', 'forget'].includes(operation)
+      operation: typeof operation === 'string' && ['recall', 'observe', 'revise', 'feedback', 'forget', 'stage', 'status'].includes(operation)
         ? operation as MemoryRequest['operation'] : 'recall',
       ...(typeof requestId === 'string' && requestId.length > 0 && requestId.length <= 2048 && [...requestId].length <= 1024
         ? { request_id: requestId } : {}),
@@ -56,6 +56,56 @@ export async function handleMemory(env: Env, brain: BrainRpc, spaceId: string, b
     switch (request.operation) {
       case 'recall':
         return await recall(env, brain, spaceId, request)
+      case 'stage': {
+        const input = request.input as {
+          content: unknown; kind?: 'message' | 'tool_trace' | 'document' | 'artifact'
+          observed_at?: string; source_actor?: string
+          source_order?: { stream_ref: string; event_ref: string; ordinal: number; predecessor_receipts?: string[] }
+        }
+        const validRole = (role: unknown): 'user' | 'assistant' | 'system' | 'tool' =>
+          role === 'assistant' || role === 'system' || role === 'tool' || role === 'user' ? role : 'user'
+        const actorRole = validRole(input.source_actor)
+        const toMessage = (item: unknown) => {
+          if (typeof item === 'string') return { role: actorRole, content: item }
+          if (item && typeof item === 'object' && 'role' in item && 'content' in item) {
+            const obj = item as { role: unknown; content: unknown }
+            return { role: validRole(obj.role), content: typeof obj.content === 'string' ? obj.content : JSON.stringify(obj.content) }
+          }
+          return { role: actorRole, content: JSON.stringify(item) }
+        }
+        const messages = Array.isArray(input.content)
+          ? input.content.map(toMessage)
+          : [toMessage(input.content)]
+        const staged = await brain.memoryStage(NAMESPACE, spaceId, {
+          messages,
+          ...(input.observed_at ? { observed_at: input.observed_at } : {}),
+          ...(input.kind ? { kind: input.kind } : {}),
+          ...(input.source_order ? { order: input.source_order } : {}),
+          idempotency_key: request.idempotency_key!,
+        })
+        return {
+          kip_memory: KIP_MEMORY,
+          ...(request.request_id === undefined ? {} : { request_id: request.request_id }),
+          operation: 'stage',
+          status: 'succeeded',
+          result: staged,
+          warnings: [],
+        }
+      }
+      case 'status': {
+        const input = request.input as { receipt_ref: string }
+        const view = await brain.memoryReceipt(NAMESPACE, input.receipt_ref)
+        return {
+          kip_memory: KIP_MEMORY,
+          ...(request.request_id === undefined ? {} : { request_id: request.request_id }),
+          operation: 'status',
+          status: 'succeeded',
+          receipt: view.receipt as MemoryResponse['receipt'],
+          progress: view.progress as MemoryResponse['progress'],
+          result: { receipt: view.receipt, progress: view.progress },
+          warnings: [],
+        }
+      }
       case 'forget':
         return respond(request, await brain.memoryForget(NAMESPACE, spaceId, request, owner))
       default:

@@ -32,7 +32,7 @@ const MAX_TRACE_REFS: usize = 128;
 /// How often a waiting request re-reads progress nobody notified it of. The
 /// end of every pass notifies its waiters, so this is only a fallback, and
 /// each read decodes the whole conversation.
-const POLL: Duration = Duration::from_secs(1);
+const POLL: Duration = Duration::from_millis(50);
 
 /// What an observe or revise conversation was admitted for. Host-written at
 /// intake; the model reads a rendering of it, never this value.
@@ -537,6 +537,35 @@ impl Space {
         };
         match conversation.status {
             ConversationStatus::Completed => {
+                if self
+                    .memory_interface
+                    .conformance
+                    .simulate_index_lag
+                    .load(Ordering::Relaxed)
+                {
+                    let trace: TraceData = conversation
+                        .extra
+                        .as_ref()
+                        .and_then(|extra| extra.get(TRACE_KEY))
+                        .and_then(|value| Deserialize::deserialize(value).ok())
+                        .unwrap_or_default();
+                    let resolved = trace
+                        .max_seq
+                        .unwrap_or(record.receipt.accepted_seq)
+                        .max(record.receipt.accepted_seq);
+                    return Ok((
+                        wire::Progress {
+                            receipt_ref,
+                            phase: wire::Phase::Processed,
+                            disposition: Some(trace.disposition()),
+                            resolved_seq: Some(resolved),
+                            available_seq: None,
+                            reason: Some("search index is catching up".into()),
+                            error: None,
+                        },
+                        record.clone(),
+                    ));
+                }
                 let record = self.finish_formation(record, &conversation).await?;
                 let progress = record
                     .terminal
@@ -1110,6 +1139,17 @@ impl Space {
             original_observed_at: None,
             predecessors,
         };
+        if intent.misrecorded()
+            && self
+                .memory_interface
+                .conformance
+                .withhold_recording_repair
+                .load(Ordering::Relaxed)
+        {
+            return Err(KipError::unsupported_capability(
+                "recording_repair is not advertised on this Space",
+            ));
+        }
         if let Some(target) = &input.target_ref {
             // The target must be memory this Space holds; a handle grants
             // nothing, and a missing one is existence-neutral.

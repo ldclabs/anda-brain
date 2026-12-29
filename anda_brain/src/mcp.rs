@@ -842,16 +842,27 @@ impl AndaBrainMcpServer {
         let incoming: crate::memory_interface::IncomingRequest =
             serde_json::from_value(input.request).map_err(invalid_params)?;
         let recall = incoming.request.operation == Operation::Recall;
-        let (space, caller) = if recall {
-            self.load_authorized_space_with_mode(
-                TokenScope::Read,
-                AuthzMode::PublicRead(ReadTarget::Recall),
-                access,
-            )
-            .await?
-        } else {
-            self.load_authorized_space_with_token(TokenScope::Write, access)
+        let (space, caller) = match incoming.request.operation {
+            Operation::Recall => {
+                self.load_authorized_space_with_mode(
+                    TokenScope::Read,
+                    AuthzMode::PublicRead(ReadTarget::Recall),
+                    access,
+                )
                 .await?
+            }
+            Operation::Status => {
+                self.load_authorized_space_with_mode(
+                    TokenScope::Read,
+                    AuthzMode::Credentialed,
+                    access,
+                )
+                .await?
+            }
+            _ => {
+                self.load_authorized_space_with_token(TokenScope::Write, access)
+                    .await?
+            }
         };
         let request = match incoming.resolve() {
             Ok(request) => request,

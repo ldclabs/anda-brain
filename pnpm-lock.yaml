@@ -4,13 +4,17 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
+overrides:
+  '@ldclabs/kip-lang': file:../KIP/packages/kip-lang
+  '@ldclabs/kip-do': file:../anda-db/ts/kip-do
+
 importers:
 
   anda-brain-worker:
     dependencies:
       '@ldclabs/kip-do':
-        specifier: ^0.15.0
-        version: 0.15.0
+        specifier: file:../../anda-db/ts/kip-do
+        version: file:../anda-db/ts/kip-do
     devDependencies:
       '@cloudflare/vitest-plugin':
         specifier: ^1.10.2
@@ -583,12 +587,12 @@ packages:
   '@jridgewell/trace-mapping@0.3.9':
     resolution: {integrity: sha512-3Belt6tdc8bPgAtbcmdtNJlirVoTmEb5e2gC94PnkwEW9jI6CAHUeoG85tjWP5WquqfavoMtMwiG4P926ZKKuQ==}
 
-  '@ldclabs/kip-do@0.15.0':
-    resolution: {integrity: sha512-qGMsrV0Hwwhq16UraVUfvEBvrCmdaKdaWaHeu8h3h4/4Q3fpvBMxnMXuooWvXK0TDsqd24e8pdXeJzKv8S1ACQ==}
+  '@ldclabs/kip-do@file:../anda-db/ts/kip-do':
+    resolution: {directory: ../anda-db/ts/kip-do, type: directory}
     engines: {node: '>=20'}
 
-  '@ldclabs/kip-lang@2.5.0':
-    resolution: {integrity: sha512-Fk1a8WhLkcosjP6+d4s718PCXEN0dyLHWKksaBNVdaovQPMnB/Ct1/6QsKaG/6CfrQIw2BnhsZx6Oi0pumt0kA==}
+  '@ldclabs/kip-lang@file:../KIP/packages/kip-lang':
+    resolution: {directory: ../KIP/packages/kip-lang, type: directory}
     engines: {node: '>=18'}
 
   '@oxc-project/types@0.160.0':
@@ -1734,13 +1738,13 @@ snapshots:
       '@jridgewell/resolve-uri': 3.1.3
       '@jridgewell/sourcemap-codec': 1.6.0
 
-  '@ldclabs/kip-do@0.15.0':
+  '@ldclabs/kip-do@file:../anda-db/ts/kip-do':
     dependencies:
-      '@ldclabs/kip-lang': 2.5.0
+      '@ldclabs/kip-lang': file:../KIP/packages/kip-lang
       ajv: 8.20.0
       ajv-formats: 3.0.1(ajv@8.20.0)
 
-  '@ldclabs/kip-lang@2.5.0': {}
+  '@ldclabs/kip-lang@file:../KIP/packages/kip-lang': {}
 
   '@oxc-project/types@0.160.0': {}
 

@@ -62,6 +62,7 @@ impl Space {
                 DEFAULT_SPACE,
                 ExposureQuery {
                     element_id: None,
+                    after_seq: None,
                     cursor: cursor.clone(),
                     limit: Some(EXPOSURE_PAGE),
                 },

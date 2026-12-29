@@ -308,7 +308,7 @@ impl Space {
     }
 
     async fn read_still_holds(&self, tool: &crate::assess::ToolTrace) -> bool {
-        use anda_engine::memory::{KipArgs, MemoryReadonly};
+        use crate::engine_memory::{KipArgs, MemoryReadonly};
         use anda_kip::OperationStatus::Succeeded;
 
         if tool.is_error == Some(true) {
@@ -1233,8 +1233,18 @@ impl Space {
                 experiences.push(candidate);
             }
         }
+        let failures_unserved = self
+            .memory_interface
+            .conformance
+            .unserved_failures_channel
+            .load(Ordering::Relaxed);
         let plan = Plan::approximate(true);
-        ((failures, plan), (experiences, plan))
+        let failures_out = if failures_unserved {
+            (vec![], Plan::failed("unsupported"))
+        } else {
+            (failures, plan)
+        };
+        (failures_out, (experiences, plan))
     }
 
     /// An approximate channel: a bounded search for the question. A declared
@@ -1248,6 +1258,15 @@ impl Space {
         scope: &ResolvedScope,
         as_of: Option<u64>,
     ) -> (Vec<Candidate>, Plan) {
+        if failures == Some(true)
+            && self
+                .memory_interface
+                .conformance
+                .unserved_failures_channel
+                .load(Ordering::Relaxed)
+        {
+            return (vec![], Plan::failed("unsupported"));
+        }
         let filter = match failures {
             Some(true) => " FILTER(IN(?c.attributes.outcome_status, [\"failure\", \"aborted\"]))",
             Some(false) => {

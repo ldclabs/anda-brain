@@ -23,8 +23,8 @@ metadata:
 
 # 🧠 Anda Brain
 
-This skill targets the Rust **Anda Brain** service with KIP 2.0 (`70ba8f8`),
-`cognitive-memory@2.0.0`, Nexus 0.17 and KIP 0.16. The Cloudflare Worker uses a
+This skill targets the Rust **Anda Brain** service with KIP 2.0 (`807d291`),
+`cognitive-memory@2.0.0`, Nexus 0.18 and KIP 0.17. The Cloudflare Worker uses a
 separate engine and does not acquire these Rust runtime capabilities automatically.
 Check the deployed service and its configuration before choosing an optional path.
 

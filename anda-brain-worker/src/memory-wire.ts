@@ -18,7 +18,7 @@ export const DEFAULT_DEADLINE_MS = 30_000
 export const MAX_DEADLINE_MS = 120_000
 export const MINIMUM_RESPONSE_TOKENS = 256
 
-export type Operation = 'observe' | 'recall' | 'revise' | 'feedback' | 'forget'
+export type Operation = 'observe' | 'recall' | 'revise' | 'feedback' | 'forget' | 'stage' | 'status'
 export type Bundle = 'memory_basic' | 'memory_experience' | 'memory_learning'
 export type Phase = 'recorded' | 'processed' | 'available' | 'failed'
 export type Disposition = 'formed' | 'evidence_only' | 'skipped' | 'erased'

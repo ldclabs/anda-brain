@@ -1,7 +1,5 @@
-use anda_engine::{
-    memory::{Conversation, KipArgs},
-    unix_ms,
-};
+use crate::engine_memory::KipArgs;
+use anda_engine::{memory::Conversation, unix_ms};
 use axum::{
     Json,
     extract::State,
@@ -34,9 +32,14 @@ use crate::{
     types::*,
 };
 use std::sync::Arc;
+mod conformance;
 mod memory_interface;
 #[cfg(feature = "autonomous")]
 mod runtime;
+pub use conformance::{
+    post_conformance_capsule_import, post_conformance_host_control, post_conformance_kip,
+    post_conformance_put_artifact, post_conformance_schema_closure,
+};
 pub use memory_interface::{
     get_memory_plan, get_memory_receipt, get_memory_source, post_memory, post_memory_source,
 };

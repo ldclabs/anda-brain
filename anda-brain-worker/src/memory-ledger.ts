@@ -60,7 +60,7 @@ const MAX_ITEMS = 128
 
 export interface SourceOrder { stream_ref: string; event_ref: string; ordinal: number; predecessor_receipts?: string[] }
 export interface StageSourceInput {
-  messages: Message[]; observed_at?: string; kind?: 'message' | 'tool_trace' | 'artifact'
+  messages: Message[]; observed_at?: string; kind?: 'message' | 'tool_trace' | 'document' | 'artifact'
   order?: SourceOrder; idempotency_key: string
 }
 export interface StagedSourceRef { source_ref: string; source_digest: string; captured_at: string }
