@@ -405,6 +405,7 @@ fn build_router(
     let mut router = Router::new()
         .route("/favicon.ico", routing::get(favicon))
         .route("/apple-touch-icon.webp", routing::get(apple_touch_icon))
+        .route("/health", routing::get(get_health))
         .route("/info", routing::get(get_information))
         .route("/SKILL.md", routing::get(get_skill))
         .route("/v1/{space_id}/info", routing::get(get_info))

@@ -293,6 +293,12 @@ conformance 适配器的真实模型运行未作为证据记录。
 - 鉴权：无
 - 响应：`image/x-icon` 或 `image/webp`
 
+### GET `/health`
+
+- 说明：轻量服务健康检查
+- 鉴权：无
+- 响应（JSON）：`{"status": "ok", "name": string, "version": string, "sharding": number}`
+
 ### GET `/info`
 
 - 说明：服务信息

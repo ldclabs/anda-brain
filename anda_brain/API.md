@@ -350,6 +350,12 @@ inline; the conformance adapter's real-model run is not recorded as evidence.
 - Auth: None
 - Response: `image/x-icon` or `image/webp`
 
+### GET `/health`
+
+- Description: Lightweight service health check
+- Auth: None
+- Response (JSON): `{"status": "ok", "name": string, "version": string, "sharding": number}`
+
 ### GET `/info`
 
 - Description: Service information

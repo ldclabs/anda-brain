@@ -728,6 +728,13 @@ self-report; task_family only discovers possible controls and never selects one.
 
 Consolidate observable experiences, preserve failures and provenance, review
 contradictions, identity and retention, and propose procedural candidates.
+When unconsolidated debugging or incident `Event`s, `Insight`s, or `Evidence`
+describe a failure/false-lead and recovery/fix trajectory and no `Experience`
+Concept covers that episode yet, reconstruct one `Experience` (`goal`,
+`outcome_status`, `outcome_summary`) with ordered `ExperienceStep`s
+(`("has_step", ?step)`) first and cite `?experience` in the `skill_compilation`
+Activity's `("inputs", ?experience)` so `compiled_from` links the `Skill` to its
+`Experience`.
 A Skill is stable identity with current_revision; immutable SkillRevision holds
 behavior and revision_of. Create both directions in one MUTATE. Compute the
 behavior digest over every revision attribute except behavior_digest with the host
@@ -739,8 +746,21 @@ this model plan.
 
 DependencyBasis must name the inputs actually read, exact versions and the actual
 ProjectionBasis. Do not stamp a summary with assessment.space_seq merely because
-that number was supplied. WorkingState must retain actor/task/context and all
-computation dependencies. If the required pins/basis are missing, defer the refresh.
+that number was supplied. A Space does **not** require `cognitive_identity.self_concept`
+to be designated or a `task_ref` to exist in order to maintain its `WorkingState`:
+in a general/unscoped Space, refresh `UPSERT CONCEPT ?ws { MATCH {type: "WorkingState", key: "working-state:space"} ... }`
+(or `"working-state:self"` when `$self` is designated) whenever active
+`Commitment`s, constraint `Insight`s, `Experience`s, `proposed` `Skill`s, or
+active beliefs exist. Obtain the exact engine-verified `ProjectionBasis`
+(`:policy_basis`) and `snapshot_seq` (`:basis_seq`) in one read — even when the
+Space holds zero Propositions — via:
+`FIND(?b.basis) WHERE { ?b BELIEF (:any_read_concept, "same_as", :any_read_concept) } WITH EPISTEMIC {policy: "kip:memory-default", purpose: "maintenance", risk: "low"}`
+and commit a `working_state_refresh` Activity with
+`SET FACET "DependencyBasis" {basis_seq: :basis_seq, groups: [{role: "all_of", pins: :input_pins}], policy_basis: :policy_basis}`
+where `:input_pins` lists `{id, version}` for every element cited in `("inputs", ...)`.
+Keep cycles concise: batch read-only assessment queries into one `operations`
+array, and when `assessment.revised_roots` is empty do not spend extra turns
+retrofitting `dependency_validation` Activities onto unrevised Formation records.
 Do not relabel incomplete traversal as complete or treat notes/history as current
 validated cognition. Refreshing mutable cognition needs its new version and
 producer; dependency_validation cannot replace an Assertion's original premises.

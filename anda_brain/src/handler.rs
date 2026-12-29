@@ -66,6 +66,15 @@ pub async fn apple_touch_icon() -> Response {
         .unwrap()
 }
 
+pub async fn get_health(State(app): State<AppState>) -> impl IntoResponse {
+    Json(json!({
+        "status": "ok",
+        "name": app.app_name,
+        "version": app.app_version,
+        "sharding": app.sharding,
+    }))
+}
+
 pub async fn get_information(State(app): State<AppState>) -> impl IntoResponse {
     let info = json!({
         "name": app.app_name,
@@ -1270,10 +1279,10 @@ mod tests {
     };
     use super::{
         add_space_token, apple_touch_icon, create_space, execute_kip_readonly, favicon, get_byok,
-        get_conversation, get_conversation_delta, get_formation_status, get_info, get_information,
-        get_memory_status, get_or_init_user, get_skill, list_conversations, list_space_tokens,
-        post_formation, post_maintenance, post_memory_forget, post_memory_pin, post_probe,
-        post_recall, post_recall_structured, post_shadow_eval, restart_formation,
+        get_conversation, get_conversation_delta, get_formation_status, get_health, get_info,
+        get_information, get_memory_status, get_or_init_user, get_skill, list_conversations,
+        list_space_tokens, post_formation, post_maintenance, post_memory_forget, post_memory_pin,
+        post_probe, post_recall, post_recall_structured, post_shadow_eval, restart_formation,
         revoke_space_token, update_byok, update_space, update_space_tier,
     };
     use crate::{
@@ -1485,6 +1494,14 @@ mod tests {
             icon.headers().get(header::CONTENT_TYPE).unwrap(),
             "image/webp"
         );
+
+        let health = get_health(State(app.clone())).await.into_response();
+        assert_eq!(health.status(), StatusCode::OK);
+        let health = response_json(health).await;
+        assert_eq!(health["status"], "ok");
+        assert_eq!(health["name"], "anda_brain");
+        assert_eq!(health["version"], "test-version");
+        assert_eq!(health["sharding"], 9);
 
         let info = get_information(State(app.clone())).await.into_response();
         let info = response_json(info).await;

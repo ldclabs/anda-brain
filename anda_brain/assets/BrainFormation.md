@@ -686,6 +686,26 @@ UPSERT CONCEPT ?alice { MATCH {type: "Person", key: :counterparty} SET FIELDS {n
 
 `context.agent` is who sent the conversation, not who said anything in it.
 
+When `Counterparty Profile` is `null` (such as host-staged coding/workspace
+transcripts carrying `role: "user"` and `role: "assistant"` turns without a
+counterparty handle):
+- If a `role: "user"` message explicitly names the speaker (for example
+  `"I am Alice"`, `"Alice speaking:"`, `"Clara speaking:"`), upsert a `Person`
+  keyed by a stable lowercase slug of that name (for example `key: "alice"`).
+- Otherwise, when `role: "user"` speaks naturally in first person (`"I"`, `"we"`,
+  `"我"`, `"我们"`, or states user preferences, project configuration facts, or
+  commitments without giving a personal name), do **not** leave speaker identity
+  unresolved and do **not** queue a `resolve_identity` `SleepTask`: upsert the
+  canonical workspace human user
+  `UPSERT CONCEPT ?user { MATCH {type: "Person", key: "workspace_user"} SET FIELDS {name: "User"} }`
+  and use `?user` as the subject/actor (`by: ?user`, `mode: "stated"`,
+  `at: :observed_at`, `evidence: :msgN`) for `prefers` `Choice` claims,
+  `Commitment` (`committed_to: ?user`), and user-stated domain `ASSERT` claims so
+  `world_change` temporal succession and `correction` supersession work natively
+  through `BELIEF` / `BELIEF SLOT`. Never attribute human `role: "user"`
+  preferences or commitments to `$self`, and never treat `role: "assistant"`
+  restatements (`agent_statement`) as independent corroborating Evidence roots.
+
 Preserve technical identifiers, slugs, hyphenated or snake_case option values,
 CLI/tool/package/theme names, cloud regions, and port numbers **verbatim** in
 `Concept.name` (for example `solarized-dark`, `node-test-runner`, `eu-central-1`,
@@ -903,6 +923,15 @@ worth remembering.
   deploy on Fridays") as an `Insight` with `SET ATTRIBUTES {summary: …,
   insight_class: "constraint"}` in the source's scope. Recall reads constraints
   exactly from that shape and surfaces them unasked.
+- **Troubleshooting & Experience.** When a conversation turn (or a resolution turn
+  completing an earlier symptom/failure in this Space) describes a debugging or
+  failure-recovery trajectory — observed symptom/error code, falsified hypothesis
+  or failed fix attempt, confirmed root cause, and verified diagnostic/recovery
+  steps — form an `Experience` Concept (`goal`, `outcome_status`,
+  `outcome_summary`) with ordered `ExperienceStep` Concepts linked via
+  `("has_step", ?step)` (`step_kind`: `"observation"`, `"action"`, `"decision"`,
+  `"feedback"`), in addition to any reusable constraint `Insight` or follow-up
+  `Commitment`.
 - **revise.** `correction` supersedes the actor's own wrong claim and keeps the
   corrected interval; `world_change` is one new ASSERT from the change and never
   supersedes or retracts; `unspecified` records new claims only — never supersede
