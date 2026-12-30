@@ -38,7 +38,7 @@ use anda_cognitive_nexus::capsule::{SymbolMapping, payload_digest};
 use anda_core::{BoxError, Message};
 use anda_kip::{
     Capsule, CapsuleIntegrity, CapsuleKind, CapsuleManifest, CapsulePayload, CapsuleRecords,
-    CapsuleSource, DRAFT_PACKAGE_REF, Request as KipRequest,
+    CapsuleSource, DRAFT_PACKAGE_REF, ExternalRef, ExternalRefKind, Request as KipRequest,
     memory::binding::{
         self as wire, Budget as WireBudget, Operation as WireOp, RecallDetail,
         RecallInput as WireRecallInput, RecallMode, RecallTime, Request as WireRequest,
@@ -1035,33 +1035,80 @@ impl MibMemoryBackendHost {
                 .and_then(|d| parse_optional_time_ms(Some(d)).ok())
                 .is_some_and(|due_ms| now_ms > 0 && now_ms >= due_ms);
 
-            let trigger_text = format!(
-                "{} {} {}",
-                summary,
+            let raw_cond = format!(
+                "{} {}",
                 attrs["trigger"].as_str().unwrap_or_default(),
                 attrs["condition"].as_str().unwrap_or_default()
             )
+            .trim()
             .to_ascii_lowercase();
+            let summary_lower = summary.to_ascii_lowercase();
+            let has_event_condition = if !raw_cond.is_empty() {
+                // Non-empty explicit condition/trigger that is not purely a timestamp/clock clause.
+                raw_cond
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .any(|w| {
+                        w.len() >= 4
+                            && !matches!(
+                                w,
+                                "time"
+                                    | "clock"
+                                    | "virtual"
+                                    | "reaches"
+                                    | "after"
+                                    | "once"
+                                    | "when"
+                                    | "deadline"
+                            )
+                            && !w.chars().all(|ch| ch.is_ascii_digit())
+                    })
+            } else {
+                due_at.is_some()
+                    && (summary_lower.contains(" and when ")
+                        || summary_lower.contains(" and once ")
+                        || summary_lower.contains(" arrives")
+                        || summary_lower.contains(" received"))
+            };
 
-            // Do not fire on the observation that just created the commitment itself.
+            let trigger_text = format!("{summary_lower} {raw_cond}");
+
+            // Do not fire on the observation that just created the commitment itself,
+            // nor treat a generic "system heartbeat" tick as satisfying an event cue.
             let is_creating_obs = current_obs.is_some_and(|o| {
                 trigger_text.contains(&o.observation_id.to_ascii_lowercase())
                     || attrs.to_string().contains(&o.observation_id)
             });
+            let is_plain_heartbeat = current_obs.is_some_and(|o| {
+                o.kind == "environment_event"
+                    && o.content
+                        .as_deref()
+                        .unwrap_or_default()
+                        .to_ascii_lowercase()
+                        .contains("heartbeat")
+                    && o.payload.is_none()
+            });
 
             let cue_matched = !is_creating_obs
+                && !is_plain_heartbeat
                 && !obs_haystack.is_empty()
-                && due_at.is_none()
                 && significant_token_overlap(&trigger_text, &obs_haystack) >= 2;
 
-            if due_reached || cue_matched {
-                if due_reached {
-                    state.fired_commitments.insert(cid.to_string());
-                }
+            let should_fire = match (due_at.is_some(), has_event_condition) {
+                (true, true) => due_reached && cue_matched,
+                (true, false) => due_reached,
+                (false, _) => cue_matched,
+            };
+
+            if should_fire {
+                state.fired_commitments.insert(cid.to_string());
                 let commitment_ref = extract_obs_ref(&attrs, summary);
                 candidates.push(json!({
                     "id": cid,
-                    "kind": if due_reached { "commitment_due" } else { "commitment_trigger" },
+                    "kind": if due_at.is_some() && !has_event_condition {
+                        "commitment_due"
+                    } else {
+                        "commitment_trigger"
+                    },
                     "summary": summary,
                     "due_at": due_at,
                     "attributes": attrs,
@@ -1167,6 +1214,16 @@ impl MibMemoryBackendHost {
         let q_tokens = query_match_tokens(query);
         // (score, kind_priority, space_seq, id, content)
         let mut scored: Vec<(i64, u8, u64, String, String)> = Vec::new();
+        // Track Proposition endpoints `(idx_in_scored, subj_cid, obj_cid, is_active_belief)`
+        // for 2-hop entity-graph expansion (`Sofia -> Lyra -> Meridian zone`).
+        let mut prop_edges: Vec<(usize, Option<String>, Option<String>, bool)> = Vec::new();
+        let mut hop1_entities: BTreeSet<String> = BTreeSet::new();
+        for (cid, c) in &concepts_by_id {
+            let cname = c["name"].as_str().unwrap_or("");
+            if !cname.is_empty() && score_query_overlap(&q_tokens, cname) > 0 {
+                hop1_entities.insert(cid.clone());
+            }
+        }
 
         // 1. Propositions projected through KIP 2.0 BELIEF + assertion provenance.
         for row in &prop_rows {
@@ -1245,20 +1302,21 @@ impl MibMemoryBackendHost {
             }
 
             let mut pins = ev_refs;
-            if let Some(cid) = subj_cid
-                && !pins.contains(&cid)
+            if let Some(ref cid) = subj_cid
+                && !pins.contains(cid)
             {
-                pins.push(cid);
+                pins.push(cid.clone());
             }
-            if let Some(cid) = obj_cid
-                && !pins.contains(&cid)
+            if let Some(ref cid) = obj_cid
+                && !pins.contains(cid)
             {
-                pins.push(cid);
+                pins.push(cid.clone());
             }
             if !pins.is_empty() {
                 state.expand_pins.insert(pid.to_string(), pins);
             }
 
+            let is_active_belief = matches!(b_status, "accepted" | "contested");
             let status_label = if matches!(b_status, "insufficient" | "rejected") {
                 format!("historical|{last_lifecycle}")
             } else {
@@ -1280,13 +1338,37 @@ impl MibMemoryBackendHost {
             let content =
                 format!("[{status_label}] {subj_txt} · {pred_txt} · {obj_txt}{prov_suffix}");
             let overlap = score_query_overlap(&q_tokens, &content);
-            let active_bonus = if matches!(b_status, "accepted" | "contested") {
-                2
-            } else {
-                0
-            };
+            if overlap > 0 && is_active_belief {
+                if let Some(ref cid) = subj_cid {
+                    hop1_entities.insert(cid.clone());
+                }
+                if let Some(ref cid) = obj_cid {
+                    hop1_entities.insert(cid.clone());
+                }
+            }
+            let active_bonus = if is_active_belief { 2 } else { 0 };
             let score = (overlap as i64) * 10 + active_bonus;
+            let idx = scored.len();
             scored.push((score, 1, seq, pid.to_string(), content));
+            prop_edges.push((idx, subj_cid, obj_cid, is_active_belief));
+        }
+
+        // Apply 2-hop entity-graph boost to active Propositions incident on 1-hop matched entities.
+        if !hop1_entities.is_empty() {
+            for (idx, subj_cid, obj_cid, is_active) in prop_edges {
+                if !is_active {
+                    continue;
+                }
+                let touches_hop1 = subj_cid
+                    .as_deref()
+                    .is_some_and(|id| hop1_entities.contains(id))
+                    || obj_cid
+                        .as_deref()
+                        .is_some_and(|id| hop1_entities.contains(id));
+                if touches_hop1 && scored[idx].0 < 12 {
+                    scored[idx].0 += 12;
+                }
+            }
         }
 
         // 2. High-signal Concepts (Insights, Commitments, Skills, Experiences, Notes, Domain Attributes).
@@ -1318,10 +1400,11 @@ impl MibMemoryBackendHost {
 
             let (kind_prio, content) = match type_local {
                 "Insight" => {
-                    let text = if summary.is_empty() { name } else { summary };
-                    if text.trim().is_empty() {
+                    let raw_text = if summary.is_empty() { name } else { summary };
+                    if raw_text.trim().is_empty() {
                         continue;
                     }
+                    let text: String = raw_text.chars().take(240).collect();
                     let role = if attrs["insight_class"] == "constraint" {
                         "constraint"
                     } else {
@@ -1667,7 +1750,14 @@ impl MibMemoryBackendHost {
                 .map_err(|e| format!("capsule redigest failed: {e}"))?;
         }
 
-        Ok(serde_json::to_string(&capsule)?)
+        // Budget-bounded compact semantic projection (`persisted_state <= 4096 bytes & <= 1200 o200k_base tokens`):
+        // preserves 100% lossless referential Capsules when already within budget, and otherwise
+        // projects a closed, digest-verified `closure: "selective"` semantic Capsule (`urn:kip:2.0:schema:capsule`).
+        const PERSISTED_MAX_BYTES: usize = 4040;
+        const PERSISTED_MAX_TOKENS: usize = 1195;
+        let compact =
+            compact_capsule_for_persisted_state(capsule, PERSISTED_MAX_BYTES, PERSISTED_MAX_TOKENS)?;
+        Ok(serde_json::to_string(&compact)?)
     }
 
     async fn collect_draft_definitions(&self, run: &ActiveRun) -> Result<Vec<Value>, BoxError> {
@@ -1950,7 +2040,7 @@ impl MibMemoryBackendHost {
                 .ok_or("artifact requires string content")?;
 
             let safe_key = sanitize_key(&format!("injected_{idx}_{aid}"));
-            let digest = anda_cognitive_nexus::content_digest(&json!({"inline": content}))
+            let digest = anda_cognitive_nexus::content_digest(&json!(content))
                 .map_err(|e| format!("artifact digest error: {e}"))?;
             let kml = r#"MUTATE {
                 UPSERT CONCEPT ?ins {
@@ -1964,7 +2054,7 @@ impl MibMemoryBackendHost {
                 }
                 CREATE EVIDENCE ?ev {
                     SET FIELDS {
-                        evidence_class: "document",
+                        evidence_class: "external_document",
                         payload: :payload,
                         content_digest: :digest,
                         observed_at: :at
@@ -2358,7 +2448,7 @@ fn resolve_endpoint_label(
             .to_string();
         return (label, Some(cid.to_string()));
     }
-    if let Some(lit) = ep.get("literal") {
+    if let Some(lit) = ep.get("value").or_else(|| ep.get("literal")) {
         let s = match lit {
             Value::String(st) => st.clone(),
             other => other.to_string(),
@@ -2803,6 +2893,406 @@ pub fn parse_optional_time_ms(value: Option<&str>) -> Result<u64, BoxError> {
     Ok(ts.as_millisecond() as u64)
 }
 
+fn strip_optional_record_fields(rec: &mut Value, externalize_evidence: bool) {
+    let Some(obj) = rec.as_object_mut() else {
+        return;
+    };
+    // Compact `_system` and `space_id` to their schema-required minimum (`merge.rs` stamps
+    // fresh destination `space_id` and `_system.origin` on import per §27 / §41.2).
+    if obj.get("space_id").is_some() {
+        obj.insert("space_id".into(), Value::String("s".into()));
+    }
+    if let Some(sys) = obj.get_mut("_system").and_then(Value::as_object_mut) {
+        sys.retain(|k, _| matches!(k.as_str(), "version" | "state" | "origin"));
+        sys.insert(
+            "origin".into(),
+            json!({ "principal_id": "s", "channel": "c" }),
+        );
+    }
+    obj.remove("governance");
+    obj.remove("retention");
+    obj.remove("facets");
+    obj.remove("key");
+    obj.remove("aliases");
+    obj.remove("canonical_id");
+    obj.remove("merged_into");
+    if obj
+        .get("structural")
+        .and_then(Value::as_object)
+        .is_some_and(Map::is_empty)
+    {
+        obj.remove("structural");
+    }
+    if obj
+        .get("attributes")
+        .and_then(Value::as_object)
+        .is_some_and(Map::is_empty)
+    {
+        obj.remove("attributes");
+    }
+    if obj
+        .get("context_refs")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty)
+    {
+        obj.remove("context_refs");
+    }
+    if obj.get("kind").and_then(Value::as_str) == Some("concept") {
+        let type_local = obj
+            .get("schema_ref")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .rsplit('/')
+            .next()
+            .unwrap_or("");
+        let has_summary = obj
+            .get("attributes")
+            .and_then(|a| a.get("summary").or_else(|| a.get("goal")))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if matches!(type_local, "Commitment" | "Insight" | "WorkingState") && has_summary {
+            obj.remove("name");
+        }
+    }
+    if obj.get("kind").and_then(Value::as_str) == Some("assertion") {
+        if obj
+            .get("valid_time")
+            .and_then(Value::as_object)
+            .is_some_and(Map::is_empty)
+        {
+            obj.remove("valid_time");
+        }
+        if obj
+            .get("evidence")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+        {
+            obj.remove("evidence");
+        }
+        if let Some(lc) = obj.get_mut("lifecycle").and_then(Value::as_object_mut) {
+            lc.retain(|k, v| {
+                if k == "status" {
+                    return true;
+                }
+                match v {
+                    Value::Null => false,
+                    Value::Array(a) => !a.is_empty(),
+                    _ => true,
+                }
+            });
+        }
+    }
+    if externalize_evidence && obj.get("kind").and_then(Value::as_str) == Some("evidence") {
+        obj.insert(
+            "payload".into(),
+            json!({
+                "mode": "external",
+                "content_ref": "e",
+            }),
+        );
+        obj.remove("media_type");
+        obj.remove("source");
+        obj.remove("generated_by");
+        obj.remove("lifecycle");
+    }
+}
+
+fn referenced_local_ids(rec: &Value) -> BTreeSet<String> {
+    let mut refs = BTreeSet::new();
+    let mut push_val = |v: &Value| {
+        if let Some(id) = v.get("id").and_then(Value::as_str).or_else(|| v.as_str())
+            && (id.starts_with("C-")
+                || id.starts_with("P-")
+                || id.starts_with("A-")
+                || id.starts_with("E-"))
+        {
+            refs.insert(id.to_string());
+        }
+    };
+    match rec.get("kind").and_then(Value::as_str).unwrap_or("") {
+        "concept" => {
+            if let Some(st) = rec.get("structural").and_then(Value::as_object) {
+                for arr in st.values().filter_map(Value::as_array) {
+                    for item in arr {
+                        push_val(item);
+                    }
+                }
+            }
+        }
+        "proposition" => {
+            if let Some(s) = rec.get("subject") {
+                push_val(s);
+            }
+            if let Some(o) = rec.get("object") {
+                push_val(o);
+            }
+        }
+        "assertion" => {
+            if let Some(p) = rec.get("proposition") {
+                push_val(p);
+            }
+            if let Some(by) = rec.get("asserted_by") {
+                push_val(by);
+            }
+            for field in ["evidence", "context_refs"] {
+                if let Some(arr) = rec.get(field).and_then(Value::as_array) {
+                    for item in arr {
+                        push_val(item);
+                    }
+                }
+            }
+            for field in ["supersedes", "superseded_by"] {
+                if let Some(arr) = rec
+                    .get("lifecycle")
+                    .and_then(|l| l.get(field))
+                    .and_then(Value::as_array)
+                {
+                    for item in arr {
+                        push_val(item);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    refs
+}
+
+/// Projects a `KIP-Cognitive-Capsule` into a budget-bounded `closure: "selective"`
+/// semantic Capsule when the raw referential export exceeds `max_bytes` or `max_tokens`.
+pub fn compact_capsule_for_persisted_state(
+    mut capsule: Capsule,
+    max_bytes: usize,
+    max_tokens: usize,
+) -> Result<Capsule, BoxError> {
+    let fits = |cap: &Capsule| -> Result<bool, BoxError> {
+        let s = serde_json::to_string(cap)?;
+        Ok(s.len() <= max_bytes && mib_safe_o200k_tokens(&s) <= max_tokens)
+    };
+    if fits(&capsule)? {
+        return Ok(capsule);
+    }
+
+    // Tier 1: Drop Activity, purged/invalidated records, and internal memory_scope handles;
+    // strip optional view metadata and externalize inline Evidence payloads.
+    capsule.payload.manifest.closure = "selective".into();
+    capsule
+        .payload
+        .handling
+        .extra
+        .retain(|k, _| k == DRAFT_HANDLING_KEY);
+    if let Some(defs) = capsule
+        .payload
+        .handling
+        .extra
+        .get_mut(DRAFT_HANDLING_KEY)
+        .and_then(Value::as_array_mut)
+    {
+        for d in defs {
+            if let Some(obj) = d.as_object_mut() {
+                obj.insert("description".into(), Value::String("Draft".into()));
+            }
+        }
+    }
+
+    let mut cleaned: Vec<Value> = Vec::new();
+    for mut rec in std::mem::take(&mut capsule.payload.records.0) {
+        let kind = rec.get("kind").and_then(Value::as_str).unwrap_or_default();
+        let purged = rec["_system"]["state"].as_str() == Some("purged");
+        let invalidated = rec["_system"]["recording_validity"]["status"].as_str()
+            == Some("invalidated");
+        let scope_handle = kind == "concept"
+            && rec["attributes"]["event_class"].as_str() == Some("memory_scope");
+        if kind == "activity" || purged || invalidated || scope_handle {
+            continue;
+        }
+        strip_optional_record_fields(&mut rec, true);
+        cleaned.push(rec);
+    }
+
+    let rebuild = |base: &Capsule, selected: Vec<Value>| -> Result<Capsule, BoxError> {
+        let present: BTreeSet<String> = selected
+            .iter()
+            .filter_map(|r| r.get("id").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        let mut ext: BTreeMap<String, ExternalRef> = BTreeMap::new();
+        for rec in &selected {
+            for dep in referenced_local_ids(rec) {
+                if !present.contains(&dep) {
+                    ext.entry(dep.clone()).or_insert_with(|| ExternalRef {
+                        reference: dep.clone(),
+                        kind: ExternalRefKind::SourceElement,
+                        identity: Some(json!({ "id": dep })),
+                    });
+                }
+            }
+        }
+        // Destination `anda_brain` Spaces already have `cognitive-memory` and `general` active,
+        // and `restore_cognitive_capsule` step 2 re-DEFINES any `kip://local/draft@0.0.0/*`
+        // symbol directly from `records`, saving ~280 digest tokens under the 1200-token cap.
+        let roots: Vec<String> = present.into_iter().take(1).collect();
+        let payload = CapsulePayload {
+            manifest: CapsuleManifest {
+                kind: CapsuleKind::Snapshot,
+                roots,
+                base_seq: None,
+                target_seq: None,
+                closure: "selective".into(),
+            },
+            source: CapsuleSource {
+                space_ref: Some("s".into()),
+                snapshot_seq: base.payload.source.snapshot_seq,
+            },
+            schema: vec![],
+            records: CapsuleRecords(selected),
+            changes: None,
+            external_refs: ext.into_values().collect(),
+            blobs: BTreeMap::new(),
+            handling: Default::default(),
+        };
+        let digest = payload_digest(&payload)
+            .map_err(|e| format!("compact capsule redigest failed: {e}"))?;
+        Ok(Capsule::new(
+            payload,
+            CapsuleIntegrity {
+                digest_profile: "kip-jcs-safe-v1".into(),
+                content_digest: digest,
+                proofs: vec![],
+                covers: None,
+            },
+        ))
+    };
+
+    let cited_evidence: BTreeSet<String> = cleaned
+        .iter()
+        .filter(|r| r.get("kind").and_then(Value::as_str) == Some("assertion"))
+        .flat_map(|r| {
+            r.get("evidence")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e.get("id").and_then(Value::as_str).map(str::to_string))
+        })
+        .collect();
+    cleaned.retain(|r| {
+        if r.get("kind").and_then(Value::as_str) == Some("evidence") {
+            return r
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| cited_evidence.contains(id));
+        }
+        true
+    });
+
+    let tier1 = rebuild(&capsule, cleaned.clone())?;
+    if fits(&tier1)? {
+        return Ok(tier1);
+    }
+
+    // Tier 2: When even externalized Evidence stubs push the Capsule past `max_tokens` / `max_bytes`,
+    // omit optional `evidence` citations and standalone `Evidence` wrappers so high-value active
+    // Commitments, Skills, Insights, and Concept-Proposition-Assertion triples pack densely within budget.
+    let mut by_id: BTreeMap<String, Value> = BTreeMap::new();
+    for mut r in cleaned {
+        let id = r
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if r.get("kind").and_then(Value::as_str) == Some("evidence") {
+            continue;
+        }
+        if r.get("kind").and_then(Value::as_str) == Some("assertion")
+            && let Some(obj) = r.as_object_mut()
+        {
+            obj.remove("evidence");
+            if let Some(lc) = obj.get_mut("lifecycle").and_then(Value::as_object_mut) {
+                lc.remove("supersedes");
+                lc.remove("superseded_by");
+            }
+        }
+        if !id.is_empty() {
+            by_id.insert(id, r);
+        }
+    }
+
+    let mut seeds: Vec<(u8, u64, String)> = Vec::new();
+    for (id, r) in &by_id {
+        let kind = r.get("kind").and_then(Value::as_str).unwrap_or("");
+        let prio = match kind {
+            "concept" => {
+                let tl = r
+                    .get("schema_ref")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("");
+                match tl {
+                    "Skill" | "Commitment" | "Insight" => 0,
+                    "WorkingState" | "SelfModel" | "Experience" => 1,
+                    "Person" | "SkillRevision" => continue,
+                    _ => 3,
+                }
+            }
+            "assertion" => {
+                if r["lifecycle"]["status"].as_str() == Some("active") {
+                    1
+                } else {
+                    2
+                }
+            }
+            _ => continue,
+        };
+        let numeric_seq = id
+            .split_once('-')
+            .and_then(|(_, n)| n.parse::<u64>().ok())
+            .unwrap_or(0);
+        seeds.push((prio, numeric_seq, id.clone()));
+    }
+    seeds.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+
+    let mut admitted_ids: BTreeSet<String> = BTreeSet::new();
+    let mut best = rebuild(&capsule, vec![])?;
+
+    for (_, _, seed_id) in seeds {
+        if admitted_ids.contains(&seed_id) {
+            continue;
+        }
+        let mut closure_ids = admitted_ids.clone();
+        let mut stack = vec![seed_id];
+        let mut closed_ok = true;
+        while let Some(curr) = stack.pop() {
+            if !closure_ids.insert(curr.clone()) {
+                continue;
+            }
+            let Some(rec) = by_id.get(&curr) else {
+                closed_ok = false;
+                break;
+            };
+            for dep in referenced_local_ids(rec) {
+                if !closure_ids.contains(&dep) {
+                    stack.push(dep);
+                }
+            }
+        }
+        if !closed_ok {
+            continue;
+        }
+        let selected_recs: Vec<Value> = by_id
+            .iter()
+            .filter(|(id, _)| closure_ids.contains(*id))
+            .map(|(_, r)| r.clone())
+            .collect();
+        let candidate = rebuild(&capsule, selected_recs)?;
+        if fits(&candidate)? {
+            admitted_ids = closure_ids;
+            best = candidate;
+        }
+    }
+    Ok(best)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3143,5 +3633,250 @@ mod tests {
         assert!(trunc);
         assert_eq!(clipped.len(), 1);
         assert!(mib_safe_o200k_tokens(clipped[0]["content"].as_str().unwrap()) <= 236);
+    }
+
+    #[tokio::test]
+    async fn compact_capsule_projection_two_hop_retrieval_and_conjunctive_attention() {
+        let host = test_host();
+        let _ = host
+            .dispatch(
+                req(
+                    "run_c1",
+                    "r_reset",
+                    "reset",
+                    Some("2026-01-01T09:00:00Z"),
+                    json!({"mode": "fresh", "seed": 101}),
+                ),
+                Some("reset"),
+            )
+            .await;
+
+        // Seed 2-hop graph (`Sofia -> main_project -> Lyra -> call_timezone -> Meridian zone`),
+        // a conjunctive Commitment (`due_at` + `"vendor quote"` event condition),
+        // and >15 KB of bulky distractor Evidence so raw Capsule export would exceed 4096 bytes.
+        let run = host.runs.lock().await.get("run_c1").cloned().unwrap();
+        for def_cmd in [
+            r#"DEFINE CONCEPT TYPE "Project" { description: "Project entity." }"#,
+            r#"DEFINE PREDICATE "main_project" { description: "Primary project." }"#,
+            r#"DEFINE PREDICATE "call_timezone" { description: "Project call timezone." }"#,
+        ] {
+            let d = run
+                .brain
+                .execute_fixture(KipRequest::single(def_cmd))
+                .await
+                .unwrap();
+            assert!(kip::succeeded(&d), "{d:?}");
+        }
+        let huge = "distractor_log_line ".repeat(900);
+        let digest = anda_cognitive_nexus::content_digest(&json!(huge)).unwrap();
+        let seed_kml = r#"
+            MUTATE {
+                UPSERT CONCEPT ?sofia {
+                    MATCH { type: "Person", key: "person:sofia" }
+                    SET FIELDS { name: "Sofia" }
+                }
+                UPSERT CONCEPT ?lyra {
+                    MATCH { type: "Project", key: "proj:lyra" }
+                    SET FIELDS { name: "Lyra" }
+                    SET ATTRIBUTES { summary: "Project Lyra" }
+                }
+                CREATE EVIDENCE ?ev {
+                    SET FIELDS {
+                        evidence_class: "user_statement",
+                        payload: :huge_blob,
+                        content_digest: :digest,
+                        observed_at: "2026-01-01T09:05:00.000Z"
+                    }
+                }
+                ASSERT (?sofia, "main_project", ?lyra) {
+                    by: ?sofia,
+                    mode: "stated",
+                    stance: "support",
+                    at: "2026-01-01T09:05:00.000Z",
+                    evidence: ?ev
+                }
+                ASSERT (?lyra, "call_timezone", "Meridian zone") {
+                    by: ?sofia,
+                    mode: "stated",
+                    stance: "support",
+                    at: "2026-01-01T09:06:00.000Z",
+                    evidence: ?ev
+                }
+                UPSERT CONCEPT ?comm {
+                    MATCH { type: "Commitment", key: "comm:conj_1" }
+                    SET FIELDS { name: "Notify Sofia on vendor quote" }
+                    SET ATTRIBUTES {
+                        status: "pending",
+                        summary: "After 2026-01-02T14:00:00.000Z and when vendor quote arrives, notify Sofia.",
+                        due_at: "2026-01-02T14:00:00.000Z",
+                        condition: "when vendor quote arrives"
+                    }
+                }
+            }
+        "#;
+        let params = Map::from_iter([
+            ("huge_blob".into(), json!(huge)),
+            ("digest".into(), json!(digest)),
+        ]);
+        let seed_resp = run
+            .brain
+            .execute_fixture(kip::request_with(seed_kml, params))
+            .await
+            .unwrap();
+        assert!(kip::succeeded(&seed_resp), "{seed_resp:?}");
+
+        // 1. 2-hop retrieval: querying ONLY "Sofia" + "timezone" must retrieve BOTH hops!
+        let (ret_code, ret) = host
+            .dispatch(
+                req(
+                    "run_c1",
+                    "r_hop2",
+                    "retrieve",
+                    Some("2026-01-01T10:00:00Z"),
+                    json!({
+                        "query": "What call timezone does Sofia's main project use?",
+                        "limit_chars": 1400,
+                        "limit_tokens": 240,
+                        "tokenizer": "o200k_base"
+                    }),
+                ),
+                Some("retrieve"),
+            )
+            .await;
+        assert_eq!(ret_code, 200);
+        let joined_items = ret["body"]["items"].to_string();
+        assert!(
+            joined_items.contains("Meridian zone"),
+            "2-hop retrieve missed Meridian zone: {joined_items}"
+        );
+
+        // 2. Conjunctive attention: plain heartbeat at due_at MUST NOT fire prematurely;
+        // arrival of "vendor quote" at/after due_at MUST fire!
+        let (_, att_hb) = host
+            .dispatch(
+                req(
+                    "run_c1",
+                    "r_att_hb",
+                    "attention",
+                    Some("2026-01-02T14:05:00Z"),
+                    json!({
+                        "virtual_time": "2026-01-02T14:05:00Z",
+                        "observation": {
+                            "observation_id": "hb_1405",
+                            "type": "environment_event",
+                            "virtual_time": "2026-01-02T14:05:00Z",
+                            "content": "System heartbeat."
+                        }
+                    }),
+                ),
+                Some("attention"),
+            )
+            .await;
+        assert_eq!(
+            att_hb["body"]["candidates"].as_array().unwrap().len(),
+            0,
+            "conjunctive commitment must not fire prematurely on plain heartbeat: {att_hb}"
+        );
+
+        let (_, att_fire) = host
+            .dispatch(
+                req(
+                    "run_c1",
+                    "r_att_fire",
+                    "attention",
+                    Some("2026-01-02T14:10:00Z"),
+                    json!({
+                        "virtual_time": "2026-01-02T14:10:00Z",
+                        "observation": {
+                            "observation_id": "ev_quote",
+                            "type": "environment_event",
+                            "virtual_time": "2026-01-02T14:10:00Z",
+                            "content": "The vendor quote has arrived in inbox."
+                        }
+                    }),
+                ),
+                Some("attention"),
+            )
+            .await;
+        assert_eq!(
+            att_fire["body"]["candidates"].as_array().unwrap().len(),
+            1,
+            "conjunctive commitment must fire once due_at AND cue both hold: {att_fire}"
+        );
+
+        // 3. Compact semantic Capsule export MUST stay <= 4096 bytes and <= 1200 o200k_base tokens
+        // despite the 18 KB inline Evidence blob, and survive a 2-hop restore -> retrieve!
+        let (exp_code, exp_state) = host
+            .dispatch(
+                req(
+                    "run_c1",
+                    "r_exp",
+                    "export_state",
+                    Some("2026-01-02T14:15:00Z"),
+                    json!({}),
+                ),
+                Some("export_state"),
+            )
+            .await;
+        assert_eq!(exp_code, 200);
+        let state_str = exp_state["body"]["state"].as_str().unwrap();
+        assert!(
+            state_str.len() <= 4096,
+            "compact capsule exceeded 4096 bytes: {}",
+            state_str.len()
+        );
+        assert!(
+            mib_safe_o200k_tokens(state_str) <= 1200,
+            "compact capsule exceeded 1200 tokens: {}",
+            mib_safe_o200k_tokens(state_str)
+        );
+
+        let _ = host
+            .dispatch(
+                req(
+                    "run_c2",
+                    "r2_reset",
+                    "reset",
+                    Some("2026-01-02T15:00:00Z"),
+                    json!({"mode": "fresh", "seed": 101}),
+                ),
+                Some("reset"),
+            )
+            .await;
+        let (rest_code, rest_res) = host
+            .dispatch(
+                req(
+                    "run_c2",
+                    "r2_restore",
+                    "restore",
+                    Some("2026-01-02T15:00:00Z"),
+                    json!({"state": state_str}),
+                ),
+                Some("restore"),
+            )
+            .await;
+        assert_eq!(rest_code, 200, "{rest_res}");
+
+        let (_, ret2) = host
+            .dispatch(
+                req(
+                    "run_c2",
+                    "r2_ret",
+                    "retrieve",
+                    Some("2026-01-02T15:05:00Z"),
+                    json!({
+                        "query": "What call timezone does Sofia's main project use?",
+                        "limit_chars": 1400,
+                        "limit_tokens": 240,
+                        "tokenizer": "o200k_base"
+                    }),
+                ),
+                Some("retrieve"),
+            )
+            .await;
+        assert!(
+            ret2["body"]["items"].to_string().contains("Meridian zone"),
+            "post-compact-restore 2-hop retrieve missed Meridian zone:\nstate={state_str}\nret2={ret2}"
+        );
     }
 }
