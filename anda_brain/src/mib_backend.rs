@@ -38,7 +38,7 @@ use anda_cognitive_nexus::capsule::{SymbolMapping, payload_digest};
 use anda_core::{BoxError, Message};
 use anda_kip::{
     Capsule, CapsuleIntegrity, CapsuleKind, CapsuleManifest, CapsulePayload, CapsuleRecords,
-    CapsuleSource, DRAFT_PACKAGE_REF, ExternalRef, ExternalRefKind, Request as KipRequest,
+    CapsuleSource, DRAFT_PACKAGE_REF, Request as KipRequest,
     memory::binding::{
         self as wire, Budget as WireBudget, Operation as WireOp, RecallDetail,
         RecallInput as WireRecallInput, RecallMode, RecallTime, Request as WireRequest,
@@ -1813,8 +1813,10 @@ impl MibMemoryBackendHost {
         if trimmed.is_empty() || trimmed == "{}" {
             return Ok(());
         }
-        let capsule: Capsule = serde_json::from_str(trimmed)
+        let capsule = anda_cognitive_nexus::capsule::parse(trimmed)
             .map_err(|e| format!("invalid KIP-Cognitive-Capsule JSON: {e}"))?;
+        anda_cognitive_nexus::capsule::verify(&capsule)
+            .map_err(|e| format!("invalid KIP-Cognitive-Capsule digest: {e}"))?;
         if capsule.payload.records.0.is_empty() {
             return Ok(());
         }
@@ -2997,65 +2999,189 @@ fn strip_optional_record_fields(rec: &mut Value, externalize_evidence: bool) {
     }
 }
 
-fn referenced_local_ids(rec: &Value) -> BTreeSet<String> {
+fn is_local_element_id(s: &str) -> bool {
+    matches!(s.as_bytes().first(), Some(b'C' | b'P' | b'A' | b'E' | b'X'))
+        && s.get(1..2) == Some("-")
+        && s.get(2..)
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn local_ref_id(v: &Value) -> Option<&str> {
+    v.get("id")
+        .and_then(Value::as_str)
+        .or_else(|| v.as_str())
+        .filter(|s| is_local_element_id(s))
+}
+
+/// Non-droppable structural dependencies of a record: if any target here is absent
+/// from the Capsule, the record itself cannot be imported into `anda_cognitive_nexus`.
+fn required_local_deps(rec: &Value) -> BTreeSet<String> {
     let mut refs = BTreeSet::new();
-    let mut push_val = |v: &Value| {
-        if let Some(id) = v.get("id").and_then(Value::as_str).or_else(|| v.as_str())
-            && (id.starts_with("C-")
-                || id.starts_with("P-")
-                || id.starts_with("A-")
-                || id.starts_with("E-"))
-        {
-            refs.insert(id.to_string());
-        }
-    };
     match rec.get("kind").and_then(Value::as_str).unwrap_or("") {
-        "concept" => {
-            if let Some(st) = rec.get("structural").and_then(Value::as_object) {
-                for arr in st.values().filter_map(Value::as_array) {
-                    for item in arr {
-                        push_val(item);
-                    }
-                }
-            }
-        }
         "proposition" => {
-            if let Some(s) = rec.get("subject") {
-                push_val(s);
-            }
-            if let Some(o) = rec.get("object") {
-                push_val(o);
+            for field in ["subject", "object"] {
+                if let Some(id) = rec.get(field).and_then(local_ref_id) {
+                    refs.insert(id.to_string());
+                }
             }
         }
         "assertion" => {
-            if let Some(p) = rec.get("proposition") {
-                push_val(p);
-            }
-            if let Some(by) = rec.get("asserted_by") {
-                push_val(by);
-            }
-            for field in ["evidence", "context_refs"] {
-                if let Some(arr) = rec.get(field).and_then(Value::as_array) {
-                    for item in arr {
-                        push_val(item);
-                    }
-                }
-            }
-            for field in ["supersedes", "superseded_by"] {
-                if let Some(arr) = rec
-                    .get("lifecycle")
-                    .and_then(|l| l.get(field))
-                    .and_then(Value::as_array)
-                {
-                    for item in arr {
-                        push_val(item);
-                    }
+            for field in ["proposition", "asserted_by"] {
+                if let Some(id) = rec.get(field).and_then(local_ref_id) {
+                    refs.insert(id.to_string());
                 }
             }
         }
         _ => {}
     }
     refs
+}
+
+/// Optional companion targets worth pulling into a Tier-2 seed closure when available
+/// in `by_id` (such as a `Skill`'s `current_revision` `SkillRevision` or a Concept's
+/// `merged_into` target), without failing closure if the target was already pruned.
+fn preferred_companion_deps(rec: &Value, by_id: &BTreeMap<String, Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    if rec.get("kind").and_then(Value::as_str) == Some("concept") {
+        if let Some(id) = rec.get("merged_into").and_then(local_ref_id)
+            && by_id.contains_key(id)
+        {
+            out.push(id.to_string());
+        }
+        if let Some(st) = rec.get("structural").and_then(Value::as_object) {
+            for (field, arr) in st {
+                if field.ends_with("/current_revision")
+                    && let Some(items) = arr.as_array()
+                {
+                    for item in items {
+                        if let Some(id) = local_ref_id(item)
+                            && by_id.contains_key(id)
+                        {
+                            out.push(id.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Closes a selected record set by iteratively dropping any record missing a required
+/// endpoint/proposition/assertor and pruning all optional edges (`structural`,
+/// `context_refs`, `evidence`, `lifecycle.{supersedes,superseded_by,corrects,corrected_by}`,
+/// `source`, `generated_by`, `merged_into`) to surviving element IDs.
+fn prune_records_to_closed_set(mut selected: Vec<Value>) -> Vec<Value> {
+    loop {
+        let present: BTreeSet<String> = selected
+            .iter()
+            .filter_map(|r| r.get("id").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        let before = selected.len();
+        selected.retain(|r| {
+            required_local_deps(r)
+                .into_iter()
+                .all(|dep| present.contains(&dep))
+        });
+        if selected.len() == before {
+            break;
+        }
+    }
+
+    let present: BTreeSet<String> = selected
+        .iter()
+        .filter_map(|r| r.get("id").and_then(Value::as_str).map(str::to_string))
+        .collect();
+
+    for rec in &mut selected {
+        let Some(obj) = rec.as_object_mut() else {
+            continue;
+        };
+        let kind = obj
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+
+        if let Some(merged_val) = obj.get("merged_into").cloned() {
+            match local_ref_id(&merged_val) {
+                Some(id) if present.contains(id) => {
+                    obj.insert("merged_into".into(), json!({ "id": id }));
+                }
+                _ => {
+                    obj.remove("merged_into");
+                }
+            }
+        }
+
+        if let Some(st) = obj.get_mut("structural").and_then(Value::as_object_mut) {
+            for arr in st.values_mut() {
+                if let Some(list) = arr.as_array_mut() {
+                    list.retain(|item| local_ref_id(item).is_none_or(|id| present.contains(id)));
+                }
+            }
+            st.retain(|_, v| v.as_array().is_some_and(|a| !a.is_empty()));
+            if st.is_empty() {
+                obj.remove("structural");
+            }
+        }
+
+        for arr_field in [
+            "evidence",
+            "context_refs",
+            "source",
+            "inputs",
+            "outputs",
+            "associated_actors",
+        ] {
+            let mut drop_field = false;
+            if let Some(list) = obj.get_mut(arr_field).and_then(Value::as_array_mut) {
+                list.retain(|item| local_ref_id(item).is_none_or(|id| present.contains(id)));
+                if list.is_empty()
+                    && !(kind == "activity" && matches!(arr_field, "inputs" | "outputs"))
+                {
+                    drop_field = true;
+                }
+            }
+            if drop_field {
+                obj.remove(arr_field);
+            }
+        }
+
+        if obj
+            .get("generated_by")
+            .and_then(local_ref_id)
+            .is_some_and(|id| !present.contains(id))
+        {
+            obj.remove("generated_by");
+        }
+
+        if let Some(lc) = obj.get_mut("lifecycle").and_then(Value::as_object_mut) {
+            for lc_field in ["supersedes", "superseded_by", "corrects", "corrected_by"] {
+                let mut drop_lc = false;
+                if let Some(list) = lc.get_mut(lc_field).and_then(Value::as_array_mut) {
+                    let rewritten: Vec<Value> = list
+                        .iter()
+                        .filter_map(|item| match local_ref_id(item) {
+                            Some(id) if present.contains(id) => Some(json!({ "id": id })),
+                            Some(_) => None,
+                            None => Some(item.clone()),
+                        })
+                        .collect();
+                    if rewritten.is_empty() {
+                        drop_lc = true;
+                    } else {
+                        *list = rewritten;
+                    }
+                }
+                if drop_lc {
+                    lc.remove(lc_field);
+                }
+            }
+        }
+    }
+
+    selected
 }
 
 /// Projects a `KIP-Cognitive-Capsule` into a budget-bounded `closure: "selective"`
@@ -3111,22 +3237,11 @@ pub fn compact_capsule_for_persisted_state(
     }
 
     let rebuild = |base: &Capsule, selected: Vec<Value>| -> Result<Capsule, BoxError> {
-        let present: BTreeSet<String> = selected
+        let closed_selected = prune_records_to_closed_set(selected);
+        let present: BTreeSet<String> = closed_selected
             .iter()
             .filter_map(|r| r.get("id").and_then(Value::as_str).map(str::to_string))
             .collect();
-        let mut ext: BTreeMap<String, ExternalRef> = BTreeMap::new();
-        for rec in &selected {
-            for dep in referenced_local_ids(rec) {
-                if !present.contains(&dep) {
-                    ext.entry(dep.clone()).or_insert_with(|| ExternalRef {
-                        reference: dep.clone(),
-                        kind: ExternalRefKind::SourceElement,
-                        identity: Some(json!({ "id": dep })),
-                    });
-                }
-            }
-        }
         // Destination `anda_brain` Spaces already have `cognitive-memory` and `general` active,
         // and `restore_cognitive_capsule` step 2 re-DEFINES any `kip://local/draft@0.0.0/*`
         // symbol directly from `records`, saving ~280 digest tokens under the 1200-token cap.
@@ -3144,9 +3259,9 @@ pub fn compact_capsule_for_persisted_state(
                 snapshot_seq: base.payload.source.snapshot_seq,
             },
             schema: vec![],
-            records: CapsuleRecords(selected),
+            records: CapsuleRecords(closed_selected),
             changes: None,
-            external_refs: ext.into_values().collect(),
+            external_refs: vec![],
             blobs: BTreeMap::new(),
             handling: Default::default(),
         };
@@ -3171,7 +3286,7 @@ pub fn compact_capsule_for_persisted_state(
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
-                .filter_map(|e| e.get("id").and_then(Value::as_str).map(str::to_string))
+                .filter_map(|e| local_ref_id(e).map(str::to_string))
         })
         .collect();
     cleaned.retain(|r| {
@@ -3270,9 +3385,21 @@ pub fn compact_capsule_for_persisted_state(
                 closed_ok = false;
                 break;
             };
-            for dep in referenced_local_ids(rec) {
+            for dep in required_local_deps(rec) {
+                if !by_id.contains_key(&dep) {
+                    closed_ok = false;
+                    break;
+                }
                 if !closure_ids.contains(&dep) {
                     stack.push(dep);
+                }
+            }
+            if !closed_ok {
+                break;
+            }
+            for comp in preferred_companion_deps(rec, &by_id) {
+                if !closure_ids.contains(&comp) {
+                    stack.push(comp);
                 }
             }
         }
@@ -3658,7 +3785,7 @@ mod tests {
         for def_cmd in [
             r#"DEFINE CONCEPT TYPE "Project" { description: "Project entity." }"#,
             r#"DEFINE PREDICATE "main_project" { description: "Primary project." }"#,
-            r#"DEFINE PREDICATE "call_timezone" { description: "Project call timezone." }"#,
+            r#"DEFINE PREDICATE "call_timezone" { description: "Project call timezone.", functional: true }"#,
         ] {
             let d = run
                 .brain
@@ -3680,6 +3807,14 @@ mod tests {
                     SET FIELDS { name: "Lyra" }
                     SET ATTRIBUTES { summary: "Project Lyra" }
                 }
+                UPSERT CONCEPT ?scope {
+                    MATCH { type: "Event", key: "scope:task:lyra_sync" }
+                    SET FIELDS { name: "scope:task:lyra_sync" }
+                    SET ATTRIBUTES {
+                        event_class: "memory_scope",
+                        summary: "Task scope handle dropped during compact projection."
+                    }
+                }
                 CREATE EVIDENCE ?ev {
                     SET FIELDS {
                         evidence_class: "user_statement",
@@ -3688,19 +3823,45 @@ mod tests {
                         observed_at: "2026-01-01T09:05:00.000Z"
                     }
                 }
+                CREATE EVIDENCE ?ev_uncited {
+                    SET FIELDS {
+                        evidence_class: "external_document",
+                        payload: "Uncited background memo dropped during Tier-1 compaction.",
+                        content_digest: :digest,
+                        observed_at: "2026-01-01T09:04:00.000Z"
+                    }
+                }
                 ASSERT (?sofia, "main_project", ?lyra) {
                     by: ?sofia,
                     mode: "stated",
                     stance: "support",
                     at: "2026-01-01T09:05:00.000Z",
-                    evidence: ?ev
+                    evidence: ?ev,
+                    context: [?scope]
                 }
-                ASSERT (?lyra, "call_timezone", "Meridian zone") {
-                    by: ?sofia,
-                    mode: "stated",
-                    stance: "support",
-                    at: "2026-01-01T09:06:00.000Z",
-                    evidence: ?ev
+                ENSURE PROPOSITION ?p_old (?lyra, "call_timezone", "Eastern zone")
+                ENSURE PROPOSITION ?p_new (?lyra, "call_timezone", "Meridian zone")
+                CREATE ASSERTION ?a_old {
+                    SET FIELDS {
+                        proposition: ?p_old,
+                        asserted_by: ?sofia,
+                        mode: "stated",
+                        stance: "support",
+                        confidence: 0.8,
+                        asserted_at: "2026-01-01T09:05:30.000Z"
+                    }
+                    SET STRUCTURAL { ("evidence", ?ev) { role: "support" } }
+                }
+                CREATE ASSERTION ?a_new {
+                    SET FIELDS {
+                        proposition: ?p_new,
+                        asserted_by: ?sofia,
+                        mode: "stated",
+                        stance: "support",
+                        confidence: 0.95,
+                        asserted_at: "2026-01-01T09:06:00.000Z"
+                    }
+                    SET STRUCTURAL { ("evidence", ?ev) { role: "support" } }
                 }
                 UPSERT CONCEPT ?comm {
                     MATCH { type: "Commitment", key: "comm:conj_1" }
@@ -3711,6 +3872,7 @@ mod tests {
                         due_at: "2026-01-02T14:00:00.000Z",
                         condition: "when vendor quote arrives"
                     }
+                    SET STRUCTURAL { ("about", ?scope) }
                 }
             }
         "#;
@@ -3724,6 +3886,30 @@ mod tests {
             .await
             .unwrap();
         assert!(kip::succeeded(&seed_resp), "{seed_resp:?}");
+        let find_sup = run
+            .brain
+            .execute_fixture(KipRequest::single(
+                r#"FIND(?a.id) WHERE { ?a ASSERTION {confidence: 0.8} }"#,
+            ))
+            .await
+            .unwrap();
+        let find_new = run
+            .brain
+            .execute_fixture(KipRequest::single(
+                r#"FIND(?a.id) WHERE { ?a ASSERTION {confidence: 0.95} }"#,
+            ))
+            .await
+            .unwrap();
+        let a_old_id = kip::ok_result(&find_sup).unwrap()[0].as_str().unwrap();
+        let a_new_id = kip::ok_result(&find_new).unwrap()[0].as_str().unwrap();
+        let sup_resp = run
+            .brain
+            .execute_fixture(KipRequest::single(format!(
+                r#"TRANSITION {a_old_id:?} TO "superseded" BY {a_new_id:?}"#
+            )))
+            .await
+            .unwrap();
+        assert!(kip::succeeded(&sup_resp), "{sup_resp:?}");
 
         // 1. 2-hop retrieval: querying ONLY "Sofia" + "timezone" must retrieve BOTH hops!
         let (ret_code, ret) = host
@@ -3878,5 +4064,67 @@ mod tests {
             ret2["body"]["items"].to_string().contains("Meridian zone"),
             "post-compact-restore 2-hop retrieve missed Meridian zone:\nstate={state_str}\nret2={ret2}"
         );
+
+        // 4. Tier-2 tight-budget projection (`max_tokens = 850`) + tampered empty-Capsule rejection.
+        let parsed_cap = anda_cognitive_nexus::capsule::parse(state_str).unwrap();
+        let tier2_cap = compact_capsule_for_persisted_state(parsed_cap, 4040, 850).unwrap();
+        let tier2_str = serde_json::to_string(&tier2_cap).unwrap();
+        assert!(mib_safe_o200k_tokens(&tier2_str) <= 850);
+        let _ = host
+            .dispatch(
+                req(
+                    "run_c3",
+                    "r3_reset",
+                    "reset",
+                    Some("2026-01-02T15:10:00Z"),
+                    json!({"mode": "fresh", "seed": 101}),
+                ),
+                Some("reset"),
+            )
+            .await;
+        let (t2_code, t2_res) = host
+            .dispatch(
+                req(
+                    "run_c3",
+                    "r3_restore",
+                    "restore",
+                    Some("2026-01-02T15:10:00Z"),
+                    json!({"state": tier2_str}),
+                ),
+                Some("restore"),
+            )
+            .await;
+        assert_eq!(t2_code, 200, "Tier-2 compact capsule restore failed: {t2_res}");
+
+        // An empty-record Capsule with a tampered digest MUST fail digest verification (400).
+        let mut tampered_empty = compact_capsule_for_persisted_state(tier2_cap, 4040, 10).unwrap();
+        assert!(tampered_empty.payload.records.0.is_empty());
+        tampered_empty.integrity.content_digest =
+            "sha256:0000000000000000000000000000000000000000000000000000000000000000".into();
+        let _ = host
+            .dispatch(
+                req(
+                    "run_c4",
+                    "r4_reset",
+                    "reset",
+                    Some("2026-01-02T15:15:00Z"),
+                    json!({"mode": "fresh", "seed": 101}),
+                ),
+                Some("reset"),
+            )
+            .await;
+        let (bad_code, _) = host
+            .dispatch(
+                req(
+                    "run_c4",
+                    "r4_restore",
+                    "restore",
+                    Some("2026-01-02T15:15:00Z"),
+                    json!({"state": serde_json::to_string(&tampered_empty).unwrap()}),
+                ),
+                Some("restore"),
+            )
+            .await;
+        assert_eq!(bad_code, 400, "tampered empty-record Capsule must be rejected");
     }
 }
