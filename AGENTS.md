@@ -37,8 +37,8 @@ The service stores memory in an AndaDB-backed Cognitive Nexus and uses KIP 2.0
 (Knowledge Interaction Protocol) internally. Business agents should not need to
 write KIP directly.
 
-The service tracks KIP `807d291` and `kip://profiles/cognitive-memory@2.0.0`
-(content digest `sha256:39662c72…`; the draft rewrote 2.0.0 in place, so only the
+The service tracks KIP `3907db7` and `kip://profiles/cognitive-memory@2.0.0`
+(content digest `sha256:d28de430…`; the draft rewrote 2.0.0 in place, so only the
 digest names a revision). It uses AndaDB 0.15, KIP 0.17, Cognitive Nexus 0.18,
 `anda_core` 0.19 and `anda_engine` 0.22 (with local `[patch.crates-io]` path
 overrides to sibling `../anda-db` until 0.17/0.18 publish). The engine's

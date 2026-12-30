@@ -1,7 +1,7 @@
 [package]
 name = "anda_brain"
 publish = true
-version = "0.15.0"
+version = "0.16.0"
 description.workspace = true
 edition.workspace = true
 repository.workspace = true
@@ -19,6 +19,13 @@ path = "src/bin/main.rs"
 # The service binary serves the core memory, wiki and MCP endpoints; enable
 # `autonomous` (or `learning`) as well for runtime inbox/outcome/governance routes.
 required-features = ["mcp", "wiki"]
+
+[[bin]]
+name = "anda_brain_mib_backend"
+path = "src/bin/mib_backend.rs"
+# Standalone Track A mib-memory-backend/0.2 adapter driving isolated Experiment
+# Spaces (HTTP loopback or sandboxed JSONL stdio; never exposed on production anda_brain).
+required-features = ["experiments"]
 
 [[test]]
 name = "attention_contracts"

@@ -14,9 +14,9 @@ language over REST or MCP; they never write KIP.
 | [SEMANTIC_WATCH_RUNTIME.md](SEMANTIC_WATCH_RUNTIME.md), [LEARNING_RUNTIME.md](LEARNING_RUNTIME.md), [UTILITY_RUNTIME.md](UTILITY_RUNTIME.md), [TRUST_RUNTIME.md](TRUST_RUNTIME.md) | Optional runtimes (each with a `_cn.md` edition) |
 | [../CHANGELOG.md](../CHANGELOG.md) | Release notes and known limits |
 
-This checkout tracks KIP `70ba8f8` and `kip://profiles/cognitive-memory@2.0.0`
-(content digest `sha256:d9ac14b9…`). It uses AndaDB 0.15, KIP 0.16,
-Cognitive Nexus 0.17, `anda_core` 0.19, `anda_engine` 0.22 and `rmcp` 3.17.
+This checkout tracks KIP `3907db7` and `kip://profiles/cognitive-memory@2.0.0`
+(content digest `sha256:d28de430…`). It uses AndaDB 0.15, KIP 0.17,
+Cognitive Nexus 0.18, `anda_core` 0.19, `anda_engine` 0.22 and `rmcp` 3.17.
 `Cargo.lock` records the resolved versions.
 
 For a known Concept, send `input: {"target_ref":"C-1","mode":"answer"}` with no query. The host reads incoming and outgoing claims in one bounded plan, with final belief and visible Evidence. It honors `scope`, `time`, and `after` without a planning model call.
@@ -853,13 +853,13 @@ is [deploy/quick_start.md](../deploy/quick_start.md).
 
 ```toml
 # Memory only
-anda_brain = "0.15"
+anda_brain = "0.16"
 
 # Core service (memory + wiki + MCP)
-anda_brain = { version = "0.15", features = ["mcp", "wiki"] }
+anda_brain = { version = "0.16", features = ["mcp", "wiki"] }
 
 # Full service (+ autonomous runtime)
-anda_brain = { version = "0.15", features = ["mcp", "wiki", "autonomous"] }
+anda_brain = { version = "0.16", features = ["mcp", "wiki", "autonomous"] }
 ```
 
 `AppState` owns the Spaces, model configuration and background tasks; the binary in

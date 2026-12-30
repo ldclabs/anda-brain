@@ -633,7 +633,10 @@ impl Space {
         let mode = input.mode();
         let entity = input.target_ref.as_deref().filter(|target| {
             input.query.is_none()
-                && matches!(mode, RecallMode::Answer | RecallMode::Action)
+                && matches!(
+                    mode,
+                    RecallMode::Answer | RecallMode::Action | RecallMode::Resume
+                )
                 && target
                     .parse::<ElementId>()
                     .is_ok_and(|id| id.kind == anda_kip::ElementKind::Concept)
@@ -757,6 +760,9 @@ impl Space {
         }
 
         let cache = ReadCache::default();
+        let deterministic_resume = mode == RecallMode::Resume
+            && entity.is_none()
+            && input.query.as_deref().is_none_or(|q| q.trim().is_empty());
 
         // The Recall pass: the model finds what bears on the question. Its
         // prose is used only when every memory it cited is in scope.
@@ -915,16 +921,43 @@ impl Space {
         let as_of = Some(snapshot_seq);
         let pending = pending_at(snapshot_seq);
 
-        // Host channels: independent reads, run together. For non-empty queries,
-        // `failures` and `experiences` both search `Experience` Concepts so one
-        // search covers both channels and partitions by `outcome_status` locally.
+        // Host channels (plus deterministic resume anchors and scoped attention
+        // when requested): independent reads, run together in one parallel wave.
         let query = input.query.clone().unwrap_or_default();
+        let resume_fut = async {
+            if deterministic_resume {
+                Some(
+                    crate::boxed(self.resume_items(
+                        &cache,
+                        &scope,
+                        valid_at.as_deref(),
+                        snapshot_seq,
+                    ))
+                    .await,
+                )
+            } else {
+                None
+            }
+        };
+        let attention_fut = async {
+            if mode == RecallMode::Resume {
+                Some(
+                    crate::boxed(self.scoped_attention(&scope, input.attention_cursor.clone()))
+                        .await,
+                )
+            } else {
+                None
+            }
+        };
         let (
+            resume_out,
             (constraint_items, constraints_plan),
             (commitment_items, commitments_plan),
             ((failure_items, failures_plan), (experience_items, experiences_plan)),
             (skill_items, skills_plan),
+            attention_out,
         ) = tokio::join!(
+            resume_fut,
             crate::boxed(self.exact_channel(
                 &cache,
                 "FIND(?c) WHERE { ?c {type: \"Insight\"} FILTER(?c.attributes.insight_class == \"constraint\") }",
@@ -939,7 +972,19 @@ impl Space {
             )),
             crate::boxed(self.experience_channels(&cache, &query, &scope, as_of)),
             crate::boxed(self.search_channel(&cache, &query, "Skill", None, &scope, as_of)),
+            attention_fut,
         );
+        if let Some(res) = resume_out {
+            let (res_candidates, plan, basis) = res?;
+            candidates = res_candidates;
+            evidence_plan = plan;
+            entity_basis = basis;
+            summary = format!("Scoped resume briefing at snapshot {snapshot_seq}.");
+        }
+        let attention = match attention_out {
+            Some(res) => Some(res?),
+            None => None,
+        };
         for channel in [
             constraint_items,
             commitment_items,
@@ -954,35 +999,46 @@ impl Space {
             }
         }
 
-        // Dependencies: every returned derived item's own validity.
+        // Dependencies: every returned derived item's own validity, checked concurrently.
+        let caveat_checks = candidates.iter().map(|candidate| {
+            let pins = candidate.pins.clone();
+            let cache = &cache;
+            async move {
+                let mut warnings_for = Vec::new();
+                for (id, _) in &pins {
+                    if let Some(row) = self.cached_row(cache, id, as_of).await
+                        && let Some(status) =
+                            crate::boxed(self.effective_dependency_caveat(cache, &row, as_of)).await
+                    {
+                        warnings_for.push((id.clone(), version_of(&row), status));
+                    }
+                }
+                warnings_for
+            }
+        });
+        let all_caveats = futures::future::join_all(caveat_checks).await;
         let mut unverified = Vec::new();
         let mut dependency_warnings = Vec::new();
-        for candidate in &mut candidates {
-            let mut candidate_invalid = false;
-            for (id, _) in &candidate.pins {
-                if let Some(row) = self.cached_row(&cache, id, as_of).await
-                    && let Some(status) =
-                        crate::boxed(self.effective_dependency_caveat(&cache, &row, as_of)).await
-                {
-                    candidate_invalid = true;
-                    let note = format!(
-                        "{id} depends on memory that changed ({status}); review before relying on it"
-                    );
-                    unverified.push(note.clone());
-                    dependency_warnings.push(Candidate {
-                        item: MemoryItem {
-                            reference: String::new(),
-                            text: note,
-                            role: ItemRole::Warning,
-                            epistemic_status: EpistemicStatus::Uncertain,
-                            evidence_refs: vec![id.clone()],
-                            action_eligible: false,
-                            standing: None,
-                        },
-                        pins: vec![(id.clone(), version_of(&row))],
-                        required: true,
-                    });
-                }
+        for (candidate, warnings_for) in candidates.iter_mut().zip(all_caveats) {
+            let candidate_invalid = !warnings_for.is_empty();
+            for (id, ver, status) in warnings_for {
+                let note = format!(
+                    "{id} depends on memory that changed ({status}); review before relying on it"
+                );
+                unverified.push(note.clone());
+                dependency_warnings.push(Candidate {
+                    item: MemoryItem {
+                        reference: String::new(),
+                        text: note,
+                        role: ItemRole::Warning,
+                        epistemic_status: EpistemicStatus::Uncertain,
+                        evidence_refs: vec![id.clone()],
+                        action_eligible: false,
+                        standing: None,
+                    },
+                    pins: vec![(id, ver)],
+                    required: true,
+                });
             }
             if candidate_invalid
                 && candidate
@@ -1023,13 +1079,6 @@ impl Space {
             );
         }
 
-        // resume: the scoped attention since the task's last cursor.
-        let attention = if mode == RecallMode::Resume {
-            Some(crate::boxed(self.scoped_attention(&scope, input.attention_cursor.clone())).await?)
-        } else {
-            None
-        };
-
         let plans = [
             ("constraints", constraints_plan),
             ("commitments", commitments_plan),
@@ -1040,7 +1089,11 @@ impl Space {
             ("evidence", evidence_plan),
         ];
         // Budget: required items stay; optional ones go lowest-value first.
-        candidates.sort_by_key(|c| (!c.required, role_rank(c.item.role)));
+        if deterministic_resume {
+            candidates.sort_by_key(|c| (!c.required, resume_priority_rank(c)));
+        } else {
+            candidates.sort_by_key(|c| (!c.required, role_rank(c.item.role)));
+        }
         candidates.truncate(MAX_ITEMS);
         let basis = match entity_basis {
             Some(basis) => basis,
@@ -1164,6 +1217,21 @@ impl Space {
             )));
         };
         candidates.truncate(kept);
+        if deterministic_resume && kept > 1 {
+            balance_resume_candidates(&mut candidates);
+            briefing.items = candidates
+                .iter()
+                .enumerate()
+                .map(|(index, candidate)| {
+                    let mut item = candidate.item.clone();
+                    item.reference = format!("{basis_id}:{index}");
+                    item.action_eligible = briefing.coverage.action_eligible
+                        && item.epistemic_status == EpistemicStatus::Accepted
+                        && matches!(item.role, ItemRole::Fact | ItemRole::Constraint);
+                    item
+                })
+                .collect();
+        }
         let pins: Vec<(String, Vec<(String, u64)>)> = briefing
             .items
             .iter()
@@ -1332,7 +1400,7 @@ impl Space {
                 if !scope.admits(task.as_deref(), &contexts) {
                     return Some(None);
                 }
-                concept_item(&row, false).map(Some)
+                concept_item(&row, false, false).map(Some)
             }
             anda_kip::ElementKind::Evidence => {
                 let (task, contexts) = concept_scope(&row);
@@ -1367,7 +1435,10 @@ impl Space {
     ) -> (Vec<Candidate>, Plan) {
         let rows = match self
             .rows_as_of(as_of, |at| {
-                kip::request(format!("{command}{at} LIMIT {}", CHANNEL_LIMIT + 1))
+                kip::request(format!(
+                    "{command}{at} ORDER BY ?c._system.space_seq DESC LIMIT {}",
+                    CHANNEL_LIMIT + 1
+                ))
             })
             .await
         {
@@ -1388,7 +1459,7 @@ impl Space {
             if !scope.admits(task.as_deref(), &contexts) {
                 continue;
             }
-            if let Some(candidate) = concept_item(&row, true) {
+            if let Some(candidate) = concept_item(&row, true, false) {
                 items.push(candidate);
             }
         }
@@ -1451,12 +1522,12 @@ impl Space {
                 continue;
             }
             if is_failure && failures.len() < SEARCH_LIMIT {
-                if let Some(candidate) = concept_item(&row, false) {
+                if let Some(candidate) = concept_item(&row, false, false) {
                     failures.push(candidate);
                 }
             } else if is_experience
                 && experiences.len() < SEARCH_LIMIT
-                && let Some(candidate) = concept_item(&row, false)
+                && let Some(candidate) = concept_item(&row, false, false)
             {
                 experiences.push(candidate);
             }
@@ -1546,7 +1617,7 @@ impl Space {
             if !scope.admits(task.as_deref(), &contexts) {
                 continue;
             }
-            if let Some(candidate) = concept_item(&row, false) {
+            if let Some(candidate) = concept_item(&row, false, false) {
                 items.push(candidate);
             }
         }
@@ -1910,7 +1981,10 @@ impl Space {
 }
 
 /// A Concept as a briefing item, by what kind of memory it is.
-fn concept_item(row: &Json, required: bool) -> Option<Candidate> {
+/// `include_resume_views` admits consolidated `WorkingState` and `SelfModel`
+/// items on `mode: "resume"` without turning derived views that a `RecallAgent`
+/// merely inspected for staleness into `accepted` claims on `answer`/`action` passes.
+fn concept_item(row: &Json, required: bool, include_resume_views: bool) -> Option<Candidate> {
     let id = row["id"].as_str()?;
     let type_name = row["schema_ref"].as_str().map(local).unwrap_or("");
     let attributes = &row["attributes"];
@@ -1972,9 +2046,38 @@ fn concept_item(row: &Json, required: bool) -> Option<Candidate> {
                 required || failed,
             )
         }
+        "WorkingState" if include_resume_views => {
+            if summary.trim().is_empty() {
+                return None;
+            }
+            (
+                ItemRole::Fact,
+                EpistemicStatus::Accepted,
+                None,
+                format!("Working state: {summary}"),
+                required,
+            )
+        }
+        "SelfModel" if include_resume_views => {
+            if summary.trim().is_empty() {
+                return None;
+            }
+            (
+                ItemRole::Fact,
+                EpistemicStatus::Accepted,
+                None,
+                format!("Self model: {summary}"),
+                required,
+            )
+        }
         "Skill" => {
             let revoked = row["_system"]["lifecycle"]["status"] == "revoked"
                 || attributes["status"] == "revoked";
+            let detail = if !summary.trim().is_empty() && summary != name {
+                format!("{name} — {summary}")
+            } else {
+                name.to_string()
+            };
             (
                 ItemRole::Procedure,
                 EpistemicStatus::NotApplicable,
@@ -1985,7 +2088,7 @@ fn concept_item(row: &Json, required: bool) -> Option<Candidate> {
                 } else {
                     Standing::Unproven
                 }),
-                format!("Procedure candidate (unproven, grants no permission): {name}"),
+                format!("Procedure candidate (unproven, grants no permission): {detail}"),
                 required,
             )
         }
@@ -2035,6 +2138,76 @@ fn role_rank(role: ItemRole) -> u8 {
         ItemRole::Experience => 4,
         ItemRole::Source => 5,
     }
+}
+
+fn resume_priority_rank(c: &Candidate) -> u8 {
+    let text = c.item.text.as_str();
+    match c.item.role {
+        ItemRole::Constraint if text.starts_with("Constraint:") => 0,
+        ItemRole::Constraint => 1,
+        ItemRole::Warning => 2,
+        ItemRole::Fact if text.starts_with("Working state:") => 3,
+        ItemRole::Procedure if c.item.standing != Some(Standing::Revoked) => 4,
+        ItemRole::Fact if text.contains(" · ") => 5,
+        ItemRole::Fact if text.starts_with("Self model:") => 6,
+        ItemRole::Fact => 7,
+        ItemRole::Procedure => 8,
+        ItemRole::Experience => 9,
+        ItemRole::Source => 10,
+    }
+}
+
+/// Orders budget-admitted resume items in balanced tiers so no verbose category
+/// starves WorkingState, Constraints, open Commitments, Skills, or core BELIEF facts.
+fn balance_resume_candidates(candidates: &mut Vec<Candidate>) {
+    let mut ws = Vec::new();
+    let mut constraints = Vec::new();
+    let mut commitments = Vec::new();
+    let mut warnings = Vec::new();
+    let mut skills = Vec::new();
+    let mut beliefs = Vec::new();
+    let mut self_models = Vec::new();
+    let mut insights = Vec::new();
+    let mut rest = Vec::new();
+
+    for c in std::mem::take(candidates) {
+        let t = c.item.text.as_str();
+        match c.item.role {
+            ItemRole::Fact if t.starts_with("Working state:") => ws.push(c),
+            ItemRole::Constraint if t.starts_with("Constraint:") => constraints.push(c),
+            ItemRole::Constraint => commitments.push(c),
+            ItemRole::Warning => warnings.push(c),
+            ItemRole::Procedure if c.item.standing != Some(Standing::Revoked) => skills.push(c),
+            ItemRole::Fact if t.contains(" · ") => beliefs.push(c),
+            ItemRole::Fact if t.starts_with("Self model:") => self_models.push(c),
+            ItemRole::Fact => insights.push(c),
+            _ => rest.push(c),
+        }
+    }
+
+    fn take_up_to<T>(src: &mut Vec<T>, n: usize, dst: &mut Vec<T>) {
+        let k = src.len().min(n);
+        dst.extend(src.drain(..k));
+    }
+
+    take_up_to(&mut ws, 1, candidates);
+    take_up_to(&mut constraints, 3, candidates);
+    take_up_to(&mut commitments, 3, candidates);
+    take_up_to(&mut warnings, 2, candidates);
+    take_up_to(&mut skills, 2, candidates);
+    take_up_to(&mut beliefs, 4, candidates);
+    take_up_to(&mut self_models, 1, candidates);
+    take_up_to(&mut insights, 3, candidates);
+
+    candidates.extend(constraints);
+    candidates.extend(commitments);
+    candidates.extend(warnings);
+    candidates.extend(skills);
+    candidates.extend(beliefs);
+    candidates.extend(ws);
+    candidates.extend(self_models);
+    candidates.extend(insights);
+    candidates.extend(rest);
 }
 
 fn channels_of(plans: &[(&'static str, Plan)]) -> Channels {

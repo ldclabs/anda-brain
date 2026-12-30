@@ -2,6 +2,62 @@
 
 All notable changes to the Anda Brain project.
 
+## [0.16.0] — 2026-12-30
+
+The Rust service, Go CLI and integration skill share version 0.16.0. The
+Cloudflare Worker package moves to 0.1.5.
+
+### Upgrade notes
+
+- **Follows KIP `3907db7`, `anda_kip` 0.17.0 and `anda_cognitive_nexus` 0.18.0.**
+  The first open installs the new revision of `kip://profiles/cognitive-memory@2.0.0`
+  (`sha256:d28de430…`); do not reopen the store with an older release afterwards.
+  `BELIEF SLOT` returns object values in `accepted_values` (literals or `{id}`),
+  `prefers` partitions by immutable `Choice` `attributes.kind`
+  (`functional_by: "object_kind"`), claims migrated from KIP 1.x require
+  `include_imported: true`, and derived reads evaluate `DependencyBasis.queries`
+  and `next_invalid_at` (KIP §57.7).
+- **Cloudflare Worker (`@ldclabs/anda-brain-worker` 0.1.5)** tracks `@ldclabs/kip-do`
+  0.16.0 (with `capsule_import` and `505/505` zero-skip KIP 2.0 conformance) and the
+  refreshed KIP `3907db7` reference bundle.
+
+### Added
+
+- **Deterministic, model-free `recall({ mode: "resume" })` (`KIP2-MIF-022`).** When
+  both `query` and `target_ref` are omitted, the Memory Interface serves a scoped
+  resume briefing (in-scope `WorkingState`, open `Commitment`s, constraint and
+  general `Insight`s, non-revoked `Skill`s, `SelfModel`, core entity `BELIEF`
+  summaries, and scoped `attention` since `attention_cursor`) in one concurrent
+  snapshot read with zero planning-model calls (`22/22` Memory Interface scenarios
+  pass in `anda_brain/conformance/`).
+- **`GET /health`** liveness endpoint and **`AutoSleepConfig`** periodic background
+  Maintenance scheduling in `anda_brain local` (`BRAIN_AUTO_SLEEP_*`).
+- **`anda_brain_mib_backend` (`--features experiments`)**: standalone Track A
+  `mib-memory-backend/0.2` adapter over HTTP loopback and JSONL stdio, supporting
+  `token_budget`, `attention`, `expand`, two-hop Cognitive Capsule `persisted_state`,
+  and `artifact_introspection`.
+
+### Changed
+
+- `RecallAgent` omits `wiki_search` and `wiki_read` tool schemas when a Space's wiki
+  contains zero documents, extracts `BELIEF SLOT` citations, preserves verbatim
+  identifiers, and recovers verified graph reads when a model pass hits turn or
+  budget caps.
+- First-hand `Insight`s keep `action_eligible: true` in `recall(mode: "action")`
+  without conflating them with derived claims whose `DependencyBasis` requires
+  revalidation.
+- Unnamed first-person `role: "user"` messages resolve to canonical
+  `Person(key: "workspace_user")` during Formation; `:msgN` capture placeholders are
+  rejected on read parameters; Maintenance refreshes Space-wide `WorkingState` and
+  consolidates `Experience` / `ExperienceStep` trajectories even before `$self` is
+  initialized, while preserving unexpired `Event`s.
+
+### Fixed
+
+- `forget(mode: "semantic")` purges Activity-linked dependents and orphaned `Choice`
+  Concepts after `product_delete`, passing all 13 supported `KIP2-REL` reliability
+  vectors cleanly.
+
 ## [0.15.0] — 2026-12-24
 
 The Rust service, Go CLI and integration skill share version 0.15.0. The

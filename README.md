@@ -18,8 +18,8 @@ business agents never have to write KIP.
 - **Recall** answers natural-language questions from that memory.
 - **Maintenance** consolidates, reviews and retires memory while the agent is idle.
 
-This checkout tracks KIP `807d291` and the Cognitive Memory Profile
-`kip://profiles/cognitive-memory@2.0.0` (content digest `sha256:39662c72…`).
+This checkout tracks KIP `3907db7` and the Cognitive Memory Profile
+`kip://profiles/cognitive-memory@2.0.0` (content digest `sha256:d28de430…`).
 Published releases are listed in the [changelog](./CHANGELOG.md).
 
 For a known Concept, send `input: {"target_ref":"C-1","mode":"answer"}` with no query. The host reads incoming and outgoing claims in one bounded plan, with final belief and visible Evidence. It honors `scope`, `time`, and `after` without a planning model call.

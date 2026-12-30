@@ -693,6 +693,7 @@ impl RecallAgent {
                 false
             }
         };
+        #[cfg_attr(not(feature = "wiki"), allow(unused_mut))]
         let mut active_tools = self.tool_dependencies();
         if wiki_empty {
             #[cfg(feature = "wiki")]

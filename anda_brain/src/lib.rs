@@ -69,6 +69,8 @@ mod legacy_upgrade;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 pub mod memory_interface;
+#[cfg(feature = "experiments")]
+pub mod mib_backend;
 pub mod payload;
 pub mod product;
 pub mod recall_budget;

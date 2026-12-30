@@ -15,10 +15,10 @@
 
 ## KIP 2.0 更新
 
-本 Worker 的参考资料对齐 KIP `70ba8f8`，SQLite 引擎使用 `@ldclabs/kip-do` 0.15.0。
+本 Worker 的参考资料对齐 KIP `3907db7`，SQLite 引擎使用 `@ldclabs/kip-do` 0.16.0。
 
 已知 Concept ID 时，传入 `input: {"target_ref":"C-1","mode":"answer"}` 并省略 `query`。服务直接读取双向主张、最终信念和可见 Evidence，遵循 `scope`、`time` 和 `after`，无需调用规划模型。
-两端采用的 `kip://profiles/cognitive-memory@2.0.0` 内容摘要均为 `sha256:d9ac14b9…`。用 2.1.0 草案
+两端采用的 `kip://profiles/cognitive-memory@2.0.0` 内容摘要均为 `sha256:d28de430…`。用 2.1.0 草案
 激活过的 Space 不做迁移。世界变化记为一条新 Assertion，由时序继承结束旧值；主张的
 `at` 取所引用消息的观察时间；选项按类别定型，Profile 没有 `Preference` 类型；衰减在
 读取时计算；新增 `GET /v1/{space}/memory/attention` 注意力召回。Skill 行为保存为不可变的

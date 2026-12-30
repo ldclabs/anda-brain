@@ -20,7 +20,7 @@ supports (`memory_interface` with `memory_basic`, `recording_repair`,
 
 | Suite | Scenarios | Status | Notes |
 | --- | --- | --- | --- |
-| `interface` | 21 (`KIP2-MIF-001` .. `KIP2-MIF-021`) | 21/21 PASS | Full Memory Interface `memory_basic` + `recording_repair` coverage |
+| `interface` | 22 (`KIP2-MIF-001` .. `KIP2-MIF-022`) | 22/22 PASS | Full Memory Interface `memory_basic` + `recording_repair` + deterministic entity & resume briefings |
 | `reliability` | 17 (`KIP2-REL-001` .. `KIP2-REL-017`) | 13 PASS, 4 `SKIP_UNSUPPORTED` | `REL-006` (`prospective_trials`), `REL-007` (`receiver_fencing`), `REL-012` (`memory_experience`), and `REL-017` (`memory_learning`) are truthfully skipped as unadvertised |
 
 ## Running

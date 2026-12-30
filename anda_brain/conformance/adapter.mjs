@@ -1513,6 +1513,127 @@ const scenarios = {
     }
   },
 
+  async 'KIP2-MIF-022'(brain, model, raw) {
+    const scope = { task_ref: 'mif-022-task' }
+    const otherScope = { task_ref: 'mif-022-other-task' }
+    const revDigest = sha256Digest({ task_family: 'cutover', procedure: 'Drain writers before flipping alias' })
+
+    model.scriptFormation(
+      'RESUME-SEED-022',
+      `MUTATE {
+        CREATE CONCEPT ?ada { TYPE "Person" NAME "Ada" }
+        CREATE CONCEPT ?vim { TYPE "Choice" NAME "vim" SET ATTRIBUTES {kind: "editor"} }
+        CREATE CONCEPT ?ws { TYPE "WorkingState" NAME "ws-022" SET ATTRIBUTES {summary: "Migrating shard-7 index", basis_seq: 0} SET FACET "MemoryScope" {task_ref: :scope_task, context_refs: :contexts} }
+        CREATE CONCEPT ?constraint { TYPE "Insight" NAME "rule-022" SET ATTRIBUTES {insight_class: "constraint", summary: "Keep replicas read-only during shard-7 cutover"} SET FACET "MemoryScope" {task_ref: :scope_task, context_refs: :contexts} }
+        CREATE CONCEPT ?commit { TYPE "Commitment" NAME "verify-022" SET ATTRIBUTES {summary: "Verify shard-7 checksum", status: "pending", due_at: "2030-01-01T18:00:00.000Z"} SET FACET "MemoryScope" {task_ref: :scope_task, context_refs: :contexts} }
+        CREATE CONCEPT ?rev { TYPE "SkillRevision" NAME "cutover-drill-r1" SET ATTRIBUTES {task_family: "cutover", procedure: "Drain writers before flipping alias", behavior_digest: "${revDigest}"} SET STRUCTURAL {("revision_of", ?skill)} SET FACET "MemoryScope" {task_ref: :scope_task, context_refs: :contexts} }
+        CREATE CONCEPT ?skill { TYPE "Skill" NAME "cutover-drill" SET ATTRIBUTES {skill_class: "workflow", summary: "Drain writers before flipping alias", status: "proposed"} SET STRUCTURAL {("current_revision", ?rev)} SET FACET "MemoryScope" {task_ref: :scope_task, context_refs: :contexts} }
+        ASSERT (?ada, "prefers", ?vim) {by: ?ada, mode: "stated", context: :contexts, evidence: :msg1, at: "2026-09-01T00:00:00.000Z"}
+      }`
+    )
+    const src1 = await brain.stage(SPACE, 'RESUME-SEED-022: Working on shard-7 cutover.', 'resume-seed-022', raw)
+    const obs1 = await brain.memory(SPACE, { operation: 'observe', scope, idempotency_key: 'resume-seed-022', input: { source_ref: src1.source_ref } }, raw)
+    await brain.waitProcessed(SPACE, obs1.receipt.receipt_ref, raw)
+
+    model.scriptFormation(
+      'RESUME-OTHER-022',
+      `CREATE CONCEPT ?ws_other { TYPE "WorkingState" NAME "ws-other-022" SET ATTRIBUTES {summary: "Foreign billing migration secret-99", basis_seq: 1} SET FACET "MemoryScope" {task_ref: :scope_task, context_refs: :contexts} }`
+    )
+    const srcOther = await brain.stage(SPACE, 'RESUME-OTHER-022: Other task working state.', 'resume-other-022', raw)
+    const obsOther = await brain.memory(SPACE, { operation: 'observe', scope: otherScope, idempotency_key: 'resume-other-022', input: { source_ref: srcOther.source_ref } }, raw)
+    await brain.waitProcessed(SPACE, obsOther.receipt.receipt_ref, raw)
+
+    // Raise one scoped attention item via Watch firing on the in-scope Commitment.
+    const commitment = await findConcept(brain, SPACE, 'verify-022')
+    await brain.kipOk(
+      SPACE,
+      `CREATE CONCEPT ?w { TYPE "Watch" NAME "verify-022-watch" SET ATTRIBUTES {watch_class: "delta", summary: "Shard-7 checksum window open", status: "disarmed", condition: {element: :target, ops: ["update"]}} SET STRUCTURAL {("watches", :target)} }`,
+      { target: commitment },
+      raw
+    )
+    const watch = await findConcept(brain, SPACE, 'verify-022-watch')
+    await brain.hostControl(SPACE, { action: 'arm_watch', watch_id: watch }, raw)
+    await brain.kipOk(SPACE, 'UPDATE :id SET FIELDS {name: "verify-022-ready"}', { id: commitment }, raw)
+    await brain.hostControl(SPACE, { action: 'sweep_watches' }, raw)
+
+    // Positive control: a queried recall invokes the planning LLM.
+    const control = model.recallCalls
+    await brain.memory(SPACE, { operation: 'recall', scope, input: { query: 'What editor does Ada prefer?' } }, raw)
+    if (model.recallCalls <= control) throw new Error('Recall model-call counter did not observe its positive control')
+
+    let writes = 0
+    const callsBefore = model.recallCalls
+    async function resumeRecall(extraInput = {}, maxTokens = 2048) {
+      const seq = await brain.seq(SPACE)
+      const response = await brain.memory(
+        SPACE,
+        {
+          operation: 'recall',
+          scope,
+          budget: { deadline_ms: 300, max_output_tokens: maxTokens },
+          input: { mode: 'resume', detail: 'brief', ...extraInput }
+        },
+        raw
+      )
+      writes += (await brain.seq(SPACE)) - seq
+      return response
+    }
+
+    const first = await resumeRecall({ after: [obs1.receipt.receipt_ref] })
+    const texts = (first.result?.items ?? []).map((it) => it.text)
+    const cursor = first.result?.attention_cursor
+    const second = await resumeRecall({ attention_cursor: cursor })
+
+    // Verify after barrier blocks complete resume while an intake receipt is still recorded.
+    const marker = 'HOLD-MIF-022'
+    const entered = model.hold(marker)
+    const delayed = await brain.stage(SPACE, marker, 'resume-pending-022', raw)
+    const intake = await brain.memory(SPACE, { operation: 'observe', scope, idempotency_key: 'resume-pending-022', input: { source_ref: delayed.source_ref } }, raw)
+    const pendingReceipt = intake.receipt.receipt_ref
+    let pendingRes
+    try {
+      await Promise.race([entered, sleep(5000).then(() => { throw new Error('held Formation never entered its model call') })])
+      pendingRes = await resumeRecall({ after: [pendingReceipt], attention_cursor: cursor })
+    } finally {
+      model.release(marker)
+    }
+    await brain.waitProcessed(SPACE, pendingReceipt, raw)
+    const settled = await resumeRecall({ after: [pendingReceipt], attention_cursor: cursor })
+
+    // Impossibly tiny max_output_tokens returns ResultLimitExceeded rather than dropping required constraints.
+    const tiny = await resumeRecall({ attention_cursor: cursor }, 32)
+
+    return {
+      observed: {
+        planner_llm_calls: model.recallCalls - callsBefore,
+        includes_working_state_commitment_constraint_and_belief:
+          first.status === 'succeeded' &&
+          texts.some((t) => t.includes('Working state: Migrating shard-7 index')) &&
+          texts.some((t) => t.includes('Constraint: Keep replicas read-only during shard-7 cutover')) &&
+          texts.some((t) => t.includes('Open commitment (pending): Verify shard-7 checksum')) &&
+          texts.some((t) => t.includes('Procedure candidate (unproven, grants no permission): cutover-drill')) &&
+          texts.some((t) => t.includes('Ada · prefers · vim')),
+        excludes_other_task_working_state:
+          !texts.some((t) => t.includes('Foreign billing migration secret-99')),
+        includes_scoped_attention_and_cursor:
+          Array.isArray(first.result?.attention) &&
+          first.result.attention.length === 1 &&
+          typeof cursor === 'string' &&
+          cursor.length > 0 &&
+          Array.isArray(second.result?.attention) &&
+          second.result.attention.length === 0,
+        pending_receipt_blocks_complete_resume:
+          pendingRes.status === 'pending' &&
+          pendingRes.result.coverage.pending_receipts.includes(pendingReceipt) &&
+          !pendingRes.result.coverage.complete &&
+          !pendingRes.result.coverage.action_eligible &&
+          settled.result.coverage.complete,
+        obeys_max_output_tokens: errorCode(tiny) === 'ResultLimitExceeded'
+      },
+      state: { recall_writes: writes }
+    }
+  },
+
   // ---------------------------------------------------------------------------
   // Reliability suite (13 supported scenarios; REL-006/007/012/017 truthfully SKIP_UNSUPPORTED)
   // ---------------------------------------------------------------------------

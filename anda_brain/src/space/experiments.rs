@@ -318,6 +318,59 @@ impl Experiment {
         Ok(execute_request(run.space.memory.nexus().as_ref(), &request).await)
     }
 
+    /// Execute one KIP 2.0 Memory Interface request directly against the
+    /// isolated experiment Space under owner authority.
+    pub async fn memory_request(
+        &self,
+        namespace: &str,
+        request: anda_kip::memory::binding::Request,
+    ) -> Result<anda_kip::memory::binding::Response, BoxError> {
+        let guard = self.lock_run().await?;
+        let run = guard.as_ref().ok_or("experiment is closed")?;
+        quiescent(run).await?;
+        self.interruptible(async { Ok(run.space.memory_request(namespace, true, request).await) })
+            .await
+    }
+
+    /// Import a verified KIP 2.0 Cognitive Capsule into the isolated experiment
+    /// Space, optionally mapping source draft vocabulary symbols.
+    pub async fn import_capsule(
+        &self,
+        capsule: &anda_kip::Capsule,
+        isolate: bool,
+        symbols: &[anda_cognitive_nexus::capsule::SymbolMapping],
+    ) -> Result<serde_json::Value, BoxError> {
+        let guard = self.lock_run().await?;
+        let run = guard.as_ref().ok_or("experiment is closed")?;
+        quiescent(run).await?;
+        let report = run
+            .space
+            .memory
+            .nexus()
+            .system_session()
+            .import_capsule_mapped(
+                anda_cognitive_nexus::nexus::DEFAULT_SPACE,
+                capsule,
+                isolate,
+                symbols,
+            )
+            .await
+            .map_err(|err| format!("capsule import failed: {err}"))?;
+        Ok(report.to_json(false))
+    }
+
+    /// Raise or adjust the isolated experiment Space's storage tier so long
+    /// multi-hundred-observation benchmark runs do not hit default tier-1 caps.
+    pub async fn set_tier(&self, tier: u32) -> Result<(), BoxError> {
+        let guard = self.lock_run().await?;
+        let run = guard.as_ref().ok_or("experiment is closed")?;
+        quiescent(run).await?;
+        run.space
+            .admin_update_tier(tier, run.space.clock.now_ms())
+            .await?;
+        Ok(())
+    }
+
     pub async fn advance_to(&self, now_ms: u64) -> Result<(), BoxError> {
         let guard = self.lock_run().await?;
         let run = guard.as_ref().ok_or("experiment is closed")?;

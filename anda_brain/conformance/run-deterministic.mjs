@@ -1,4 +1,4 @@
-// Runs the full `interface` (21 vectors) and `reliability` (17 vectors) suites
+// Runs the full `interface` (22 vectors) and `reliability` (17 vectors) suites
 // against the real `anda_brain` engine adapter through KIP's conformance runner.
 //
 //   KIP_ROOT=/abs/path/KIP ANDA_BRAIN_BIN=/abs/path/target/release/anda_brain node run-deterministic.mjs
