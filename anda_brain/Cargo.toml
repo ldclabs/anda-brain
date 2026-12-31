@@ -5,7 +5,6 @@ version = "0.16.0"
 description.workspace = true
 edition.workspace = true
 repository.workspace = true
-homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
 license.workspace = true

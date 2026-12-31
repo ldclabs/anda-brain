@@ -5,7 +5,6 @@ members = ["anda_brain"]
 [workspace.package]
 description = "🧠 Anda Brain (大脑) — Autonomous Graph Memory for AI Agents"
 repository = "https://github.com/ldclabs/anda-brain"
-homepage = "https://github.com/ldclabs/anda-brain"
 keywords = [
   "knowledge-graph",
   "persistent-memory",

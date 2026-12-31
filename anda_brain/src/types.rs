@@ -1572,7 +1572,7 @@ impl SelfTestReport {
     /// Fraction of tested memories that search could surface; `None` when
     /// nothing was tested.
     pub fn groundability(&self) -> Option<f64> {
-        (self.tested > 0).then(|| self.grounded as f64 / self.tested as f64)
+        (self.tested > 0).then_some(self.grounded as f64 / self.tested as f64)
     }
 }
 

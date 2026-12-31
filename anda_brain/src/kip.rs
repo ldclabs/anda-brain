@@ -60,7 +60,7 @@ pub fn request(command: impl Into<String>) -> Request {
 /// Renders a KIP string literal with backslashes and quotes escaped.
 /// The crate's single escaping implementation — reuse it instead of
 /// inlining `.replace()` chains that can drift apart.
-#[cfg(any(test, feature = "autonomous"))]
+#[cfg(any(test, feature = "autonomous", feature = "experiments"))]
 pub fn string_literal(value: &str) -> String {
     format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
 }

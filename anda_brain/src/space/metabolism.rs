@@ -150,7 +150,7 @@ impl Space {
     /// counters, derived rates, graph counts, and the latest module reports.
     pub async fn memory_status(&self) -> MemoryStatus {
         fn ratio(numerator: u64, denominator: u64) -> Option<f64> {
-            (denominator > 0).then(|| numerator as f64 / denominator as f64)
+            (denominator > 0).then_some(numerator as f64 / denominator as f64)
         }
 
         let metrics: MemoryMetrics = self
@@ -187,7 +187,7 @@ impl Space {
             ),
             correction_rate: ratio(metrics.corrections, metrics.recalls_completed),
             avg_uncertainty: (metrics.uncertainty_reports > 0)
-                .then(|| metrics.uncertainty_sum / metrics.uncertainty_reports as f64),
+                .then_some(metrics.uncertainty_sum / metrics.uncertainty_reports as f64),
             maintenance_tokens_per_recall: ratio(maintenance_tokens, metrics.recalls_completed),
             metrics,
             graph,
