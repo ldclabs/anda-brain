@@ -31,10 +31,9 @@
 //! back out of `LIST TYPES` / `LIST PREDICATES` rather than kept in a second
 //! place that could disagree with it.
 
-use crate::engine_memory::MemoryManagement;
 use anda_cognitive_nexus::CognitiveNexus;
 use anda_core::{BoxError, FunctionDefinition, Resource, Tool, ToolEffect, ToolOutput};
-use anda_engine::context::BaseCtx;
+use anda_engine::{context::BaseCtx, memory::MemoryManagement};
 use anda_kip::DefineKind;
 use serde::Deserialize;
 use serde_json::{Map, Value as Json, json};

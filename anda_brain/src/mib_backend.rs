@@ -1755,8 +1755,11 @@ impl MibMemoryBackendHost {
         // projects a closed, digest-verified `closure: "selective"` semantic Capsule (`urn:kip:2.0:schema:capsule`).
         const PERSISTED_MAX_BYTES: usize = 4040;
         const PERSISTED_MAX_TOKENS: usize = 1195;
-        let compact =
-            compact_capsule_for_persisted_state(capsule, PERSISTED_MAX_BYTES, PERSISTED_MAX_TOKENS)?;
+        let compact = compact_capsule_for_persisted_state(
+            capsule,
+            PERSISTED_MAX_BYTES,
+            PERSISTED_MAX_TOKENS,
+        )?;
         Ok(serde_json::to_string(&compact)?)
     }
 
@@ -1789,15 +1792,27 @@ impl MibMemoryBackendHost {
                         local_name
                     )))
                     .await?;
-                let desc = kip::ok_result(&d_resp)
-                    .and_then(|v| v["definition"]["description"].as_str())
+                let def = kip::ok_result(&d_resp).and_then(|v| v.get("definition"));
+                let desc = def
+                    .and_then(|d| d["description"].as_str())
                     .unwrap_or("Restored Space-local draft symbol.");
-                out.push(json!({
+                let mut item = json!({
                     "kind": kind_name,
                     "ref": sym_ref,
                     "local_name": local_name,
                     "description": desc,
-                }));
+                });
+                if kind_name == "PredicateType"
+                    && let Some(def) = def
+                {
+                    if def["functional"].as_bool() == Some(true) {
+                        item["functional"] = json!(true);
+                    }
+                    if let Some(fb) = def["functional_by"].as_str() {
+                        item["functional_by"] = json!(fb);
+                    }
+                }
+                out.push(item);
             }
         }
         Ok(out)
@@ -1851,9 +1866,17 @@ impl MibMemoryBackendHost {
                         local_name, desc
                     )
                 } else {
+                    let mut opts = vec![format!("description: {:?}", desc)];
+                    if def["functional"].as_bool() == Some(true) {
+                        opts.push("functional: true".into());
+                    }
+                    if let Some(fb) = def["functional_by"].as_str() {
+                        opts.push(format!("functional_by: {:?}", fb));
+                    }
                     format!(
-                        "DEFINE PREDICATE {:?} {{ description: {:?} }}",
-                        local_name, desc
+                        "DEFINE PREDICATE {:?} {{ {} }}",
+                        local_name,
+                        opts.join(", ")
                     )
                 };
                 let _ = run
@@ -2917,7 +2940,12 @@ fn strip_optional_record_fields(rec: &mut Value, externalize_evidence: bool) {
     obj.remove("key");
     obj.remove("aliases");
     obj.remove("canonical_id");
-    obj.remove("merged_into");
+    if obj
+        .get("merged_into")
+        .is_some_and(|v| v.is_null() || v.as_str() == Some(""))
+    {
+        obj.remove("merged_into");
+    }
     if obj
         .get("structural")
         .and_then(Value::as_object)
@@ -3018,6 +3046,13 @@ fn local_ref_id(v: &Value) -> Option<&str> {
 fn required_local_deps(rec: &Value) -> BTreeSet<String> {
     let mut refs = BTreeSet::new();
     match rec.get("kind").and_then(Value::as_str).unwrap_or("") {
+        "concept" => {
+            if rec["_system"]["state"].as_str() == Some("merged")
+                && let Some(id) = rec.get("merged_into").and_then(local_ref_id)
+            {
+                refs.insert(id.to_string());
+            }
+        }
         "proposition" => {
             for field in ["subject", "object"] {
                 if let Some(id) = rec.get(field).and_then(local_ref_id) {
@@ -3202,33 +3237,15 @@ pub fn compact_capsule_for_persisted_state(
     // Tier 1: Drop Activity, purged/invalidated records, and internal memory_scope handles;
     // strip optional view metadata and externalize inline Evidence payloads.
     capsule.payload.manifest.closure = "selective".into();
-    capsule
-        .payload
-        .handling
-        .extra
-        .retain(|k, _| k == DRAFT_HANDLING_KEY);
-    if let Some(defs) = capsule
-        .payload
-        .handling
-        .extra
-        .get_mut(DRAFT_HANDLING_KEY)
-        .and_then(Value::as_array_mut)
-    {
-        for d in defs {
-            if let Some(obj) = d.as_object_mut() {
-                obj.insert("description".into(), Value::String("Draft".into()));
-            }
-        }
-    }
 
     let mut cleaned: Vec<Value> = Vec::new();
     for mut rec in std::mem::take(&mut capsule.payload.records.0) {
         let kind = rec.get("kind").and_then(Value::as_str).unwrap_or_default();
         let purged = rec["_system"]["state"].as_str() == Some("purged");
-        let invalidated = rec["_system"]["recording_validity"]["status"].as_str()
-            == Some("invalidated");
-        let scope_handle = kind == "concept"
-            && rec["attributes"]["event_class"].as_str() == Some("memory_scope");
+        let invalidated =
+            rec["_system"]["recording_validity"]["status"].as_str() == Some("invalidated");
+        let scope_handle =
+            kind == "concept" && rec["attributes"]["event_class"].as_str() == Some("memory_scope");
         if kind == "activity" || purged || invalidated || scope_handle {
             continue;
         }
@@ -3911,6 +3928,29 @@ mod tests {
             .unwrap();
         assert!(kip::succeeded(&sup_resp), "{sup_resp:?}");
 
+        // Also seed a merged Concept alias referenced by an Assertion so compact Capsule
+        // projection proves `merged_into` survives compaction and restores as `merged`
+        // rather than resurrecting as `active`.
+        let merge_seed = run
+            .brain
+            .execute_fixture(KipRequest::single(
+                r#"MUTATE {
+                    CREATE CONCEPT ?alias { TYPE "Person" NAME "Sofia Alias" }
+                    UPSERT CONCEPT ?sofia { MATCH { type: "Person", key: "person:sofia" } }
+                    UPSERT CONCEPT ?lyra { MATCH { type: "Project", key: "proj:lyra" } }
+                    ASSERT (?alias, "main_project", ?lyra) {
+                        by: ?alias,
+                        mode: "stated",
+                        stance: "support",
+                        at: "2026-01-01T09:07:00.000Z"
+                    }
+                    MERGE CONCEPT ?alias INTO ?sofia
+                }"#,
+            ))
+            .await
+            .unwrap();
+        assert!(kip::succeeded(&merge_seed), "{merge_seed:?}");
+
         // 1. 2-hop retrieval: querying ONLY "Sofia" + "timezone" must retrieve BOTH hops!
         let (ret_code, ret) = host
             .dispatch(
@@ -4065,6 +4105,39 @@ mod tests {
             "post-compact-restore 2-hop retrieve missed Meridian zone:\nstate={state_str}\nret2={ret2}"
         );
 
+        let compact_parsed = anda_cognitive_nexus::capsule::parse(state_str).unwrap();
+        let alias_rec = compact_parsed
+            .payload
+            .records
+            .0
+            .iter()
+            .find(|r| r["name"] == "Sofia Alias")
+            .expect("merged alias should survive Tier-1 compact Capsule projection");
+        assert_eq!(alias_rec["_system"]["state"], "merged", "{alias_rec}");
+        assert!(
+            alias_rec["merged_into"]["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("C-")),
+            "merged_into target must survive compact Capsule projection: {alias_rec}"
+        );
+
+        let run2 = host.runs.lock().await.get("run_c2").cloned().unwrap();
+        let active_alias = run2
+            .brain
+            .execute_fixture(KipRequest::single(
+                r#"FIND(?c.id) WHERE { ?c CONCEPT {name: "Sofia Alias"} } LIMIT 1"#,
+            ))
+            .await
+            .unwrap();
+        assert!(kip::succeeded(&active_alias), "{active_alias:?}");
+        assert_eq!(
+            kip::ok_result(&active_alias)
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(0),
+            "merged Concept must not resurrect as active after compact Capsule restore: {active_alias:?}"
+        );
+
         // 4. Tier-2 tight-budget projection (`max_tokens = 850`) + tampered empty-Capsule rejection.
         let parsed_cap = anda_cognitive_nexus::capsule::parse(state_str).unwrap();
         let tier2_cap = compact_capsule_for_persisted_state(parsed_cap, 4040, 850).unwrap();
@@ -4094,7 +4167,10 @@ mod tests {
                 Some("restore"),
             )
             .await;
-        assert_eq!(t2_code, 200, "Tier-2 compact capsule restore failed: {t2_res}");
+        assert_eq!(
+            t2_code, 200,
+            "Tier-2 compact capsule restore failed: {t2_res}"
+        );
 
         // An empty-record Capsule with a tampered digest MUST fail digest verification (400).
         let mut tampered_empty = compact_capsule_for_persisted_state(tier2_cap, 4040, 10).unwrap();
@@ -4125,6 +4201,9 @@ mod tests {
                 Some("restore"),
             )
             .await;
-        assert_eq!(bad_code, 400, "tampered empty-record Capsule must be rejected");
+        assert_eq!(
+            bad_code, 400,
+            "tampered empty-record Capsule must be rejected"
+        );
     }
 }

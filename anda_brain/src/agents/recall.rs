@@ -1,6 +1,3 @@
-use crate::engine_memory::{
-    KipArgs, MemoryManagement, MemoryReadonly, READONLY_FUNCTION_DEFINITION,
-};
 use anda_core::{
     Agent, AgentContext, AgentOutput, BoxError, CompletionRequest, Document, FunctionDefinition,
     Json, Message, ModelEffort, Resource, StateFeatures, Tool, ToolEffect, ToolOutput,
@@ -11,7 +8,10 @@ use anda_engine::{
     context::{AgentCtx, BaseCtx},
     extension::note::try_load_notes,
     local_date_hour,
-    memory::{Conversation, ConversationRef, ConversationStatus, Conversations},
+    memory::{
+        Conversation, ConversationRef, ConversationStatus, Conversations, KipArgs,
+        MemoryManagement, MemoryReadonly, READONLY_FUNCTION_DEFINITION,
+    },
     unix_ms,
 };
 use parking_lot::RwLock;

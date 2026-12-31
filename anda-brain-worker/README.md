@@ -42,7 +42,7 @@ Brain API 保持可用。两个适配器现在还在 `memory_basic` 级别提供
 
 ## Worker 开发依赖
 
-Worker 从 npm 安装 `@ldclabs/kip-do` 0.15。CI 使用 Node.js 24 运行以下命令。
+Worker 从 npm 安装 `@ldclabs/kip-do` 0.16。CI 使用 Node.js 24 运行以下命令。
 
 ```bash
 pnpm install --frozen-lockfile

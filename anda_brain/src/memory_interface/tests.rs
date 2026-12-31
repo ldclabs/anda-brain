@@ -2566,6 +2566,158 @@ async fn semantic_forget_purges_activity_outputs_and_orphaned_choice_concepts() 
 }
 
 #[tokio::test]
+async fn semantic_forget_preserves_shared_domain_concepts_and_unrelated_claims() {
+    let f = fixture("mi_forget_shared_domain").await;
+    let defs = anda_kip::execute_request(
+        f.space.memory.nexus().as_ref(),
+        &crate::kip::request(
+            r#"DEFINE CONCEPT TYPE "Project" { description: "Software project." }"#,
+        ),
+    )
+    .await;
+    assert!(crate::kip::succeeded(&defs), "{defs:?}");
+    let pred_def = anda_kip::execute_request(
+        f.space.memory.nexus().as_ref(),
+        &crate::kip::request(
+            r#"DEFINE PREDICATE "uses_setting" { description: "Project configuration setting." }"#,
+        ),
+    )
+    .await;
+    assert!(crate::kip::succeeded(&pred_def), "{pred_def:?}");
+
+    // First observation creates a shared Project Concept listed in the extraction Activity's outputs.
+    let source1 = stage(
+        &f.space,
+        "shared-dom-1",
+        "Project Atlas uses temporary token tmp-991.",
+        "2026-10-01T00:00:00.000Z",
+    )
+    .await;
+    f.script.write(
+        r#"MUTATE {
+            UPSERT CONCEPT ?alice { MATCH {type: "Person", key: "alice"} SET FIELDS {name: "Alice"} }
+            UPSERT CONCEPT ?atlas { MATCH {type: "Project", key: "atlas"} SET FIELDS {name: "Atlas"} }
+            UPSERT CONCEPT ?secret { MATCH {type: "Choice", key: "tmp-991"} SET FIELDS {name: "tmp-991"} SET ATTRIBUTES {kind: "token"} }
+            ASSERT ?a (?atlas, "uses_setting", ?secret) {
+                by: ?alice, mode: "stated", evidence: :msg1, at: "2026-10-01T00:00:00.000Z"
+            }
+            CREATE ACTIVITY ?act {
+                SET FIELDS {activity_class: "extraction", status: "completed"}
+                SET STRUCTURAL {("inputs", :msg1) ("outputs", ?atlas) ("outputs", ?secret) ("outputs", ?a)}
+            }
+        }"#,
+    );
+    f.script.done();
+    let obs1 = f
+        .space
+        .memory_request(
+            NS,
+            true,
+            request(
+                "observe",
+                Some("obs:sd1"),
+                None,
+                json!({"source_ref": source1}),
+            ),
+        )
+        .await;
+    let p1 = wait_available(&f.space, &obs1.receipt.unwrap().receipt_ref).await;
+    assert_eq!(p1.phase, Phase::Available, "{p1:?}");
+    assert_eq!(p1.disposition, Some(wire::Disposition::Formed), "{p1:?}");
+
+    // Second unrelated observation attaches a durable claim to the same shared Project Concept.
+    let source2 = stage(
+        &f.space,
+        "shared-dom-2",
+        "Project Atlas uses Rust.",
+        "2026-10-02T00:00:00.000Z",
+    )
+    .await;
+    f.script.write(
+        r#"MUTATE {
+            UPSERT CONCEPT ?alice { MATCH {type: "Person", key: "alice"} SET FIELDS {name: "Alice"} }
+            UPSERT CONCEPT ?atlas { MATCH {type: "Project", key: "atlas"} SET FIELDS {name: "Atlas"} }
+            UPSERT CONCEPT ?lang { MATCH {type: "Choice", key: "rust"} SET FIELDS {name: "rust"} SET ATTRIBUTES {kind: "language"} }
+            ASSERT (?atlas, "uses_setting", ?lang) {
+                by: ?alice, mode: "stated", evidence: :msg1, at: "2026-10-02T00:00:00.000Z"
+            }
+        }"#,
+    );
+    f.script.done();
+    let obs2 = f
+        .space
+        .memory_request(
+            NS,
+            true,
+            request(
+                "observe",
+                Some("obs:sd2"),
+                None,
+                json!({"source_ref": source2}),
+            ),
+        )
+        .await;
+    let p2 = wait_available(&f.space, &obs2.receipt.unwrap().receipt_ref).await;
+    assert_eq!(p2.phase, Phase::Available, "{p2:?}");
+    assert_eq!(p2.disposition, Some(wire::Disposition::Formed), "{p2:?}");
+
+    let setting_claims = async |option: &str| {
+        let response = f
+            .space
+            .execute_kip_readonly(crate::kip::request_with(
+                r#"FIND(?a) WHERE { ?o {key: :key} ?p (?u, "uses_setting", ?o) ?a ASSERTION {proposition: ?p} }"#,
+                crate::kip::param("key", option),
+            ))
+            .await
+            .unwrap();
+        crate::kip::ok_result(&response)
+            .and_then(Json::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+
+    let secret_rows = setting_claims("tmp-991").await;
+    let target_assertion = secret_rows[0]["id"].as_str().unwrap().to_string();
+    let forgot = f
+        .space
+        .memory_request(
+            NS,
+            true,
+            request(
+                "forget",
+                Some("forget:sd1"),
+                None,
+                json!({"target_ref": target_assertion, "mode": "semantic"}),
+            ),
+        )
+        .await;
+    assert_eq!(forgot.status, Status::Partial, "{forgot:?}");
+    assert_eq!(forgot.result.as_ref().unwrap()["status"], "partial");
+
+    // The secret claim and orphaned Choice are erased, while shared Project Atlas and its unrelated claim remain active.
+    assert!(setting_claims("tmp-991").await.is_empty());
+    assert_eq!(setting_claims("rust").await.len(), 1);
+    let concepts = f
+        .space
+        .execute_kip_readonly(crate::kip::request(
+            "FIND(?c.name) WHERE { ?c CONCEPT {} } LIMIT 50",
+        ))
+        .await
+        .unwrap();
+    let names: Vec<String> = crate::kip::ok_result(&concepts)
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    assert!(names.iter().any(|n| n == "Atlas"), "{names:?}");
+    assert!(names.iter().any(|n| n == "rust"), "{names:?}");
+    assert!(!names.iter().any(|n| n == "tmp-991"), "{names:?}");
+    f.space.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn belief_slot_trace_populates_readable_accepted_proposition_items() {
     let f = fixture("mi_belief_slot_citation").await;
     let created = anda_kip::execute_request(

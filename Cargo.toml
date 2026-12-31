@@ -34,7 +34,7 @@ axum = { version = "0.8", features = [
   "query",
 ], default-features = true }
 anda_core = "0.19"
-anda_engine = "0.22"
+anda_engine = "0.23"
 anda_object_store = "0.15"
 anda_db = { version = "0.15", features = ["full"] }
 anda_db_tfs = { version = "0.15", features = ["full"] }
@@ -68,7 +68,7 @@ tower-http = { version = "0.7", features = ["compression-gzip", "cors"] }
 # patch releases only. A release that changes the encoding needs a new identity.
 tiktoken-rs = "0.12.1"
 # 0.1.49 made mimalloc v3 the default (the `v3` feature is gone; `v2` opts back).
-mimalloc = { version = "0.1.52" }
+mimalloc = { version = "3.7.3" }
 rand = "0.10"
 rmcp = { version = "3.17", features = [
   "macros",
@@ -84,15 +84,15 @@ schemars = "1"
 [patch.crates-io]
 # anda_core = { path = "../anda/anda_core" }
 # anda_engine = { path = "../anda/anda_engine" }
-anda_cognitive_nexus = { path = "../anda-db/rs/anda_cognitive_nexus" }
-anda_db = { path = "../anda-db/rs/anda_db" }
-anda_db_btree = { path = "../anda-db/rs/anda_db_btree" }
-anda_db_derive = { path = "../anda-db/rs/anda_db_derive" }
-anda_db_hnsw = { path = "../anda-db/rs/anda_db_hnsw" }
-anda_db_schema = { path = "../anda-db/rs/anda_db_schema" }
-anda_db_tfs = { path = "../anda-db/rs/anda_db_tfs" }
-anda_object_store = { path = "../anda-db/rs/anda_object_store" }
-anda_kip = { path = "../anda-db/rs/anda_kip" }
+# anda_cognitive_nexus = { path = "../anda-db/rs/anda_cognitive_nexus" }
+# anda_db = { path = "../anda-db/rs/anda_db" }
+# anda_db_btree = { path = "../anda-db/rs/anda_db_btree" }
+# anda_db_derive = { path = "../anda-db/rs/anda_db_derive" }
+# anda_db_hnsw = { path = "../anda-db/rs/anda_db_hnsw" }
+# anda_db_schema = { path = "../anda-db/rs/anda_db_schema" }
+# anda_db_tfs = { path = "../anda-db/rs/anda_db_tfs" }
+# anda_object_store = { path = "../anda-db/rs/anda_object_store" }
+# anda_kip = { path = "../anda-db/rs/anda_kip" }
 
 [profile.dev.package."*"]
 # Shrink dependency code and unwind tables so macOS debug builds fit the

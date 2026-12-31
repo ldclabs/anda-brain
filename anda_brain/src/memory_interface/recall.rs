@@ -488,7 +488,7 @@ impl Space {
     }
 
     async fn read_still_holds(&self, tool: &crate::assess::ToolTrace) -> bool {
-        use crate::engine_memory::{KipArgs, MemoryReadonly};
+        use anda_engine::memory::{KipArgs, MemoryReadonly};
         use anda_kip::OperationStatus::Succeeded;
 
         if tool.is_error == Some(true) {

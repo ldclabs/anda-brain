@@ -40,16 +40,14 @@ write KIP directly.
 The service tracks KIP `3907db7` and `kip://profiles/cognitive-memory@2.0.0`
 (content digest `sha256:d28de430…`; the draft rewrote 2.0.0 in place, so only the
 digest names a revision). It uses AndaDB 0.15, KIP 0.17, Cognitive Nexus 0.18,
-`anda_core` 0.19 and `anda_engine` 0.22 (with local `[patch.crates-io]` path
-overrides to sibling `../anda-db` until 0.17/0.18 publish). The engine's
+`anda_core` 0.19 and `anda_engine` 0.23 from crates.io. The engine's
 `tool_call` returns the tool output and `handoff` queues its own continuation
 prompt. The reference supplement is generated from the locked `anda_kip`.
 `scripts/sync-kip-reference.mjs` checks the source against `Cargo.lock`.
 
 `tiktoken-rs` is held to 0.12.x. The Recall
 tokenizer identity `o200k_base@tiktoken-rs-0.12` names that line, and `…-0.12.0`
-stays accepted. The Worker uses `@ldclabs/kip-do` 0.16 (linked locally from
-`../anda-db/ts/kip-do` via `pnpm-workspace.yaml` overrides until published). The
+stays accepted. The Worker uses `@ldclabs/kip-do` 0.16 from npm. The commented
 `[patch.crates-io]` block in `Cargo.toml` is for developing against sibling
 `anda-db` / `anda` checkouts: enable the shared DB/KIP stack together and verify one
 type identity with Cargo metadata.

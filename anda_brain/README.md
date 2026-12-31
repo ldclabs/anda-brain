@@ -16,7 +16,7 @@ language over REST or MCP; they never write KIP.
 
 This checkout tracks KIP `3907db7` and `kip://profiles/cognitive-memory@2.0.0`
 (content digest `sha256:d28de430…`). It uses AndaDB 0.15, KIP 0.17,
-Cognitive Nexus 0.18, `anda_core` 0.19, `anda_engine` 0.22 and `rmcp` 3.17.
+Cognitive Nexus 0.18, `anda_core` 0.19, `anda_engine` 0.23 and `rmcp` 3.17.
 `Cargo.lock` records the resolved versions.
 
 For a known Concept, send `input: {"target_ref":"C-1","mode":"answer"}` with no query. The host reads incoming and outgoing claims in one bounded plan, with final belief and visible Evidence. It honors `scope`, `time`, and `after` without a planning model call.

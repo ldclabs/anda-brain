@@ -1,4 +1,3 @@
-use crate::engine_memory::MemoryManagement;
 use anda_core::{
     Agent, AgentContext, AgentOutput, BoxError, CompletionRequest, Document, Message, Resource,
     StateFeatures,
@@ -8,7 +7,7 @@ use anda_engine::{
     context::AgentCtx,
     extension::note::NoteTool,
     local_date_hour,
-    memory::{Conversation, ConversationRef, ConversationStatus, Conversations},
+    memory::{Conversation, ConversationRef, ConversationStatus, Conversations, MemoryManagement},
     unix_ms,
 };
 use parking_lot::RwLock;

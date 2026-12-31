@@ -230,7 +230,7 @@ impl RecallReceipts {
             action_ready: false,
         };
         for tool in trace.tools {
-            if tool.name == crate::engine_memory::MemoryReadonly::NAME
+            if tool.name == anda_engine::memory::MemoryReadonly::NAME
                 && tool.is_error != Some(true)
                 && let Some(output) = tool.output
             {

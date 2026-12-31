@@ -1106,6 +1106,13 @@ impl Space {
             }
         }
 
+        let is_owned_narrative = |type_name: &str| {
+            matches!(
+                type_name,
+                "Event" | "Insight" | "Experience" | "ExperienceStep" | "Commitment" | "SleepTask"
+            )
+        };
+
         let mut queue: Vec<(String, bool)> =
             seed_evidence.iter().map(|id| (id.clone(), false)).collect();
         let mut visited: BTreeSet<(String, bool)> = BTreeSet::new();
@@ -1126,10 +1133,10 @@ impl Space {
                 match &cur_el {
                     Element::Concept(c) => {
                         let type_name = c.schema_ref.rsplit('/').next().unwrap_or("");
-                        if type_name == "Choice" {
-                            candidate_choices.insert(cur_id.clone());
-                        } else if !matches!(type_name, "Person" | "Organization" | "SelfModel") {
+                        if is_owned_narrative(type_name) {
                             owned_dependents.insert(cur_id.clone());
+                        } else if !matches!(type_name, "Person" | "Organization" | "SelfModel") {
+                            candidate_choices.insert(cur_id.clone());
                         }
                     }
                     Element::Activity(act) => {
@@ -1179,10 +1186,7 @@ impl Space {
                         }
                     }
                     Element::Concept(c) => {
-                        if matches!(
-                            c.schema_ref.rsplit('/').next(),
-                            Some("Event" | "Insight" | "Experience" | "Commitment" | "SleepTask")
-                        ) {
+                        if is_owned_narrative(c.schema_ref.rsplit('/').next().unwrap_or("")) {
                             owned_dependents.insert(rid.clone());
                             queue.push((rid, false));
                         }

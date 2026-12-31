@@ -134,7 +134,7 @@ export class MemoryLedger {
       throw new MemoryError('ResultLimitExceeded', `a staged source is at most ${MAX_SOURCE_BYTES} bytes`)
     }
     const kind = input.kind ?? 'message'
-    if (!['message', 'tool_trace', 'artifact'].includes(kind)) throw new MemoryError('InvalidRequestEnvelope', 'unknown source kind')
+    if (!['message', 'tool_trace', 'document', 'artifact'].includes(kind)) throw new MemoryError('InvalidRequestEnvelope', 'unknown source kind')
     if (input.order) {
       const order = input.order
       if (typeof order.stream_ref !== 'string' || !order.stream_ref || typeof order.event_ref !== 'string' || !order.event_ref ||

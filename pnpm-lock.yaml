@@ -4,17 +4,13 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
-overrides:
-  '@ldclabs/kip-lang': file:../KIP/packages/kip-lang
-  '@ldclabs/kip-do': file:../anda-db/ts/kip-do
-
 importers:
 
   anda-brain-worker:
     dependencies:
       '@ldclabs/kip-do':
-        specifier: file:../../anda-db/ts/kip-do
-        version: file:../anda-db/ts/kip-do
+        specifier: ^0.16.0
+        version: 0.16.0
     devDependencies:
       '@cloudflare/vitest-plugin':
         specifier: ^1.10.2
@@ -587,12 +583,12 @@ packages:
   '@jridgewell/trace-mapping@0.3.9':
     resolution: {integrity: sha512-3Belt6tdc8bPgAtbcmdtNJlirVoTmEb5e2gC94PnkwEW9jI6CAHUeoG85tjWP5WquqfavoMtMwiG4P926ZKKuQ==}
 
-  '@ldclabs/kip-do@file:../anda-db/ts/kip-do':
-    resolution: {directory: ../anda-db/ts/kip-do, type: directory}
+  '@ldclabs/kip-do@0.16.0':
+    resolution: {integrity: sha512-xtGw237lLsQvuLV42+r8NS6zopDkfh+hQGvIl/yqwzbbsUWqRGtc+bWWfSDx6bjPMpZTDcJmgvx27wIarEgtNw==}
     engines: {node: '>=20'}
 
-  '@ldclabs/kip-lang@file:../KIP/packages/kip-lang':
-    resolution: {directory: ../KIP/packages/kip-lang, type: directory}
+  '@ldclabs/kip-lang@2.6.0':
+    resolution: {integrity: sha512-3YAUzR3DFXvZ7Jgs174v7FyEfgA2N5UojN1sjqrkmOFqiNEB3jEKGFXocfmhsxOnBzsKt+EOD+RZzaqOhfm3Bg==}
     engines: {node: '>=18'}
 
   '@oxc-project/types@0.160.0':
@@ -889,8 +885,8 @@ packages:
       ajv:
         optional: true
 
-  ajv@8.20.0:
-    resolution: {integrity: sha512-Thbli+OlOj+iMPYFBVBfJ3OmCAnaSyNn4M1vz9T6Gka5Jt9ba/HIR56joy65tY6kx/FCF5VXNB819Y7/GUrBGA==}
+  ajv@8.21.0:
+    resolution: {integrity: sha512-Eyl0v5TPG03C86vR1zCZ0FWzVkgnLBKhjRcw9UgatB4nKgQtjdyJkfz2ZZtELcr8Mi/8hYgaHs8dDN5vRkwgTA==}
 
   assertion-error@2.0.1:
     resolution: {integrity: sha512-Izi8RQcffqCeNVgFigKli1ssklIbpHnCYc6AknXGYoB6grJqyeby7jv12JUQgmTAnIDnbck1uxksT4dzN3PWBA==}
@@ -987,8 +983,8 @@ packages:
     resolution: {integrity: sha512-KfYbmpRm0VbLjEvVa9yGwCi9GI34xvi7A/HXYWQO65CSD2u3MczUJSuwXKFIxlGsgBQizV9q5J9NHj4VG0n+pA==}
     engines: {node: '>=12.0.0'}
 
-  fast-deep-equal@3.1.3:
-    resolution: {integrity: sha512-f3qQ9oQy9j2AhBe/H9VC91wLmKBCCU/gDOnKNAYG5hswO7BLKj09Hc5HYNz9cGI++xlpDCIgDaitVs03ATR84Q==}
+  fast-deep-equal@3.1.5:
+    resolution: {integrity: sha512-FtbypQDYF6ec2oKHa0VSv9i/6OLyorn5YhL0q72e4VVu8Inec6UaCbRBhvEVluXXr6JO3Y/612ajh9VnS1N2wQ==}
 
   fast-uri@3.1.9:
     resolution: {integrity: sha512-hS/0Wt3Ya043oKXs0sIxrMpKQITXhMLIrVAKKXi4gozGC9v7YRWVnXIZzjNPTO02M9BdxLCWqK1yRXgNziVyJQ==}
@@ -1738,13 +1734,13 @@ snapshots:
       '@jridgewell/resolve-uri': 3.1.3
       '@jridgewell/sourcemap-codec': 1.6.0
 
-  '@ldclabs/kip-do@file:../anda-db/ts/kip-do':
+  '@ldclabs/kip-do@0.16.0':
     dependencies:
-      '@ldclabs/kip-lang': file:../KIP/packages/kip-lang
-      ajv: 8.20.0
-      ajv-formats: 3.0.1(ajv@8.20.0)
+      '@ldclabs/kip-lang': 2.6.0
+      ajv: 8.21.0
+      ajv-formats: 3.0.1(ajv@8.21.0)
 
-  '@ldclabs/kip-lang@file:../KIP/packages/kip-lang': {}
+  '@ldclabs/kip-lang@2.6.0': {}
 
   '@oxc-project/types@0.160.0': {}
 
@@ -1919,13 +1915,13 @@ snapshots:
     dependencies:
       humanize-ms: 1.2.1
 
-  ajv-formats@3.0.1(ajv@8.20.0):
+  ajv-formats@3.0.1(ajv@8.21.0):
     optionalDependencies:
-      ajv: 8.20.0
+      ajv: 8.21.0
 
-  ajv@8.20.0:
+  ajv@8.21.0:
     dependencies:
-      fast-deep-equal: 3.1.3
+      fast-deep-equal: 3.1.5
       fast-uri: 3.1.9
       json-schema-traverse: 1.0.0
       require-from-string: 2.0.2
@@ -2063,7 +2059,7 @@ snapshots:
 
   expect-type@1.4.0: {}
 
-  fast-deep-equal@3.1.3: {}
+  fast-deep-equal@3.1.5: {}
 
   fast-uri@3.1.9: {}
 

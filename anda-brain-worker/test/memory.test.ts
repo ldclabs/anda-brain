@@ -83,13 +83,23 @@ describe('Memory Interface', () => {
     const runtime = testEnv(new FakeAi([]))
     const space = uniqueSpace('mi-wire')
     for (const input of [
-      { mode: 'resume' }, { mode: 'attention', time: {} },
+      { mode: 'answer' }, { mode: 'action' }, { mode: 'attention', time: {} },
       { mode: 'attention', after: ['r1', 'r1'] }, { target_ref: 42 },
       { mode: 'attention', goal: 'x'.repeat(4097) }, { query: ' \n\t ' },
     ]) {
       const result = await memory(runtime, space, { operation: 'recall', input })
       expect(result.error?.code).toBe('InvalidRequestEnvelope')
     }
+    const resume = await memory(runtime, space, { operation: 'recall', input: { mode: 'resume' } })
+    expect(resume.error).toBeUndefined()
+    expect(resume.status).toBe('succeeded')
+    expect(resume.result.coverage.complete).toBe(true)
+    const stagedDoc = await memory(runtime, space, {
+      operation: 'stage', idempotency_key: 'stage:doc', input: { kind: 'document', content: 'Release checklist' },
+    })
+    expect(stagedDoc.error).toBeUndefined()
+    expect(stagedDoc.status).toBe('succeeded')
+    expect(stagedDoc.result.source_ref).toMatch(/^src-/)
     const result = await memory(runtime, space, {
       operation: 'recall', request_id: '🌏'.repeat(1024), input: { mode: 'attention' },
     })

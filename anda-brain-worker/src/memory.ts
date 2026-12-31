@@ -173,7 +173,7 @@ async function recall(env: Env, brain: BrainRpc, _spaceId: string, request: Memo
   const deadline = Date.now() + (request.budget?.deadline_ms ?? DEFAULT_DEADLINE_MS)
   const mode = input.mode ?? 'answer'
   const entity = input.target_ref !== undefined && input.query === undefined &&
-    (mode === 'answer' || mode === 'action') && tryParseElementId(input.target_ref)?.kind === 'Concept'
+    (mode === 'answer' || mode === 'action' || mode === 'resume') && tryParseElementId(input.target_ref)?.kind === 'Concept'
     ? input.target_ref : undefined
   if (input.target_ref !== undefined && entity === undefined) {
     // An expansion has its own budget (MI §6).
@@ -203,7 +203,7 @@ async function recall(env: Env, brain: BrainRpc, _spaceId: string, request: Memo
   }
   let cited: string[] = []
   let summary: string | undefined
-  let evidenceComplete = mode === 'attention'
+  let evidenceComplete = mode === 'attention' || (mode === 'resume' && !input.query)
   if (mode !== 'attention' && input.query) {
     try {
       const remaining = deadline - Date.now()

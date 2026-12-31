@@ -4,13 +4,12 @@
 //! with the document; the latest protected digest event retains claim ownership
 //! and versioned citations for subsequent reconciliation.
 
-use crate::engine_memory::MemoryManagement;
 use anda_core::{BoxError, CompletionFeatures, CompletionRequest, Usage};
 use anda_db::{
     query::{Filter, Fv, Query, RangeQuery},
     schema::Json,
 };
-use anda_engine::{context::AgentCtx, model::Models};
+use anda_engine::{context::AgentCtx, memory::MemoryManagement, model::Models};
 use anda_kip::Request;
 use serde::{Deserialize, Serialize};
 use serde_json::json;

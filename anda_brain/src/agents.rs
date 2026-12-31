@@ -4,7 +4,6 @@ mod processing;
 pub mod prompts;
 mod recall;
 
-use crate::engine_memory::{KipArgs, MemoryManagement};
 use anda_core::{
     AgentOutput, BoxError, ContentPart, Document, FunctionDefinition, Json, Message, Principal,
     Resource, Tool, ToolEffect, ToolGroupInfo, ToolOutput, ToolPresentation, ToolStats, Usage,
@@ -13,7 +12,7 @@ use anda_db::{collection::Collection, schema::DocumentId};
 use anda_engine::{
     context::{AgentCtx, BaseCtx, COMPACTION_CONTINUE_PROMPT, CompletionRunner},
     extension::{note::NoteContextConfig, shell::preview_output},
-    memory::{Conversation, ConversationStatus, PrunedMessage},
+    memory::{Conversation, ConversationStatus, KipArgs, MemoryManagement, PrunedMessage},
     unix_ms,
 };
 use anda_kip::Response;
