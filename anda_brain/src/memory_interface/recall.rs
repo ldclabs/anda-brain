@@ -434,11 +434,7 @@ impl Space {
             {
                 return Some(status);
             }
-            let inputs = act["inputs"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-            if inputs.is_empty() && evidence_ids.is_empty() {
-                return Some(status);
-            }
-            for input in inputs {
+            for input in act["inputs"].as_array().into_iter().flatten() {
                 let Some(inp_id) = reference_id(input) else {
                     return Some(status);
                 };
@@ -451,6 +447,10 @@ impl Space {
             }
         }
 
+        // No source to check is not a source that checked out.
+        if evidence_ids.is_empty() {
+            return Some(status);
+        }
         for ev_id in &evidence_ids {
             let Some(ev) = self.cached_row(cache, ev_id, as_of).await else {
                 return Some("unverifiable".to_string());
@@ -1192,7 +1192,7 @@ impl Space {
         // prose first before dropping structured channel items (which would
         // mark channels incomplete and forfeit `action_eligible`).
         let mut selected = None;
-        if !summary.trim().is_empty() && !candidates.is_empty() {
+        if !summary.trim().is_empty() {
             for cap in [4096, 1536, 640, 256] {
                 if let Some(pair) = fitting_at(candidates.len(), cap)? {
                     selected = Some((candidates.len(), pair));

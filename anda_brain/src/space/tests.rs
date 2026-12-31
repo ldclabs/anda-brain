@@ -2163,6 +2163,59 @@ async fn maintenance_comes_due_on_the_clock_not_only_on_traffic() {
     assert!(space.maintenance_overdue(now_ms + MAINTENANCE_MAX_INTERVAL_MS));
 }
 
+/// The clock floor carries retention expiry and the self-test. A Space whose
+/// memory was imported, or that only holds a wiki, never forms a conversation
+/// but was maintained before, so it needs them as much as any other.
+#[tokio::test]
+async fn a_maintained_space_that_forms_nothing_stays_on_the_clock() {
+    let app = test_app_state("maintenance_clock_imported");
+    let space = create_loaded_space(&app, "maintenance_clock_imported").await;
+    let now_ms = unix_ms();
+    space.maintenance.set_start_at(now_ms).await.unwrap();
+    assert_eq!(space.formation.get_processed().unwrap_or(0), 0);
+    assert!(!space.maintenance_overdue(now_ms));
+    assert!(space.maintenance_overdue(now_ms + MAINTENANCE_MAX_INTERVAL_MS));
+}
+
+/// A cycle that failed stays due. The tick must wait out the same backoff as
+/// the Formation hook, not spend a model cycle on every new formation.
+#[tokio::test]
+async fn auto_sleep_ticks_back_off_after_a_failed_cycle() {
+    let app = test_app_state("auto_sleep_backoff").with_auto_sleep(crate::space::AutoSleepConfig {
+        formations_threshold: Some(8),
+        idle_window: None,
+        tick_interval: Duration::from_secs(15),
+    });
+    let space = create_loaded_space(&app, "auto_sleep_backoff").await;
+    let now_ms = unix_ms();
+    space.maintenance.set_start_at(now_ms).await.unwrap();
+
+    space.formation.set_processed_for_test(8).await;
+    assert_eq!(
+        space.scheduled_maintenance_scope(now_ms),
+        Some(MaintenanceScope::Quick)
+    );
+
+    // The cycle started and never completed.
+    space
+        .maintenance
+        .conversations_collection
+        .set_extension_from("quick_attempted".to_string(), 8_u64);
+    for formed in 9..16 {
+        space.formation.set_processed_for_test(formed).await;
+        assert_eq!(
+            space.scheduled_maintenance_scope(now_ms),
+            None,
+            "retried after formation {formed}"
+        );
+    }
+    space.formation.set_processed_for_test(16).await;
+    assert_eq!(
+        space.scheduled_maintenance_scope(now_ms),
+        Some(MaintenanceScope::Quick)
+    );
+}
+
 async fn seed_kip(space: &Space, request: anda_kip::Request) {
     let response = space.run_kip_settlement(request).await.unwrap();
     assert!(

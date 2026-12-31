@@ -53,7 +53,9 @@ fn due_scope(
     .map(|(scope, ..)| scope)
 }
 
-fn due_scope_for(
+/// [`due_scope`] at the cadence of an `AutoSleepConfig`, with the same backoff
+/// after a cycle that did not complete.
+pub(super) fn due_scope_for(
     formation_id: DocumentId,
     at: &crate::types::MaintenanceAt,
     auto_sleep: &AutoSleepConfig,

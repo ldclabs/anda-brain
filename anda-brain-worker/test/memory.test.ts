@@ -107,6 +107,66 @@ describe('Memory Interface', () => {
     expect(result.request_id).toBe('🌏'.repeat(1024))
   })
 
+  it('resumes a task from its own state and claims without an AI call', async () => {
+    const runtime = testEnv(new FakeAi([]))
+    const space = uniqueSpace('mi-resume')
+    const write = async (command: string, parameters: Record<string, unknown> = {}) => {
+      const written = await call(runtime, space, 'execute_kip', { command, parameters })
+      expect(written.result[0].status, JSON.stringify(written.result[0])).toBe('succeeded')
+      return written.result[0].result
+    }
+    await declareTypes(space, ['ColorScheme'])
+    await write(`MUTATE {
+      UPSERT CONCEPT ?user { MATCH {type: "Person", key: "user"} SET FIELDS {name: "User"} }
+      UPSERT CONCEPT ?option { MATCH {type: "ColorScheme", key: "dark"} SET FIELDS {name: "dark mode"} }
+      ASSERT ?claim (?user, "prefers", ?option) { by: ?user, mode: "stated", at: "2026-01-01T00:00:00.000Z" }
+      CREATE CONCEPT ?general { TYPE "Insight" NAME "Routing" SET ATTRIBUTES {summary: "Route calls through the gateway"} }
+    }`)
+    const scoped = async (task: string) => {
+      const source = await stage(runtime, space, `s:${task}`, `state of ${task}`, '2026-01-02T00:00:00.000Z')
+      const feedback = await memory(runtime, space, { operation: 'feedback', idempotency_key: `f:${task}`,
+        scope: { task_ref: task }, input: { source_ref: source } })
+      expect(feedback.error).toBeUndefined()
+      const [handle] = (await call(runtime, space, 'execute_kip_readonly', {
+        command: 'FIND(?s.id) WHERE { ?s {type: "Event", key: :key} }', parameters: { key: `memory_scope:${task}` },
+      })).result[0].result as string[]
+      await write(`CREATE CONCEPT ?state { TYPE "WorkingState" NAME :name
+        SET ATTRIBUTES {summary: :summary, basis_seq: 1} SET FACET "MemoryScope" {task_ref: :task, context_refs: [:task]} }`,
+      { name: `state of ${task}`, summary: `Next step of ${task}`, task: handle })
+    }
+    await scoped('release')
+    for (let other = 0; other < 5; other++) await scoped(`other-${other}`)
+
+    const resume = await memory(runtime, space, { operation: 'recall', scope: { task_ref: 'release' }, input: { mode: 'resume' } })
+    expect(resume.error).toBeUndefined()
+    const texts = (resume.result.items as { text: string }[]).map(item => item.text)
+    expect(texts.some(text => text.includes('Next step of release')), JSON.stringify(texts)).toBe(true)
+    expect(texts.some(text => text.includes('dark mode')), JSON.stringify(texts)).toBe(true)
+    expect(texts.some(text => text.includes('Route calls through the gateway')), JSON.stringify(texts)).toBe(true)
+    expect(texts.some(text => text.includes('other-')), JSON.stringify(texts)).toBe(false)
+    expect(resume.result.coverage.complete).toBe(true)
+  })
+
+  it('stages each message with its own speaker and time', async () => {
+    const runtime = testEnv(new FakeAi([])), space = uniqueSpace('mi-stage')
+    const staged = await memory(runtime, space, {
+      operation: 'stage', idempotency_key: 'stage:conversation',
+      input: { source_actor: 'alice', content: [
+        { role: 'user', content: 'I moved to Porto', timestamp: 1767225600000 },
+        { role: 'user', name: 'bob', content: 'Me too' },
+        { role: 'assistant', content: 'Noted' },
+        'And I kept the flat',
+      ] },
+    })
+    expect(staged.error).toBeUndefined()
+    expect((await call(runtime, space, `memory/sources/${staged.result.source_ref as string}`)).result.messages).toEqual([
+      { role: 'user', name: 'alice', content: 'I moved to Porto', timestamp: 1767225600000 },
+      { role: 'user', name: 'bob', content: 'Me too' },
+      { role: 'assistant', content: 'Noted' },
+      { role: 'user', name: 'alice', content: 'And I kept the flat' },
+    ])
+  })
+
   it('stages sources idempotently and observes them once', async () => {
     const ai = new FakeAi([plan([prefers('dark', 'ColorScheme', '2026-01-01T00:00:00.000Z')])])
     const runtime = testEnv(ai)

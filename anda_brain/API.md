@@ -74,7 +74,7 @@ Endpoints admit callers in one of these ways:
 | --- | --- | --- |
 | Public read | Anyone on a public Space. A supplied Space token is still verified there so its labels keep applying; label-restricted tokens are refused where a result spans all labels. Private Spaces need a `read` credential. | `/recall`, `/recall_structured`, conversations, wiki reads |
 | Lenient public read | The same, except that a token is not verified on a public Space | `/info`, `/status`, `/formation_status`, `/memory_status`, `/memory/attention`, `/schema/drafts`, `/probe`, `/execute_kip_readonly` |
-| Credentialed | A CWT or Space token with the required scope | `/formation`, `/maintenance`, `/memory/pin`, `/memory/forget`, Memory Interface mutations |
+| Credentialed | A CWT or Space token with the required scope | `/formation`, `/maintenance`, `/memory/pin`, `/memory/forget`, Memory Interface mutations and `status` |
 | Management | A CWT for this Space; Space tokens are rejected | `/management/*`, `/schema/promote`, a `semantic` forget |
 | Admin | A CWT whose `sub` is listed in `MANAGERS` | `/admin/*` |
 | Runtime | Verified credentials plus explicit `BRAIN_RUNTIME_CONFIG` mappings | `/attention`, `/attention/{id}/responses`, `/outcomes`, `/runtime/status` |
@@ -93,7 +93,8 @@ mappings, and independent HTTP outcomes stay disabled without a signed CWT verif
 Every Space serves the optional KIP 2.0 Memory Interface
 (`KIP-2.0-Memory-Interface.md`, wire shapes in `kip-memory.schema.json`) at the
 `memory_basic` level: five intents — `observe`, `recall`, `revise`, `feedback`,
-`forget` — over one request shape, one intent per request. `memory_experience`,
+`forget` — over one request shape, one intent per request. Two host operations share
+that shape: `stage` captures a source and `status` reads a receipt. `memory_experience`,
 `memory_learning`, `durable_brain_runtime`, `receiver_fencing` and Capsule exchange
 are not advertised, and a request that `requires` one fails `UnsupportedCapability`
 before anything runs. The existing endpoints are unchanged; this is the path a
@@ -116,7 +117,7 @@ binding in `DESCRIBE CAPABILITIES` and `DESCRIBE PRIMER`:
 
 | Endpoint | Auth | Body / result |
 | --- | --- | --- |
-| `POST /v1/{space_id}/memory` | recall: `read` (public spaces allow anonymous); mutations: `write`; a `semantic` forget needs a CWT (owner) | Memory Interface `Request` → `Response` (not an `RpcResponse`) |
+| `POST /v1/{space_id}/memory` | recall: `read` (public spaces allow anonymous); `status`: `read` credential; mutations, `stage` included: `write`; a `semantic` forget needs a CWT (owner) | Memory Interface `Request` → `Response` (not an `RpcResponse`) |
 | `POST /v1/{space_id}/memory/sources` | `write` | `StageSourceInput` → `RpcResponse<StagedSourceRef>` |
 | `GET /v1/{space_id}/memory/sources/{source_ref}` | `read` credential | `RpcResponse<StagedSource>` for the caller that staged it |
 | `GET /v1/{space_id}/memory/receipts/{receipt_ref}` | `read` credential | `RpcResponse<{receipt, progress, result, warnings}>` |
@@ -141,7 +142,7 @@ the handle exists.
 export interface StageSourceInput {
   messages: Message[]; // 1–16 observed messages; a message's `timestamp` (Unix ms) is when it was observed
   observed_at?: string; // RFC 3339, canonicalized to millisecond UTC; defaults to capture time
-  kind?: 'message' | 'tool_trace' | 'artifact';
+  kind?: 'message' | 'tool_trace' | 'document' | 'artifact';
   order?: { stream_ref: string; event_ref: string; ordinal: number; predecessor_receipts?: string[] };
   idempotency_key: string; // same key + same bytes → same handle; other bytes → 409
 }
@@ -150,11 +151,11 @@ export interface StagedSourceRef { source_ref: string; source_digest: string; ca
 export interface MemoryRequest {
   kip_memory: '2.0';
   request_id?: string;
-  operation: 'observe' | 'recall' | 'revise' | 'feedback' | 'forget';
+  operation: 'observe' | 'recall' | 'revise' | 'feedback' | 'forget' | 'stage' | 'status';
   space?: { id: string }; // must be this Space when given
   scope?: { task_ref?: string; context_refs?: string[] };
   budget?: { max_output_tokens?: number; deadline_ms?: number; tokenizer?: string };
-  idempotency_key?: string; // required on every mutation, refused on recall
+  idempotency_key?: string; // required on every mutation, refused on recall and status
   requires?: ('memory_basic' | 'memory_experience' | 'memory_learning')[];
   input: object; // per operation, below
 }
@@ -163,6 +164,14 @@ export interface MemoryRequest {
 **Staging before intake.** `observe`, `revise` and `feedback` cite a `source_ref`:
 a staged handle (`src-…`) or an existing active Evidence id. Admission runs before
 anything is stored: bytes a forget excluded are refused and bind no key.
+
+`stage` (`{content, kind?, observed_at?, source_actor?, source_order?}`) makes the same
+capture as `POST …/memory/sources` and returns a `StagedSourceRef`. `content` is one
+message or a list of them, each a string or `{role, content, name?, timestamp?}`.
+`source_actor` is either a role, which plain-text content then takes, or the name of
+the person who gave the source; a name applies to user messages that carry none, never
+to an assistant's or a tool's words. `status` (`{receipt_ref}`) answers what
+`GET …/memory/receipts/{receipt_ref}` does.
 
 **Scope.** `task_ref` and `context_refs` are exact handles: an active Concept id of
 this Space, or an opaque host string that the host maps to a scope Concept (an
@@ -259,7 +268,7 @@ technical element-purge endpoint without a plan.
 **recall** (`{query?, target_ref?, mode?, goal?, context?, after?, detail?, time?,
 attention_cursor?}`) returns a `Briefing`:
 
-- For a known Concept, send `input: {"target_ref":"C-1","mode":"answer"}` with no query. The host reads incoming and outgoing claims in one bounded plan, with final belief and visible Evidence. It honors `scope`, `time`, and `after` without a planning model call. The same plan serves `action`. Unattached keyword hits are source items. A hidden or unknown target yields `NotFoundOrNotVisible`. An unavailable historical search index makes evidence coverage incomplete.
+- For a known Concept, send `input: {"target_ref":"C-1","mode":"answer"}` with no query. The host reads incoming and outgoing claims in one bounded plan, with final belief and visible Evidence. It honors `scope`, `time`, and `after` without a planning model call. The same plan serves `action` and `resume`. Unattached keyword hits are source items. A hidden or unknown target yields `NotFoundOrNotVisible`. An unavailable historical search index makes evidence coverage incomplete.
 - `after` receipts must be the caller's (else `NotFoundOrNotVisible`); the host
   waits for each until `deadline_ms`. Unfinished ones are listed in
   `coverage.pending_receipts` and make the response `pending` with
@@ -268,8 +277,14 @@ attention_cursor?}`) returns a `Briefing`:
   `PreconditionFailed`.
 - `mode: "attention"` returns the attention raised in scope after
   `attention_cursor` (the same items as `GET /memory/attention`) and a new cursor;
-  it runs no model and writes nothing. `mode: "resume"` adds that page to a scoped
-  briefing (the minimal resume: no WorkingState is maintained yet).
+  it runs no model and writes nothing.
+- `mode: "resume"` adds that page to a scoped briefing. Without `query` and
+  `target_ref` it runs no model either: the host reads the newest WorkingStates (4),
+  SelfModels (3) and general Insights (8) in scope, then up to 12 claims about each of
+  at most three core subjects — people first, then Concepts of the Space's own types,
+  then the Agent itself. When these limits leave out state, insights or claims,
+  `evidence` is `incomplete` and the response is `partial`; the choice of subjects does
+  not count. With a `query`, one Recall pass answers it as in `answer`.
 - `answer` (default) and `action` run one Recall pass for the question; its prose
   becomes the `summary` only when everything it cited is in scope. The items are
   built by the host: each cited claim is re-read through `BELIEF` under the
@@ -333,10 +348,10 @@ records to the memory usage ledger.
 
 Known limits: `memory_experience` needs a KIP-CognitiveMemory Nexus (computed
 GradingState and lineage views and selection dependencies are not built yet), so it
-is not advertised; `resume` has no WorkingState; Formation that is interrupted by a
-close is reported `failed` with an unknown outcome and is not re-run; a
-misrecording can be repaired only for an extraction whose source bytes are held
-inline; the conformance adapter's real-model run is not recorded as evidence.
+is not advertised; Formation that is interrupted by a close is reported `failed`
+with an unknown outcome and is not re-run; a misrecording can be repaired only for an
+extraction whose source bytes are held inline; the conformance adapter's real-model
+run is not recorded as evidence.
 
 ---
 

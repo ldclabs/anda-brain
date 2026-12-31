@@ -222,90 +222,42 @@ impl Space {
         const ANCHOR_CLAIM_LIMIT: usize = 12;
 
         let as_of = Some(snapshot);
-        let (ws_rows, sm_rows, ins_rows, person_rows, type_rows) = tokio::join!(
-            self.rows_as_of(as_of, |at| {
-                kip::request(format!(
-                    "FIND(?c) WHERE {{ ?c CONCEPT {{type: \"WorkingState\"}} }}{at} \
-                     ORDER BY ?c._system.space_seq DESC LIMIT 4"
-                ))
-            }),
-            self.rows_as_of(as_of, |at| {
-                kip::request(format!(
-                    "FIND(?c) WHERE {{ ?c CONCEPT {{type: \"SelfModel\"}} }}{at} \
-                     ORDER BY ?c._system.space_seq DESC LIMIT 3"
-                ))
-            }),
-            self.rows_as_of(as_of, |at| {
-                kip::request(format!(
-                    "FIND(?c) WHERE {{ ?c CONCEPT {{type: \"Insight\"}} \
-                     FILTER(IS_NULL(?c.attributes.insight_class) || ?c.attributes.insight_class != \"constraint\") }}{at} \
-                     ORDER BY ?c._system.space_seq DESC LIMIT 8"
-                ))
-            }),
-            self.rows_as_of(as_of, |at| {
-                kip::request(format!(
-                    "FIND(?c) WHERE {{ ?c CONCEPT {{type: \"Person\"}} }}{at} \
-                     ORDER BY ?c._system.space_seq DESC LIMIT 8"
-                ))
-            }),
+        let newest = |type_ref: &'static str, filter: &'static str, keep: usize| {
+            self.newest_in_scope(cache, scope, as_of, type_ref, filter, keep)
+        };
+        let (working_states, self_models, insights, persons, type_rows) = tokio::join!(
+            newest("WorkingState", "", 4),
+            newest("SelfModel", "", 3),
+            newest(
+                "Insight",
+                " FILTER(IS_NULL(?c.attributes.insight_class) || ?c.attributes.insight_class != \"constraint\")",
+                8,
+            ),
+            newest("Person", "", 8),
             self.rows(kip::request("LIST TYPES LIMIT 100")),
         );
 
-        let admit = |rows: Vec<Json>| -> Vec<Json> {
-            let mut out = Vec::new();
-            for row in rows {
-                if row["_system"]["state"] != "active"
-                    || row["attributes"]["event_class"] == "memory_scope"
-                {
-                    continue;
-                }
-                if let Some(id) = row["id"].as_str() {
-                    cache
-                        .rows
-                        .lock()
-                        .insert((id.to_owned(), as_of), Some(row.clone()));
-                }
-                let (task, contexts) = concept_scope(&row);
-                if scope.admits(task.as_deref(), &contexts) {
-                    out.push(row);
-                }
-            }
-            out
-        };
+        let mut truncated = false;
+        let mut candidates: Vec<Candidate> = Vec::new();
+        for page in [working_states, self_models, insights] {
+            let (rows, left_out) = page?;
+            truncated |= left_out;
+            candidates.extend(
+                rows.iter()
+                    .filter_map(|row| super::concept_item(row, false, true)),
+            );
+        }
 
-        let mut candidates = Vec::new();
-        for row in admit(ws_rows?)
+        let (self_persons, human_persons): (Vec<_>, Vec<_>) = persons?
+            .0
             .into_iter()
-            .chain(admit(sm_rows?))
-            .chain(admit(ins_rows?))
-        {
-            if let Some(candidate) = super::concept_item(&row, false, true)
-                && !candidates
-                    .iter()
-                    .any(|c: &Candidate| c.pins == candidate.pins)
-            {
-                candidates.push(candidate);
-            }
-        }
-
-        let persons = admit(person_rows?);
-        let mut human_persons = Vec::new();
-        let mut self_persons = Vec::new();
-        for row in persons {
-            let is_self =
-                row["key"].as_str() == Some("$self") || row["name"].as_str() == Some("$self");
-            if is_self {
-                self_persons.push(row);
-            } else {
-                human_persons.push(row);
-            }
-        }
+            .partition(|row| row["key"] == "$self" || row["name"] == "$self");
 
         let mut domain_entities = Vec::new();
         if human_persons.len() < 3
             && let Ok(types) = type_rows
         {
-            let mut domain_refs = Vec::new();
+            let mut domain_refs: Vec<String> = Vec::new();
             for entry in types {
                 let type_ref = entry["ref"]
                     .as_str()
@@ -322,23 +274,15 @@ impl Space {
                     domain_refs.push(type_ref.to_string());
                 }
             }
-            let domain_batches = futures::future::join_all(domain_refs.into_iter().take(4).map(
-                |type_ref| async move {
-                    self.rows_as_of(as_of, |at| {
-                        kip::request_with(
-                            format!(
-                                "FIND(?c) WHERE {{ ?c CONCEPT {{type: :type_ref}} }}{at} \
-                                 ORDER BY ?c._system.space_seq DESC LIMIT 3"
-                            ),
-                            kip::param("type_ref", type_ref.clone()),
-                        )
-                    })
-                    .await
-                },
-            ))
+            let domain_pages = futures::future::join_all(
+                domain_refs
+                    .iter()
+                    .take(4)
+                    .map(|type_ref| self.newest_in_scope(cache, scope, as_of, type_ref, "", 3)),
+            )
             .await;
-            for batch in domain_batches.into_iter().flatten() {
-                domain_entities.extend(admit(batch));
+            for (rows, _) in domain_pages.into_iter().flatten() {
+                domain_entities.extend(rows);
             }
             domain_entities.sort_by_key(|r| {
                 std::cmp::Reverse(r["_system"]["space_seq"].as_u64().unwrap_or(0))
@@ -396,7 +340,6 @@ impl Space {
         }))
         .await;
 
-        let mut truncated = false;
         let mut first_basis: Option<Json> = None;
         for batch in anchor_batches {
             let claims = batch?;
@@ -494,6 +437,56 @@ impl Space {
                 });
             }
         }
-        Ok((candidates, Plan::exact(truncated), first_basis))
+        // Which subjects to report on is a bounded choice, not a full read.
+        let mut plan = Plan::exact(truncated);
+        plan.exact = false;
+        Ok((candidates, plan, first_basis))
+    }
+
+    /// The newest `keep` Concepts of a type that the scope admits, and whether
+    /// any were left out. Scope is checked on the rows, so the read looks a
+    /// whole channel page deep: what other tasks wrote since must not push
+    /// this task's own state out of sight.
+    async fn newest_in_scope(
+        &self,
+        cache: &ReadCache,
+        scope: &ResolvedScope,
+        as_of: Option<u64>,
+        type_ref: &str,
+        filter: &str,
+        keep: usize,
+    ) -> Result<(Vec<Json>, bool), KipError> {
+        let rows = self
+            .rows_as_of(as_of, |at| {
+                kip::request_with(
+                    format!(
+                        "FIND(?c) WHERE {{ ?c CONCEPT {{type: :type}}{filter} }}{at} \
+                         ORDER BY ?c._system.space_seq DESC LIMIT {}",
+                        CHANNEL_LIMIT + 1
+                    ),
+                    kip::param("type", type_ref),
+                )
+            })
+            .await?;
+        let mut left_out = rows.len() > CHANNEL_LIMIT;
+        let mut kept = Vec::new();
+        for row in rows.into_iter().take(CHANNEL_LIMIT) {
+            let (task, contexts) = concept_scope(&row);
+            if row["_system"]["state"] != "active" || !scope.admits(task.as_deref(), &contexts) {
+                continue;
+            }
+            if kept.len() == keep {
+                left_out = true;
+                break;
+            }
+            if let Some(id) = row["id"].as_str() {
+                cache
+                    .rows
+                    .lock()
+                    .insert((id.to_owned(), as_of), Some(row.clone()));
+            }
+            kept.push(row);
+        }
+        Ok((kept, left_out))
     }
 }

@@ -29,7 +29,9 @@ Cloudflare Worker package moves to 0.1.5.
   general `Insight`s, non-revoked `Skill`s, `SelfModel`, core entity `BELIEF`
   summaries, and scoped `attention` since `attention_cursor`) in one concurrent
   snapshot read with zero planning-model calls (`22/22` Memory Interface scenarios
-  pass in `anda_brain/conformance/`).
+  pass in `anda_brain/conformance/`). The Cloudflare Worker serves the same briefing.
+- **`stage` and `status` operations** on `POST /v1/{space_id}/memory`: the same capture
+  and receipt read as `/memory/sources` and `/memory/receipts/{receipt_ref}`.
 - **`GET /health`** liveness endpoint and **`AutoSleepConfig`** periodic background
   Maintenance scheduling in `anda_brain local` (`BRAIN_AUTO_SLEEP_*`).
 - **`anda_brain_mib_backend` (`--features experiments`)**: standalone Track A

@@ -754,6 +754,7 @@ Every option is a flag and an environment variable; a `.env` file is read at sta
 | `MCP_AUTO_CREATE_SPACE` | `mcp --mcp-auto-create-space` | `false` | Create the stdio Space if missing |
 | `MCP_AUTO_CREATE_TIER` | `mcp --mcp-auto-create-tier` | `1` | Tier for that Space |
 | `JUDGE_MODEL_API_KEY`, `JUDGE_MODEL_FAMILY`, `JUDGE_MODEL_NAME`, `JUDGE_MODEL_API_BASE` | — | family `openai` | Independent judge for shadow evaluation |
+| `ANDA_BRAIN_CONFORMANCE_HARNESS` | `--conformance-harness` | `false` | Mount the KIP conformance harness endpoints; loopback addresses only, never in production |
 | `LOG_LEVEL` (or `RUST_LOG`) | — | — | Log level for structured JSON logs |
 
 Logs go to stdout for the HTTP service and to stderr in stdio MCP mode.
@@ -981,8 +982,8 @@ there is no process-global override.
   the settlement report and `memory_status`); predicate-sharded scans are not
   implemented.
 - **Memory Interface.** `memory_experience` and `memory_learning` are not advertised;
-  `resume` has no maintained WorkingState; a Formation interrupted by a close is
-  reported `failed` with an unknown outcome and is not re-run.
+  a Formation interrupted by a close is reported `failed` with an unknown outcome and
+  is not re-run.
 - **Erasure scope.** Forgetting removes graph records and the host's own copies; it
   cannot erase an embedding application's original data, backups or provider copies.
 - **Learning claims.** Skills stay unproven without configured trials; runtime status

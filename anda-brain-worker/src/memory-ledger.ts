@@ -23,6 +23,7 @@ import { evidenceClassOf, localName } from './kip.js'
 import { jsonDigest, type MemoryProduct, type SourceIdentity } from './product.js'
 import type { Message } from './types.js'
 import { canonicalTimestamp as canonical } from './validation.js'
+import { MemoryVocabulary } from './vocabulary.js'
 import {
   MAX_AFTER,
   MemoryError,
@@ -57,6 +58,9 @@ const MAX_SOURCE_BYTES = 256 * 1024
 const CHANNEL_LIMIT = 32
 const SEARCH_LIMIT = 8
 const MAX_ITEMS = 128
+/** What a resume reads: subjects, and claims about each. */
+const RESUME_ANCHORS = 3
+const RESUME_CLAIMS = 12
 
 export interface SourceOrder { stream_ref: string; event_ref: string; ordinal: number; predecessor_receipts?: string[] }
 export interface StageSourceInput {
@@ -673,9 +677,10 @@ export class MemoryLedger {
       uncertainties: string[]; evidence_complete: boolean; summary?: string
     },
   ): Collected {
-    const entity = options.entity === undefined ? null
-      : this.entityItems(options.entity, scope, options.as_of_seq!, options.valid_at)
-    const candidates: Candidate[] = entity?.items ?? []
+    const focus = options.entity !== undefined ? this.entityItems(options.entity, scope, options.as_of_seq!, options.valid_at)
+      : options.mode === 'resume' && !options.query ? this.resumeItems(scope, options.as_of_seq ?? this.seq(), options.valid_at)
+        : null
+    const candidates: Candidate[] = focus?.items ?? []
     let dropped = false
     for (const id of cited) {
       const candidate = this.citedItem(id, scope, options.valid_at, options.as_of_seq)
@@ -700,7 +705,7 @@ export class MemoryLedger {
     search('experiences', 'Experience', ' FILTER(IN(?c.attributes.outcome_status, ["success", "partial", "unknown"]))')
     search('skills', 'Skill', '')
     plans.dependencies = { exact: true, complete: true, truncation: null }
-    plans.evidence = entity?.plan ?? { exact: false, complete: options.evidence_complete, truncation: options.evidence_complete ? null : 'unsupported' }
+    plans.evidence = focus?.plan ?? { exact: false, complete: options.evidence_complete, truncation: options.evidence_complete ? null : 'unsupported' }
     const unverified: string[] = []
     for (const candidate of [...candidates]) {
       // Already read by the item or its channel; the row memo answers it.
@@ -727,7 +732,7 @@ export class MemoryLedger {
     candidates.sort((a, b) => Number(b.required) - Number(a.required) || roleRank(a.item.role) - roleRank(b.item.role))
     candidates.splice(MAX_ITEMS)
     const summary = dropped ? undefined : options.summary
-    return { candidates, plans, dropped, unverified, uncertainties, summary, basis: entity?.basis }
+    return { candidates, plans, dropped, unverified, uncertainties, summary, basis: focus?.basis }
   }
 
   /** The briefing for a candidate set under one basis. */
@@ -960,6 +965,96 @@ export class MemoryLedger {
     const [entity] = this.query(`FIND(?c) WHERE { ?c CONCEPT {id: :id} } AS OF SEQ ${snapshot} LIMIT 1`, { id: target })
     if (!isJsonMap(entity) || !isJsonMap(entity._system) || entity._system.state !== 'active' ||
         !admits(scope, ...conceptScope(entity))) throw new MemoryError('NotFoundOrNotVisible', 'entity not found')
+    const claims = this.claimItems(target, scope, snapshot, CHANNEL_LIMIT, validAt)
+    const { items, cited } = claims
+    let { truncated, basis } = claims
+    if (!basis) {
+      const [emptyBasis] = this.query(`FIND(?b.basis) WHERE { ?b BELIEF (:entity, "same_as", :entity) } ${claims.projection}`, claims.params)
+      if (!isJsonMap(emptyBasis)) throw new MemoryError('InternalError', 'missing entity projection basis')
+      basis = emptyBasis
+    }
+    const name = typeof entity.name === 'string' ? entity.name.trim() : ''
+    let failed = false
+    if (name && this.seq() !== snapshot) {
+      failed = true
+    } else if (name) {
+      try {
+        const hits = this.query(`FIND(?e) WHERE { ?e SEARCH EVIDENCE :name LIMIT ${SEARCH_LIMIT + 1} }`, { name })
+        truncated ||= hits.length > SEARCH_LIMIT
+        for (const hit of hits.slice(0, SEARCH_LIMIT)) {
+          if (!isJsonMap(hit) || typeof hit.id !== 'string' || cited.has(hit.id) ||
+              (isJsonMap(hit.lifecycle) && hit.lifecycle.status === 'corrected')) continue
+          this.remember(hit, snapshot)
+          const item = this.citedItem(hit.id, scope, validAt, snapshot)
+          if (item && typeof item === 'object') items.push(item)
+        }
+      } catch { failed = true }
+    }
+    const plan: Plan = { exact: !name, complete: !failed && !truncated,
+      truncation: failed ? 'unsupported' : truncated ? 'page_limit' : null }
+    return { items, plan, basis }
+  }
+
+  /**
+   * What a task resumes from without a question or a model (MI §4): its newest
+   * working states, self models and general insights, then the claims about a
+   * few core subjects. Mirrors the Rust `resume_items`.
+   */
+  private resumeItems(scope: ResolvedScope, snapshot: number, validAt?: string) {
+    let truncated = false
+    let basis: JsonMap | undefined
+    const items: Candidate[] = []
+    for (const [type, keep, filter] of [
+      ['WorkingState', 4, ''],
+      ['SelfModel', 3, ''],
+      ['Insight', 8, ' FILTER(IS_NULL(?c.attributes.insight_class) || ?c.attributes.insight_class != "constraint")'],
+    ] as const) {
+      const page = this.newestInScope(type, scope, snapshot, keep, filter)
+      truncated ||= page.leftOut
+      items.push(...page.rows.flatMap(row => conceptItem(row, false, true) ?? []))
+    }
+    // Which subjects to report on is a bounded choice, not a full read: people
+    // first, then what this Space has its own types for, then the Agent itself.
+    const persons = this.newestInScope('Person', scope, snapshot, SEARCH_LIMIT).rows
+    const isSelf = (row: JsonMap) => row.key === '$self' || row.name === '$self'
+    const anchors = persons.filter(row => !isSelf(row))
+    if (anchors.length < RESUME_ANCHORS) {
+      const { draftTypes, types } = MemoryVocabulary.load(this.nexus)
+      const seqOf = (row: JsonMap) => isJsonMap(row._system) ? Number(row._system.space_seq) : 0
+      anchors.push(...[...new Set([...draftTypes, ...types])].slice(0, 4)
+        .flatMap(type => this.newestInScope(type, scope, snapshot, 3).rows).sort((a, b) => seqOf(b) - seqOf(a)))
+    }
+    anchors.push(...persons.filter(isSelf))
+    for (const anchor of anchors.slice(0, RESUME_ANCHORS)) {
+      const claims = this.claimItems(String(anchor.id), scope, snapshot, RESUME_CLAIMS, validAt)
+      truncated ||= claims.truncated
+      basis ??= claims.basis
+      for (const claim of claims.items) {
+        // A claim may be about two of the subjects.
+        if (claim.item.epistemic_status !== 'insufficient' && !items.some(item => item.pins[0]![0] === claim.pins[0]![0])) items.push(claim)
+      }
+    }
+    const plan: Plan = { exact: false, complete: !truncated, truncation: truncated ? 'page_limit' : null }
+    return { items, plan, basis }
+  }
+
+  /**
+   * The newest `keep` Concepts of a type that the scope admits. Scope is checked
+   * on the rows, so the read looks a whole page deep: what other tasks wrote
+   * since must not push this task's own state out of sight.
+   */
+  private newestInScope(type: string, scope: ResolvedScope, snapshot: number, keep: number, filter = ''): { rows: JsonMap[]; leftOut: boolean } {
+    const page = this.query(`FIND(?c) WHERE { ?c CONCEPT {type: ${JSON.stringify(type)}}${filter} } AS OF SEQ ${snapshot}
+      ORDER BY ?c._system.space_seq DESC LIMIT ${CHANNEL_LIMIT + 1}`)
+    const admitted = page.slice(0, CHANNEL_LIMIT).filter((row): row is JsonMap => isJsonMap(row) &&
+      isJsonMap(row._system) && row._system.state === 'active' && admits(scope, ...conceptScope(row)))
+    const rows = admitted.slice(0, keep)
+    for (const row of rows) this.remember(row, snapshot)
+    return { rows, leftOut: page.length > CHANNEL_LIMIT || admitted.length > keep }
+  }
+
+  /** The claims about one Concept, newest recording first, read at one snapshot. */
+  private claimItems(target: string, scope: ResolvedScope, snapshot: number, limit: number, validAt?: string) {
     // An unused scope handle has no Concept to pass to BELIEF.
     const params: JsonMap = { entity: { id: target }, contexts: scope.contexts.filter(id => !id.startsWith('unbound:')) }
     if (validAt) params.valid_at = validAt
@@ -972,12 +1067,12 @@ export class MemoryLedger {
       FILTER(IS_NULL(?a._system.recording_validity.status) || ?a._system.recording_validity.status != "invalidated")
       NOT { FILTER(IS_NOT_NULL(?a)) ?edge STRUCTURAL (?a, "context", ?ctx) FILTER(!IN(?edge.target.id, :contexts)) }
       ?b BELIEF (?p)
-    } ${projection} ORDER BY MAX(?a.asserted_at) DESC, ?p.id ASC LIMIT ${CHANNEL_LIMIT + 1}`, params)
+    } ${projection} ORDER BY MAX(?a.asserted_at) DESC, ?p.id ASC LIMIT ${limit + 1}`, params)
     const items: Candidate[] = []
     const cited = new Set<string>()
-    let truncated = rows.length > CHANNEL_LIMIT
+    let truncated = rows.length > limit
     let basis: JsonMap | undefined
-    for (const row of rows.slice(0, CHANNEL_LIMIT)) {
+    for (const row of rows.slice(0, limit)) {
       if (!Array.isArray(row)) continue
       const [p, belief] = row
       if (!isJsonMap(p) || !isJsonMap(belief) || typeof p.id !== 'string') continue
@@ -1005,31 +1100,7 @@ export class MemoryLedger {
       items.push({ item: { ref: '', text: `${this.label(p.subject, scope, snapshot)} · ${localName(String(p.predicate_ref))} · ${this.label(p.object, scope, snapshot)}`.slice(0, 4096),
         role: 'fact', epistemic_status: statusOf(belief.status), evidence_refs: [...refs].sort(), action_eligible: false }, pins, required: false })
     }
-    if (!basis) {
-      const [emptyBasis] = this.query(`FIND(?b.basis) WHERE { ?b BELIEF (:entity, "same_as", :entity) } ${projection}`, params)
-      if (!isJsonMap(emptyBasis)) throw new MemoryError('InternalError', 'missing entity projection basis')
-      basis = emptyBasis
-    }
-    const name = typeof entity.name === 'string' ? entity.name.trim() : ''
-    let failed = false
-    if (name && this.seq() !== snapshot) {
-      failed = true
-    } else if (name) {
-      try {
-        const hits = this.query(`FIND(?e) WHERE { ?e SEARCH EVIDENCE :name LIMIT ${SEARCH_LIMIT + 1} }`, { name })
-        truncated ||= hits.length > SEARCH_LIMIT
-        for (const hit of hits.slice(0, SEARCH_LIMIT)) {
-          if (!isJsonMap(hit) || typeof hit.id !== 'string' || cited.has(hit.id) ||
-              (isJsonMap(hit.lifecycle) && hit.lifecycle.status === 'corrected')) continue
-          this.remember(hit, snapshot)
-          const item = this.citedItem(hit.id, scope, validAt, snapshot)
-          if (item && typeof item === 'object') items.push(item)
-        }
-      } catch { failed = true }
-    }
-    const plan: Plan = { exact: !name, complete: !failed && !truncated,
-      truncation: failed ? 'unsupported' : truncated ? 'page_limit' : null }
-    return { items, plan, basis }
+    return { items, cited, truncated, basis, params, projection }
   }
 
   private citedItem(id: string, scope: ResolvedScope, validAt?: string, asOf?: number): Candidate | 'out_of_scope' | 'unavailable' | null {
@@ -1162,7 +1233,7 @@ function admits(scope: ResolvedScope, task: string | null, contexts: string[]): 
   return contexts.every(context => scope.contexts.includes(context))
 }
 
-function conceptItem(row: JsonMap, required: boolean): Candidate | null {
+function conceptItem(row: JsonMap, required: boolean, resume = false): Candidate | null {
   const id = typeof row.id === 'string' ? row.id : null
   if (!id) return null
   const type = localName(typeof row.schema_ref === 'string' ? row.schema_ref : typeof row.type === 'string' ? row.type : '')
@@ -1190,5 +1261,8 @@ function conceptItem(row: JsonMap, required: boolean): Candidate | null {
     return make(`Procedure candidate (unproven, grants no permission): ${name}`, 'procedure', 'not_applicable', required, revoked ? 'revoked' : 'unproven')
   }
   if (type === 'Insight') return make(`Insight: ${summary}`, 'fact', 'uncertain', required)
+  if (resume && (type === 'WorkingState' || type === 'SelfModel') && summary.trim()) {
+    return make(`${type === 'WorkingState' ? 'Working state' : 'Self model'}: ${summary}`, 'fact', 'accepted', required)
+  }
   return null
 }

@@ -597,6 +597,9 @@ Check `warnings` for a summary rebuilt from verified items because something the
 live Recall read had changed.
 
 For a known Concept, send `input: {"target_ref":"C-1","mode":"answer"}` with no query. The host reads incoming and outgoing claims in one bounded plan, with final belief and visible Evidence. It honors `scope`, `time`, and `after` without a planning model call.
+To pick a task up again, send `{"mode": "resume"}` with its `scope` and no query: the
+host returns its working state, constraints, open commitments, core claims and new
+attention without a model call.
 Poll `{"mode": "attention", "attention_cursor": "<last cursor>"}` to receive due
 Commitments and fired Watches; keep the returned cursor. An item grants nothing.
 
@@ -618,7 +621,8 @@ copies that were left; a new key fails, because the target is already gone.
 
 Retrying any other mutation with the same key replays the original receipt; the same key
 with different content fails `IdempotencyConflict`. Receipt progress is also at
-`GET /v1/{space_id}/memory/receipts/{receipt_ref}`. MCP clients use
+`GET /v1/{space_id}/memory/receipts/{receipt_ref}`. The `stage` and `status` operations
+of `/memory` do the same as the sources and receipts endpoints. MCP clients use
 `anda_brain_stage_memory_source`, `anda_brain_memory` (`{request}`) and
 `anda_brain_memory_receipt`.
 

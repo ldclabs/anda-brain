@@ -32,7 +32,7 @@ const MAX_TRACE_REFS: usize = 128;
 /// How often a waiting request re-reads progress nobody notified it of. The
 /// end of every pass notifies its waiters, so this is only a fallback, and
 /// each read decodes the whole conversation.
-const POLL: Duration = Duration::from_millis(50);
+const POLL: Duration = Duration::from_secs(1);
 
 /// What an observe or revise conversation was admitted for. Host-written at
 /// intake; the model reads a rendering of it, never this value.
@@ -233,7 +233,8 @@ fn transition_is_activity(transition: &anda_kip::Transition) -> bool {
 
 /// Extracts an unambiguous speaker Concept key from staged `role == "user"`
 /// messages when the host supplied one (such as `"workspace_user"` or `"alice"`).
-fn inferred_source_counterparty(messages: &[anda_core::Message]) -> Option<String> {
+/// An element id is not a key: it names a Concept that already exists.
+pub(super) fn inferred_source_counterparty(messages: &[anda_core::Message]) -> Option<String> {
     let mut candidate: Option<&str> = None;
     for msg in messages {
         if msg.role != "user" {
@@ -245,6 +246,7 @@ fn inferred_source_counterparty(messages: &[anda_core::Message]) -> Option<Strin
         if raw.len() > 128
             || raw.chars().any(char::is_control)
             || raw == "$self"
+            || raw.parse::<ElementId>().is_ok()
             || matches!(
                 raw.to_ascii_lowercase().as_str(),
                 "user" | "assistant" | "system" | "tool"

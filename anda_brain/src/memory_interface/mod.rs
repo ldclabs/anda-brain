@@ -606,6 +606,8 @@ fn default_stage_role_and_name(source_actor: Option<&str>) -> (String, Option<St
     }
 }
 
+/// One staged message. `source_actor` says who gave the source, so it names the
+/// user turns of a conversation and never an assistant's or a tool's words.
 fn message_from_json(value: Json, source_actor: Option<&str>) -> anda_core::Message {
     let (default_role, default_name) = default_stage_role_and_name(source_actor);
     match value {
@@ -626,7 +628,7 @@ fn message_from_json(value: Json, source_actor: Option<&str>) -> anda_core::Mess
                 if let Ok(mut message) =
                     serde_json::from_value::<anda_core::Message>(Json::Object(normalized))
                 {
-                    if message.name.is_none() {
+                    if message.name.is_none() && message.role == "user" {
                         message.name = default_name;
                     }
                     return message;
@@ -641,7 +643,7 @@ fn message_from_json(value: Json, source_actor: Option<&str>) -> anda_core::Mess
                         .get("name")
                         .and_then(Json::as_str)
                         .map(str::to_string)
-                        .or(default_name),
+                        .or_else(|| default_name.filter(|_| role == "user")),
                     content: vec![text.into()],
                     ..Default::default()
                 };

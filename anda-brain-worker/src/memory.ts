@@ -24,7 +24,7 @@ import {
   type Progress,
 } from './memory-wire.js'
 import type { IntakeRecord, MemoryIntent, PassTrace } from './memory-ledger.js'
-import type { BrainRpc, Env } from './types.js'
+import type { BrainRpc, Env, Message } from './types.js'
 import { tryParseElementId, type JsonMap, type KipResult } from '@ldclabs/kip-do'
 
 /**
@@ -62,16 +62,22 @@ export async function handleMemory(env: Env, brain: BrainRpc, spaceId: string, b
           observed_at?: string; source_actor?: string
           source_order?: { stream_ref: string; event_ref: string; ordinal: number; predecessor_receipts?: string[] }
         }
-        const validRole = (role: unknown): 'user' | 'assistant' | 'system' | 'tool' =>
-          role === 'assistant' || role === 'system' || role === 'tool' || role === 'user' ? role : 'user'
-        const actorRole = validRole(input.source_actor)
-        const toMessage = (item: unknown) => {
-          if (typeof item === 'string') return { role: actorRole, content: item }
-          if (item && typeof item === 'object' && 'role' in item && 'content' in item) {
-            const obj = item as { role: unknown; content: unknown }
-            return { role: validRole(obj.role), content: typeof obj.content === 'string' ? obj.content : JSON.stringify(obj.content) }
+        const isRole = (value: unknown): value is Message['role'] =>
+          value === 'user' || value === 'assistant' || value === 'system' || value === 'tool'
+        // A `source_actor` that is not a role names who gave the source: the
+        // user turns are theirs, an assistant's or a tool's words never are.
+        const [actorRole, actorName] = isRole(input.source_actor) ? [input.source_actor, undefined] : ['user' as const, input.source_actor]
+        const toMessage = (item: unknown): Message => {
+          const given = item && typeof item === 'object' && 'role' in item && 'content' in item
+            ? item as { role: unknown; content: unknown; name?: unknown; timestamp?: unknown } : undefined
+          const content = given ? given.content : item
+          const role = !given ? actorRole : isRole(given.role) ? given.role : 'user'
+          const name = typeof given?.name === 'string' && given.name ? given.name : role === 'user' ? actorName : undefined
+          return {
+            role, content: typeof content === 'string' ? content : JSON.stringify(content),
+            ...(name ? { name } : {}),
+            ...(typeof given?.timestamp === 'number' && Number.isFinite(given.timestamp) ? { timestamp: given.timestamp } : {}),
           }
-          return { role: actorRole, content: JSON.stringify(item) }
         }
         const messages = Array.isArray(input.content)
           ? input.content.map(toMessage)
@@ -203,7 +209,7 @@ async function recall(env: Env, brain: BrainRpc, _spaceId: string, request: Memo
   }
   let cited: string[] = []
   let summary: string | undefined
-  let evidenceComplete = mode === 'attention' || (mode === 'resume' && !input.query)
+  let evidenceComplete = mode === 'attention'
   if (mode !== 'attention' && input.query) {
     try {
       const remaining = deadline - Date.now()

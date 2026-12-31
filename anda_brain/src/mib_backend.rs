@@ -11,9 +11,9 @@
 //!   `session_boundary`, `close` with cumulative `StageCost` receipts.
 //! - `token_budget`: exact `o200k_base` (`tiktoken-rs`) + character budget
 //!   clipping over discrete belief-projected `MemoryItem`s.
-//! - `attention`: zero-business-LLM prospective prefilter over `Commitment` and
-//!   `Watch` records in `anda_cognitive_nexus` (ISO `virtual_time` deadlines +
-//!   event/conjunction triggers).
+//! - `attention`: zero-business-LLM prospective prefilter over open `Commitment`
+//!   records in `anda_cognitive_nexus` (ISO `virtual_time` deadlines +
+//!   event/conjunction triggers). `Watch` records are not evaluated here.
 //! - `expand`: deterministic, zero-model graph neighborhood and `basis_ref`
 //!   evidence expansion over `anda_cognitive_nexus`.
 //! - `persisted_state`: cross-session export/restore via real KIP 2.0
@@ -819,7 +819,10 @@ impl MibMemoryBackendHost {
                 self.flush_pending(run, state)
                     .await
                     .map_err(|e| (500, "backend_error", e.to_string()))?;
-                let _ = run.brain.settle(MaintenanceScope::Quick).await;
+                run.brain
+                    .settle(MaintenanceScope::Quick)
+                    .await
+                    .map_err(|e| (500, "backend_error", e.to_string()))?;
                 Ok(json!({ "accepted": true }))
             }
 
@@ -981,14 +984,7 @@ impl MibMemoryBackendHost {
                 FILTER(IN(?c.attributes.status, ["pending", "blocked"]) || IS_NULL(?c.attributes.status))
             } ORDER BY ?c.id ASC LIMIT 64"#,
         );
-        let resp = run.brain.execute_fixture(query).await?;
-        if !kip::succeeded(&resp) {
-            return Ok(vec![]);
-        }
-        let rows = kip::ok_result(&resp)
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        let rows = read_rows(run, query).await?;
         state.has_open_commitments = !rows.is_empty();
         if rows.is_empty() {
             return Ok(vec![]);
@@ -1135,7 +1131,7 @@ impl MibMemoryBackendHost {
                     ?b BELIEF (?p)
                 } FOR TIME :valid_at
                 WITH EPISTEMIC {policy: "kip:memory-default", purpose: "memory_recall", risk: "low", explanation: "ledger"}
-                LIMIT 500"#,
+                ORDER BY ?p._system.space_seq DESC LIMIT 500"#,
                 kip::param("valid_at", at.as_str()),
             )
         } else {
@@ -1145,42 +1141,38 @@ impl MibMemoryBackendHost {
                     ?b BELIEF (?p)
                 }
                 WITH EPISTEMIC {policy: "kip:memory-default", purpose: "memory_recall", risk: "low", explanation: "ledger"}
-                LIMIT 500"#,
+                ORDER BY ?p._system.space_seq DESC LIMIT 500"#,
             )
         };
 
-        let (concepts_resp, props_resp, assertions_resp, evidences_resp) = tokio::join!(
-            run.brain.execute_fixture(KipRequest::single(
-                "FIND(?c) WHERE { ?c CONCEPT {} } ORDER BY ?c._system.space_seq DESC LIMIT 400"
-            )),
-            run.brain.execute_fixture(prop_req),
-            run.brain.execute_fixture(KipRequest::single(
-                "FIND(?a) WHERE { ?a ASSERTION {} } ORDER BY ?a._system.space_seq ASC LIMIT 600"
-            )),
-            run.brain.execute_fixture(KipRequest::single(
-                "FIND(?e) WHERE { ?e EVIDENCE {} } ORDER BY ?e._system.space_seq DESC LIMIT 300"
-            )),
-        );
+        // Every page keeps the newest rows: a long run outgrows them, and what
+        // was learned last is what a probe asks about.
+        let (concept_rows, prop_rows, assertion_rows, evidence_rows) = tokio::try_join!(
+            read_rows(
+                run,
+                KipRequest::single(
+                    "FIND(?c) WHERE { ?c CONCEPT {} } ORDER BY ?c._system.space_seq DESC LIMIT 400"
+                )
+            ),
+            read_rows(run, prop_req),
+            read_rows(
+                run,
+                KipRequest::single(
+                    "FIND(?a) WHERE { ?a ASSERTION {} } ORDER BY ?a._system.space_seq DESC LIMIT 600"
+                )
+            ),
+            read_rows(
+                run,
+                KipRequest::single(
+                    "FIND(?e) WHERE { ?e EVIDENCE {} } ORDER BY ?e._system.space_seq DESC LIMIT 300"
+                )
+            ),
+        )?;
 
-        let concept_rows = concepts_resp
-            .ok()
-            .and_then(|r| kip::ok_result(&r).and_then(Value::as_array).cloned())
-            .unwrap_or_default();
-        let prop_rows = props_resp
-            .ok()
-            .and_then(|r| kip::ok_result(&r).and_then(Value::as_array).cloned())
-            .unwrap_or_default();
-        let assertion_rows = assertions_resp
-            .ok()
-            .and_then(|r| kip::ok_result(&r).and_then(Value::as_array).cloned())
-            .unwrap_or_default();
-        let evidence_rows = evidences_resp
-            .ok()
-            .and_then(|r| kip::ok_result(&r).and_then(Value::as_array).cloned())
-            .unwrap_or_default();
-
-        let pre_truncated =
-            concept_rows.len() >= 400 || prop_rows.len() >= 500 || assertion_rows.len() >= 600;
+        let pre_truncated = concept_rows.len() >= 400
+            || prop_rows.len() >= 500
+            || assertion_rows.len() >= 600
+            || evidence_rows.len() >= 300;
 
         let mut concepts_by_id: HashMap<String, Value> = HashMap::new();
         for c in &concept_rows {
@@ -1193,8 +1185,9 @@ impl MibMemoryBackendHost {
             }
         }
 
+        // Oldest first within a Proposition, so its last entry is its state now.
         let mut assertions_by_prop: HashMap<String, Vec<Value>> = HashMap::new();
-        for a in assertion_rows {
+        for a in assertion_rows.into_iter().rev() {
             if a["_system"]["state"] == "purged"
                 || a["_system"]["recording_validity"]["status"] == "invalidated"
             {
@@ -1279,7 +1272,8 @@ impl MibMemoryBackendHost {
                 let stance = a["stance"].as_str().unwrap_or("support");
                 let lc = a["lifecycle"]["status"].as_str().unwrap_or("active");
                 last_lifecycle = lc;
-                let at = a["valid_time"]["start"]
+                // A start known only as a bound is no date to show.
+                let at = a["valid_time"]["from"]
                     .as_str()
                     .or_else(|| a["asserted_at"].as_str())
                     .unwrap_or("");
@@ -1650,37 +1644,25 @@ impl MibMemoryBackendHost {
         } else {
             return Ok(None);
         };
-        let resp = run
-            .brain
-            .execute_fixture(kip::request_with(query, kip::param("id", element_id)))
-            .await?;
-        if !kip::succeeded(&resp) {
-            return Ok(None);
-        }
-        let Some(first) = kip::ok_result(&resp)
-            .and_then(Value::as_array)
-            .and_then(|rows| rows.first())
-        else {
-            return Ok(None);
-        };
-        Ok(render_expanded_element(first).map(|(_, txt)| txt))
+        let rows = read_rows(run, kip::request_with(query, kip::param("id", element_id))).await?;
+        Ok(rows
+            .first()
+            .and_then(render_expanded_element)
+            .map(|(_, txt)| txt))
     }
 
     async fn export_cognitive_capsule(&self, run: &ActiveRun) -> Result<String, BoxError> {
-        let export_cmd = KipRequest::single(
-            r#"EXPORT CAPSULE ?x WHERE {
-                ?x CONCEPT {}
-                UNION { ?x PROPOSITION (?s, ?pred, ?o) }
-                UNION { ?x ASSERTION {} }
-                UNION { ?x EVIDENCE {} }
-                UNION { ?x ACTIVITY {} }
-            } WITH { closure: "referential", provenance_depth: 5 }"#,
-        );
-        let resp = run.brain.execute_fixture(export_cmd).await?;
+        let resp = run
+            .brain
+            .execute_fixture(KipRequest::single(EXPORT_SPACE))
+            .await?;
         let mut capsule: Capsule = if kip::succeeded(&resp)
             && let Some(val) = kip::ok_result(&resp)
         {
             serde_json::from_value(val.clone())?
+        } else if kip::error_of(&resp).is_none_or(|e| e.code != "ProjectionTargetUnbound") {
+            // An empty state here would erase the Agent's memory next session.
+            return Err(format!("capsule export failed: {}", kip::error_message(&resp)).into());
         } else {
             // Empty Space: emit a valid zero-record KIP-Cognitive-Capsule.
             let payload = CapsulePayload {
@@ -1770,14 +1752,7 @@ impl MibMemoryBackendHost {
             ("LIST TYPES LIMIT 200", "TYPE", "ConceptType"),
             ("LIST PREDICATES LIMIT 200", "PREDICATE", "PredicateType"),
         ] {
-            let resp = run
-                .brain
-                .execute_fixture(KipRequest::single(list_cmd))
-                .await?;
-            let Some(entries) = kip::ok_result(&resp).and_then(Value::as_array) else {
-                continue;
-            };
-            for entry in entries {
+            for entry in read_rows(run, KipRequest::single(list_cmd)).await? {
                 let Some(sym_ref) = entry["ref"].as_str() else {
                     continue;
                 };
@@ -1787,10 +1762,10 @@ impl MibMemoryBackendHost {
                 let local_name = &sym_ref[prefix.len()..];
                 let d_resp = run
                     .brain
-                    .execute_fixture(KipRequest::single(format!(
-                        "DESCRIBE {desc_kw} {:?}",
-                        local_name
-                    )))
+                    .execute_fixture(kip::request_with(
+                        format!("DESCRIBE {desc_kw} :name"),
+                        kip::param("name", local_name),
+                    ))
                     .await?;
                 let def = kip::ok_result(&d_resp).and_then(|v| v.get("definition"));
                 let desc = def
@@ -1828,7 +1803,7 @@ impl MibMemoryBackendHost {
         if trimmed.is_empty() || trimmed == "{}" {
             return Ok(());
         }
-        let capsule = anda_cognitive_nexus::capsule::parse(trimmed)
+        let mut capsule = anda_cognitive_nexus::capsule::parse(trimmed)
             .map_err(|e| format!("invalid KIP-Cognitive-Capsule JSON: {e}"))?;
         anda_cognitive_nexus::capsule::verify(&capsule)
             .map_err(|e| format!("invalid KIP-Cognitive-Capsule digest: {e}"))?;
@@ -1860,28 +1835,26 @@ impl MibMemoryBackendHost {
                 let desc = def["description"]
                     .as_str()
                     .unwrap_or("Restored Space-local draft symbol.");
+                // Bound as parameters: Rust's `{:?}` writes escapes that are
+                // not KIP's.
+                let mut params = kip::param("name", local_name);
+                params.insert("description".into(), json!(desc));
                 let define_cmd = if kind == "ConceptType" {
-                    format!(
-                        "DEFINE CONCEPT TYPE {:?} {{ description: {:?} }}",
-                        local_name, desc
-                    )
+                    "DEFINE CONCEPT TYPE :name {description: :description}".to_string()
                 } else {
-                    let mut opts = vec![format!("description: {:?}", desc)];
+                    let mut opts = String::from("description: :description");
                     if def["functional"].as_bool() == Some(true) {
-                        opts.push("functional: true".into());
+                        opts.push_str(", functional: true");
                     }
                     if let Some(fb) = def["functional_by"].as_str() {
-                        opts.push(format!("functional_by: {:?}", fb));
+                        opts.push_str(", functional_by: :functional_by");
+                        params.insert("functional_by".into(), json!(fb));
                     }
-                    format!(
-                        "DEFINE PREDICATE {:?} {{ {} }}",
-                        local_name,
-                        opts.join(", ")
-                    )
+                    format!("DEFINE PREDICATE :name {{{opts}}}")
                 };
                 let _ = run
                     .brain
-                    .execute_fixture(KipRequest::single(define_cmd))
+                    .execute_fixture(kip::request_with(define_cmd, params))
                     .await?;
                 mappings.push(SymbolMapping {
                     kind: kind.to_string(),
@@ -1902,13 +1875,14 @@ impl MibMemoryBackendHost {
                     && !mappings.iter().any(|m| m.kind == kind && m.from == sym_ref)
                 {
                     let local_name = &sym_ref[prefix.len()..];
-                    let define_cmd = format!(
-                        "DEFINE {kw} {:?} {{ description: \"Restored draft symbol.\" }}",
-                        local_name
-                    );
                     let _ = run
                         .brain
-                        .execute_fixture(KipRequest::single(define_cmd))
+                        .execute_fixture(kip::request_with(
+                            format!(
+                                "DEFINE {kw} :name {{description: \"Restored draft symbol.\"}}"
+                            ),
+                            kip::param("name", local_name),
+                        ))
                         .await?;
                     mappings.push(SymbolMapping {
                         kind: kind.to_string(),
@@ -1919,24 +1893,21 @@ impl MibMemoryBackendHost {
             }
         }
 
+        rebind_speakers(run, &mut capsule).await?;
         run.brain.import_capsule(&capsule, false, &mappings).await?;
 
         // Refresh open-commitments flag after Capsule import.
-        let check = run
-            .brain
-            .execute_fixture(KipRequest::single(
+        let count = read_rows(
+            run,
+            KipRequest::single(
                 r#"FIND(COUNT(?c)) WHERE {
                     ?c CONCEPT {type: "Commitment"}
                     FILTER(IN(?c.attributes.status, ["pending", "blocked"]) || IS_NULL(?c.attributes.status))
                 }"#,
-            ))
-            .await?;
-        state.has_open_commitments = kip::ok_result(&check)
-            .and_then(Value::as_array)
-            .and_then(|r| r.first())
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-            > 0;
+            ),
+        )
+        .await?;
+        state.has_open_commitments = count.first().and_then(Value::as_u64).unwrap_or(0) > 0;
         Ok(())
     }
 
@@ -1944,58 +1915,55 @@ impl MibMemoryBackendHost {
         let mut artifacts = Vec::new();
 
         // 1. Skills + their current SkillRevision procedures
-        let skills_resp = run
-            .brain
-            .execute_fixture(KipRequest::single(
+        let skills = read_rows(
+            run,
+            KipRequest::single(
                 r#"FIND(?s.id, ?s.name, ?s.attributes, ?s.structural) WHERE {
                     ?s CONCEPT {type: "Skill"}
                 } ORDER BY ?s.id ASC LIMIT 128"#,
-            ))
-            .await?;
-        if let Some(rows) = kip::ok_result(&skills_resp).and_then(Value::as_array) {
-            for row in rows {
-                let Some(cols) = row.as_array() else { continue };
-                let Some(sid) = cols.first().and_then(Value::as_str) else {
-                    continue;
-                };
-                let name = cols.get(1).and_then(Value::as_str).unwrap_or_default();
-                let attrs = cols.get(2).cloned().unwrap_or(Value::Null);
-                let structural = cols.get(3).cloned().unwrap_or(Value::Null);
-                if attrs["status"].as_str() == Some("revoked") {
-                    continue;
-                }
-                let mut content = format!(
-                    "Skill: {} — {}",
-                    name,
-                    attrs["summary"].as_str().unwrap_or_default()
-                );
-                let rev_field = format!("{PROFILE}current_revision");
-                if let Some(rev_id) = structural[&rev_field]
-                    .as_array()
-                    .and_then(|a| a.first())
-                    .and_then(|v| v.as_str().or_else(|| v["id"].as_str()))
-                {
-                    let rev_resp = run
-                        .brain
-                        .execute_fixture(kip::request_with(
-                            "FIND(?r.attributes) WHERE { ?r CONCEPT {id: :id} } LIMIT 1",
-                            kip::param("id", rev_id),
-                        ))
-                        .await?;
-                    if let Some(rattrs) = kip::ok_result(&rev_resp)
-                        .and_then(Value::as_array)
-                        .and_then(|a| a.first())
-                    {
-                        content.push_str(&format!(" | revision: {rattrs}"));
-                    }
-                }
-                artifacts.push(json!({
-                    "artifact_id": sid,
-                    "artifact_type": "skill",
-                    "content": content,
-                    "metadata": { "name": name, "attributes": attrs },
-                }));
+            ),
+        )
+        .await?;
+        for row in skills {
+            let Some(cols) = row.as_array() else { continue };
+            let Some(sid) = cols.first().and_then(Value::as_str) else {
+                continue;
+            };
+            let name = cols.get(1).and_then(Value::as_str).unwrap_or_default();
+            let attrs = cols.get(2).cloned().unwrap_or(Value::Null);
+            let structural = cols.get(3).cloned().unwrap_or(Value::Null);
+            if attrs["status"].as_str() == Some("revoked") {
+                continue;
             }
+            let mut content = format!(
+                "Skill: {} — {}",
+                name,
+                attrs["summary"].as_str().unwrap_or_default()
+            );
+            let rev_field = format!("{PROFILE}current_revision");
+            if let Some(rev_id) = structural[&rev_field]
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_str().or_else(|| v["id"].as_str()))
+            {
+                let revision = read_rows(
+                    run,
+                    kip::request_with(
+                        "FIND(?r.attributes) WHERE { ?r CONCEPT {id: :id} } LIMIT 1",
+                        kip::param("id", rev_id),
+                    ),
+                )
+                .await?;
+                if let Some(rattrs) = revision.first() {
+                    content.push_str(&format!(" | revision: {rattrs}"));
+                }
+            }
+            artifacts.push(json!({
+                "artifact_id": sid,
+                "artifact_type": "skill",
+                "content": content,
+                "metadata": { "name": name, "attributes": attrs },
+            }));
         }
 
         // 2. Experiences, Insights, and active Commitments
@@ -2005,16 +1973,14 @@ impl MibMemoryBackendHost {
             ("Insight", "insight"),
             ("Commitment", "commitment"),
         ] {
-            let resp = run
-                .brain
-                .execute_fixture(kip::request_with(
+            let rows = read_rows(
+                run,
+                kip::request_with(
                     "FIND(?c.id, ?c.name, ?c.attributes) WHERE { ?c CONCEPT {type: :t} } ORDER BY ?c.id ASC LIMIT 128",
                     kip::param("t", ctype),
-                ))
-                .await?;
-            let Some(rows) = kip::ok_result(&resp).and_then(Value::as_array) else {
-                continue;
-            };
+                ),
+            )
+            .await?;
             for row in rows {
                 let Some(cols) = row.as_array() else { continue };
                 let Some(cid) = cols.first().and_then(Value::as_str) else {
@@ -2308,6 +2274,94 @@ fn sanitize_key(raw: &str) -> String {
     } else {
         out
     }
+}
+
+/// The rows of one read. MIB voids a run whose backend fails, so a failed read
+/// is an error: an empty answer would be scored as something the Brain forgot.
+async fn read_rows(run: &ActiveRun, request: KipRequest) -> Result<Vec<Value>, BoxError> {
+    let response = run.brain.execute_fixture(request).await?;
+    if !kip::succeeded(&response) {
+        return Err(kip::error_message(&response).into());
+    }
+    Ok(kip::ok_result(&response)
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default())
+}
+
+/// Everything a Space holds, as one Capsule.
+const EXPORT_SPACE: &str = r#"EXPORT CAPSULE ?x WHERE {
+    ?x CONCEPT {}
+    UNION { ?x PROPOSITION (?s, ?pred, ?o) }
+    UNION { ?x ASSERTION {} }
+    UNION { ?x EVIDENCE {} }
+    UNION { ?x ACTIVITY {} }
+} WITH { closure: "referential", provenance_depth: 5 }"#;
+
+/// Points every speaker in `capsule` at a Person this Space holds under the same
+/// key.
+///
+/// A `key` is Space-local, so an import leaves it behind, while the host finds a
+/// speaker by exactly that key: the next observation would create a second
+/// Person beside the restored one and divide its facts between them. An import
+/// does follow a canonical identity, so the keyed Person is bound to one first.
+async fn rebind_speakers(run: &ActiveRun, capsule: &mut Capsule) -> Result<(), BoxError> {
+    for record in &mut capsule.payload.records.0 {
+        if !is_person(record)
+            || record["merged_into"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty())
+        {
+            continue;
+        }
+        let Some(key) = record["key"].as_str().filter(|key| !key.is_empty()) else {
+            continue;
+        };
+        let canonical_id = match record["canonical_id"].as_str() {
+            Some(id) if !id.is_empty() => id.to_string(),
+            _ => format!("mib:person:{key}"),
+        };
+        let mut params = kip::param("key", key);
+        params.insert("canonical_id".into(), json!(canonical_id));
+        params.insert("name".into(), json!(record["name"].as_str().unwrap_or(key)));
+        // The import writes nothing for a record it resolves, so what the
+        // Person says about itself travels here.
+        let mut attributes = Vec::new();
+        for (name, value) in record["attributes"].as_object().into_iter().flatten() {
+            let slot = format!("attribute_{}", attributes.len());
+            attributes.push(format!("{}: :{slot}", kip::string_literal(name)));
+            params.insert(slot, value.clone());
+        }
+        let response = run
+            .brain
+            .execute_fixture(kip::request_with(
+                format!(
+                    r#"UPSERT CONCEPT ?person {{
+                        MATCH {{type: "Person", key: :key}}
+                        SET FIELDS {{name: :name, canonical_id: :canonical_id}}
+                        SET ATTRIBUTES {{{}}}
+                    }}"#,
+                    attributes.join(", ")
+                ),
+                params,
+            ))
+            .await?;
+        if !kip::succeeded(&response) {
+            return Err(
+                format!("speaker restore failed: {}", kip::error_message(&response)).into(),
+            );
+        }
+        record["canonical_id"] = json!(canonical_id);
+    }
+    capsule.integrity.content_digest =
+        payload_digest(&capsule.payload).map_err(|e| format!("capsule redigest failed: {e}"))?;
+    Ok(())
+}
+
+fn is_person(record: &Value) -> bool {
+    record["schema_ref"]
+        .as_str()
+        .is_some_and(|schema_ref| schema_ref.rsplit('/').next() == Some("Person"))
 }
 
 fn observation_role(kind: &str) -> &'static str {
@@ -2919,6 +2973,7 @@ pub fn parse_optional_time_ms(value: Option<&str>) -> Result<u64, BoxError> {
 }
 
 fn strip_optional_record_fields(rec: &mut Value, externalize_evidence: bool) {
+    let is_person = is_person(rec);
     let Some(obj) = rec.as_object_mut() else {
         return;
     };
@@ -2937,7 +2992,11 @@ fn strip_optional_record_fields(rec: &mut Value, externalize_evidence: bool) {
     obj.remove("governance");
     obj.remove("retention");
     obj.remove("facets");
-    obj.remove("key");
+    // `rebind_speakers` needs a Person's key. Formation finds everything else
+    // by searching.
+    if !is_person {
+        obj.remove("key");
+    }
     obj.remove("aliases");
     obj.remove("canonical_id");
     if obj
@@ -3777,6 +3836,221 @@ mod tests {
         assert!(trunc);
         assert_eq!(clipped.len(), 1);
         assert!(mib_safe_o200k_tokens(clipped[0]["content"].as_str().unwrap()) <= 236);
+    }
+
+    async fn seeded_run(host: &Arc<MibMemoryBackendHost>, run_id: &str) -> Arc<ActiveRun> {
+        let (code, reset) = host
+            .dispatch(
+                req(
+                    run_id,
+                    "r_reset",
+                    "reset",
+                    Some("2026-01-01T09:00:00Z"),
+                    json!({"mode": "fresh", "seed": 101}),
+                ),
+                Some("reset"),
+            )
+            .await;
+        assert_eq!(code, 200, "{reset}");
+        host.runs.lock().await.get(run_id).cloned().unwrap()
+    }
+
+    async fn fixture_write(run: &ActiveRun, request: KipRequest) {
+        let written = run.brain.execute_fixture(request).await.unwrap();
+        assert!(kip::succeeded(&written), "{written:?}");
+    }
+
+    async fn define_timezone(run: &ActiveRun) {
+        fixture_write(
+            run,
+            KipRequest::single(
+                r#"DEFINE PREDICATE "call_timezone" { description: "Preferred call timezone." }"#,
+            ),
+        )
+        .await;
+    }
+
+    async fn retrieved(host: &Arc<MibMemoryBackendHost>, run_id: &str, query: &str) -> Value {
+        let (code, reply) = host
+            .dispatch(
+                req(
+                    run_id,
+                    &format!("r_{}", sha256_hex(query.as_bytes())),
+                    "retrieve",
+                    Some("2026-01-03T10:00:00Z"),
+                    json!({"query": query, "limit_chars": 4000}),
+                ),
+                Some("retrieve"),
+            )
+            .await;
+        assert_eq!(code, 200, "{reply}");
+        reply["body"].clone()
+    }
+
+    /// The bounded reads keep the newest claims, not the oldest.
+    #[tokio::test]
+    async fn retrieval_keeps_the_newest_fact_of_a_long_run() {
+        let host = test_host();
+        let run = seeded_run(&host, "run_long").await;
+        define_timezone(&run).await;
+        for batch in 0..11 {
+            let mut kml = String::from(
+                "MUTATE { UPSERT CONCEPT ?user { MATCH {type: \"Person\", key: \"filler\"} SET FIELDS {name: \"Filler\"} }\n",
+            );
+            for index in 0..50 {
+                kml.push_str(&format!(
+                    "ASSERT (?user, \"call_timezone\", \"filler {batch}-{index}\") {{ by: ?user, mode: \"stated\", at: \"2026-01-01T09:00:00.000Z\" }}\n"
+                ));
+            }
+            kml.push('}');
+            fixture_write(&run, KipRequest::single(kml)).await;
+        }
+        fixture_write(
+            &run,
+            KipRequest::single(
+                r#"MUTATE {
+                    UPSERT CONCEPT ?sofia { MATCH {type: "Person", key: "sofia"} SET FIELDS {name: "Sofia"} }
+                    ASSERT (?sofia, "call_timezone", "Meridian zone") { by: ?sofia, mode: "stated", at: "2026-01-02T09:00:00.000Z" }
+                }"#,
+            ),
+        )
+        .await;
+        let body = retrieved(&host, "run_long", "Which call timezone does Sofia use?").await;
+        let items = body["items"].to_string();
+        assert!(items.contains("Meridian zone"), "{items}");
+        assert!(items.contains("by Sofia"), "{items}");
+        assert_eq!(body["truncated"], true);
+    }
+
+    /// A claim about a changed world is dated from the change it names.
+    #[tokio::test]
+    async fn retrieval_dates_a_claim_from_its_world_start() {
+        let host = test_host();
+        let run = seeded_run(&host, "run_valid").await;
+        define_timezone(&run).await;
+        fixture_write(
+            &run,
+            KipRequest::single(
+                r#"MUTATE {
+                    UPSERT CONCEPT ?sofia { MATCH {type: "Person", key: "sofia"} SET FIELDS {name: "Sofia"} }
+                    ASSERT (?sofia, "call_timezone", "Meridian zone") {
+                        by: ?sofia, mode: "stated", at: "2026-01-02T09:00:00.000Z",
+                        valid: {from: "2025-11-05T00:00:00.000Z"}
+                    }
+                }"#,
+            ),
+        )
+        .await;
+        let items =
+            retrieved(&host, "run_valid", "Which call timezone does Sofia use?").await["items"]
+                .to_string();
+        assert!(items.contains("@2025-11-05T00:00:00.000Z"), "{items}");
+    }
+
+    /// A description may hold any text, characters that Rust's Debug form
+    /// escapes in a way KIP does not read included.
+    #[tokio::test]
+    async fn draft_symbols_round_trip_with_any_description() {
+        let host = test_host();
+        let source = seeded_run(&host, "run_draft").await;
+        let description = "Café \u{2764}\u{fe0f} \"quoted\" \\ back\u{200b}slash";
+        fixture_write(
+            &source,
+            KipRequest::single(format!(
+                "DEFINE CONCEPT TYPE \"Venue\" {{ description: {} }}",
+                kip::string_literal(description)
+            )),
+        )
+        .await;
+        fixture_write(
+            &source,
+            KipRequest::single(
+                r#"CREATE CONCEPT ?v { TYPE "Venue" NAME "Lyra Hall" SET ATTRIBUTES {summary: "The hall"} }"#,
+            ),
+        )
+        .await;
+        let state = host.export_cognitive_capsule(&source).await.unwrap();
+
+        let target = seeded_run(&host, "run_draft_restored").await;
+        host.restore_cognitive_capsule(&target, &mut RunState::default(), &state)
+            .await
+            .unwrap();
+        let restored = host.collect_draft_definitions(&target).await.unwrap();
+        assert_eq!(restored[0]["description"], description, "{restored:?}");
+    }
+
+    /// The host finds a speaker by key, which an import leaves behind. A restored
+    /// speaker must still be the one the next observation resolves to, whether or
+    /// not the state was compacted.
+    #[tokio::test]
+    async fn a_restored_speaker_is_found_by_key_again() {
+        let host = test_host();
+        for label in ["lossless", "compacted"] {
+            let source = seeded_run(&host, &format!("run_speaker_{label}")).await;
+            define_timezone(&source).await;
+            fixture_write(
+                &source,
+                KipRequest::single(
+                    r#"MUTATE {
+                        UPSERT CONCEPT ?sofia { MATCH {type: "Person", key: "sofia"} SET FIELDS {name: "Sofia"} SET ATTRIBUTES {person_class: "human"} }
+                        CREATE EVIDENCE ?ev { SET FIELDS {evidence_class: "user_statement", payload: "Meridian zone, please", observed_at: "2026-01-01T09:05:00.000Z"} }
+                        ASSERT (?sofia, "call_timezone", "Meridian zone") { by: ?sofia, mode: "stated", evidence: ?ev, at: "2026-01-01T09:05:00.000Z" }
+                    }"#,
+                ),
+            )
+            .await;
+            let state = if label == "compacted" {
+                host.export_cognitive_capsule(&source).await.unwrap()
+            } else {
+                let raw = source
+                    .brain
+                    .execute_fixture(KipRequest::single(EXPORT_SPACE))
+                    .await
+                    .unwrap();
+                kip::ok_result(&raw).unwrap().to_string()
+            };
+            assert_eq!(
+                state.contains(r#""closure":"selective""#),
+                label == "compacted",
+                "{label}: {state}"
+            );
+
+            let target = seeded_run(&host, &format!("run_speaker_{label}_restored")).await;
+            host.restore_cognitive_capsule(&target, &mut RunState::default(), &state)
+                .await
+                .unwrap();
+            fixture_write(
+                &target,
+                KipRequest::single(
+                    r#"UPSERT CONCEPT ?sofia { MATCH {type: "Person", key: "sofia"} SET FIELDS {name: "Sofia"} }"#,
+                ),
+            )
+            .await;
+            let people = target
+                .brain
+                .execute_fixture(KipRequest::single(
+                    r#"FIND(?p.key, ?p.attributes.person_class) WHERE { ?p CONCEPT {type: "Person"} FILTER(?p.name == "Sofia") }"#,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                kip::ok_result(&people).unwrap(),
+                &json!([["sofia", "human"]]),
+                "{label}"
+            );
+            let owners = target
+                .brain
+                .execute_fixture(KipRequest::single(
+                    r#"FIND(?p.key) WHERE { PROPOSITION (?p, "call_timezone", ?zone) }"#,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                kip::ok_result(&owners).unwrap(),
+                &json!(["sofia"]),
+                "{label}"
+            );
+        }
     }
 
     #[tokio::test]

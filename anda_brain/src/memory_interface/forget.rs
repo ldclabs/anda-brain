@@ -503,16 +503,17 @@ impl Space {
                 }
                 claims.sort();
                 claims.dedup();
-                let (extra_dependents, candidate_choices) = self
+                let (sources, extra_dependents, candidate_choices) = self
                     .semantic_closure_before_delete(&claims, &evidence_targets)
                     .await?;
                 owned_concepts.extend(extra_dependents);
 
                 // Refuse early with zero writes if any element in the semantic
-                // closure carries an active legal hold.
+                // closure, the Evidence behind the claims included, carries an
+                // active legal hold.
                 for id in claims
                     .iter()
-                    .chain(evidence_targets.iter())
+                    .chain(sources.iter())
                     .chain(owned_concepts.iter())
                 {
                     if self.held(id).await {
@@ -1060,13 +1061,14 @@ impl Space {
         Ok(found)
     }
 
-    /// Collects Activity-linked owned dependents and candidate orphan `Choice`
-    /// Concepts before `product_delete` purges the Proposition and Activity rows.
+    /// Collects the claims' source Evidence, Activity-linked owned dependents
+    /// and candidate orphan `Choice` Concepts, in that order, before
+    /// `product_delete` purges the Proposition and Activity rows.
     async fn semantic_closure_before_delete(
         &self,
         claims: &[String],
         evidence_targets: &[String],
-    ) -> Result<(BTreeSet<String>, BTreeSet<String>), KipError> {
+    ) -> Result<(BTreeSet<String>, BTreeSet<String>, BTreeSet<String>), KipError> {
         let nexus = self.memory.nexus();
         let mut seed_evidence: BTreeSet<String> = evidence_targets.iter().cloned().collect();
         let mut owned_dependents: BTreeSet<String> = BTreeSet::new();
@@ -1201,7 +1203,7 @@ impl Space {
                 }
             }
         }
-        Ok((owned_dependents, candidate_choices))
+        Ok((seed_evidence, owned_dependents, candidate_choices))
     }
 
     /// Deletes one claim's closure through the product path, returning the

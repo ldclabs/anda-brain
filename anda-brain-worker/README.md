@@ -82,7 +82,7 @@ pnpm --filter @ldclabs/anda-brain-worker check
 ## Memory Interface
 
 `POST /v1/{space}/memory` 接收一个 KIP 2.0 Memory Interface 请求（`kip_memory: "2.0"`，
-`observe` / `recall` / `revise` / `feedback` / `forget` 之一），返回 Memory Interface
+`observe` / `recall` / `revise` / `feedback` / `forget` / `stage` / `status` 之一），返回 Memory Interface
 `Response`（不是 `{result}` 包装），失败也以 `status: "failed"` 加 KIP 错误放在 Response 里。
 描述符见 `GET /` 与 `GET /v1/{space}/info` 的 `memory_interface`，与 `DESCRIBE CAPABILITIES`
 一致：只有 `memory_basic`。行为与 Rust 服务相同（见 [API](../anda_brain/API_cn.md#memory-interface)），

@@ -71,7 +71,7 @@ Cloudflare Worker 是另一套能力更少的实现，见[其 README](../anda-br
 | --- | --- | --- |
 | 公开读 | public Space 上任何人都可调用。若提供了 Space token，仍会校验以保留其标签限制；结果跨越全部标签的接口拒绝带标签的令牌。私有 Space 需要 `read` 凭据。 | `/recall`、`/recall_structured`、对话记录、Wiki 读取 |
 | 宽松公开读 | 同上，但在 public Space 上不校验令牌 | `/info`、`/status`、`/formation_status`、`/memory_status`、`/memory/attention`、`/schema/drafts`、`/probe`、`/execute_kip_readonly` |
-| 需凭据 | 具有所需作用域的 CWT 或 Space token | `/formation`、`/maintenance`、`/memory/pin`、`/memory/forget`、Memory Interface 变更类意图 |
+| 需凭据 | 具有所需作用域的 CWT 或 Space token | `/formation`、`/maintenance`、`/memory/pin`、`/memory/forget`、Memory Interface 变更类意图与 `status` |
 | 管理 | 针对本 Space 的 CWT；拒绝 Space token | `/management/*`、`/schema/promote`、`semantic` 遗忘 |
 | 管理员 | `sub` 列于 `MANAGERS` 的 CWT | `/admin/*` |
 | 运行时 | 经验证的凭据，加上 `BRAIN_RUNTIME_CONFIG` 中的显式映射 | `/attention`、`/attention/{id}/responses`、`/outcomes`、`/runtime/status` |
@@ -89,6 +89,7 @@ Cloudflare Worker 是另一套能力更少的实现，见[其 README](../anda-br
 每个 Space 都在 `memory_basic` 级别提供可选的 KIP 2.0 Memory Interface
 （`KIP-2.0-Memory-Interface.md`，线上形状见 `kip-memory.schema.json`）：五个意图——
 `observe`、`recall`、`revise`、`feedback`、`forget`——共用一种请求形状，一次一个意图。
+另有两个宿主操作使用同一形状：`stage` 捕获来源，`status` 读取回执。
 不声明 `memory_experience`、`memory_learning`、`durable_brain_runtime`、
 `receiver_fencing` 与 Capsule 交换；`requires` 中要求它们的请求在执行任何操作前返回
 `UnsupportedCapability`。原有端点不变；业务 Agent 应走这条路径。
@@ -109,7 +110,7 @@ Cloudflare Worker 是另一套能力更少的实现，见[其 README](../anda-br
 
 | 端点 | 鉴权 | 请求 / 结果 |
 | --- | --- | --- |
-| `POST /v1/{space_id}/memory` | recall：`read`（公开 Space 允许匿名）；变更类：`write`；`semantic` forget 需要 CWT（所有者） | Memory Interface `Request` → `Response`（不是 `RpcResponse`） |
+| `POST /v1/{space_id}/memory` | recall：`read`（公开 Space 允许匿名）；`status`：`read` 凭据；变更类（含 `stage`）：`write`；`semantic` forget 需要 CWT（所有者） | Memory Interface `Request` → `Response`（不是 `RpcResponse`） |
 | `POST /v1/{space_id}/memory/sources` | `write` | `StageSourceInput` → `RpcResponse<StagedSourceRef>` |
 | `GET /v1/{space_id}/memory/sources/{source_ref}` | `read` 凭据 | 暂存该来源的调用方可读 `RpcResponse<StagedSource>` |
 | `GET /v1/{space_id}/memory/receipts/{receipt_ref}` | `read` 凭据 | `RpcResponse<{receipt, progress, result, warnings}>` |
@@ -130,7 +131,7 @@ Cloudflare Worker 是另一套能力更少的实现，见[其 README](../anda-br
 export interface StageSourceInput {
   messages: Message[]; // 1–16 条观察到的消息；消息的 `timestamp`（Unix 毫秒）是它被观察到的时间
   observed_at?: string; // RFC 3339，规范为毫秒 UTC；缺省为捕获时间
-  kind?: 'message' | 'tool_trace' | 'artifact';
+  kind?: 'message' | 'tool_trace' | 'document' | 'artifact';
   order?: { stream_ref: string; event_ref: string; ordinal: number; predecessor_receipts?: string[] };
   idempotency_key: string; // 同键同字节 → 同一句柄；字节不同 → 409
 }
@@ -139,11 +140,11 @@ export interface StagedSourceRef { source_ref: string; source_digest: string; ca
 export interface MemoryRequest {
   kip_memory: '2.0';
   request_id?: string;
-  operation: 'observe' | 'recall' | 'revise' | 'feedback' | 'forget';
+  operation: 'observe' | 'recall' | 'revise' | 'feedback' | 'forget' | 'stage' | 'status';
   space?: { id: string }; // 给出时必须是本 Space
   scope?: { task_ref?: string; context_refs?: string[] };
   budget?: { max_output_tokens?: number; deadline_ms?: number; tokenizer?: string };
-  idempotency_key?: string; // 变更类必填，recall 不接受
+  idempotency_key?: string; // 变更类必填，recall 与 status 不接受
   requires?: ('memory_basic' | 'memory_experience' | 'memory_learning')[];
   input: object; // 各意图见下
 }
@@ -151,6 +152,12 @@ export interface MemoryRequest {
 
 **先暂存再受理。** `observe`、`revise`、`feedback` 引用 `source_ref`：暂存句柄（`src-…`）或
 已有的 active Evidence id。准入先于落盘：已被 forget 排除的字节会被拒绝，也不绑定任何键。
+
+`stage`（`{content, kind?, observed_at?, source_actor?, source_order?}`）与
+`POST …/memory/sources` 做同样的捕获，返回 `StagedSourceRef`。`content` 是一条消息或消息列表，
+每条为字符串或 `{role, content, name?, timestamp?}`。`source_actor` 可以是角色（纯文本内容按该
+角色记录），也可以是提供来源的人名；人名只用于未署名的 user 消息，绝不用于助手或工具的话。
+`status`（`{receipt_ref}`）的结果与 `GET …/memory/receipts/{receipt_ref}` 相同。
 
 **作用域。** `task_ref` 与 `context_refs` 是精确句柄：本 Space 的 active Concept id，或由宿主
 映射到作用域 Concept 的不透明字符串（`event_class: "memory_scope"` 的 `Event`，键为
@@ -219,14 +226,18 @@ Formation 按 Space 队列顺序处理，前驱失败的后继直接失败，绝
 **recall**（`{query?, target_ref?, mode?, goal?, context?, after?, detail?, time?, attention_cursor?}`）
 返回 `Briefing`：
 
-- 已知 Concept ID 时，传入 `input: {"target_ref":"C-1","mode":"answer"}` 并省略 `query`。服务直接读取双向主张、最终信念和可见 Evidence，遵循 `scope`、`time` 和 `after`，无需调用规划模型。 `action` 使用同一计划。仅匹配来源文本的条目标记为 `source`。隐藏或未知的目标统一返回 `NotFoundOrNotVisible`；历史搜索索引不可用时，证据覆盖标为不完整。
+- 已知 Concept ID 时，传入 `input: {"target_ref":"C-1","mode":"answer"}` 并省略 `query`。服务直接读取双向主张、最终信念和可见 Evidence，遵循 `scope`、`time` 和 `after`，无需调用规划模型。`action` 与 `resume` 使用同一计划。仅匹配来源文本的条目标记为 `source`。隐藏或未知的目标统一返回 `NotFoundOrNotVisible`；历史搜索索引不可用时，证据覆盖标为不完整。
 - `after` 中的回执必须属于调用方（否则 `NotFoundOrNotVisible`）；宿主逐个等待到 `deadline_ms`。
   未完成的列在 `coverage.pending_receipts`，响应为 `pending` 且 `action_eligible: false`；失败的
   写进 `uncertainties`。固定的 `time.as_of_seq` 早于某个 `after` 回执的 `available_seq` 时返回
   `PreconditionFailed`。
 - `mode: "attention"` 返回作用域内、`attention_cursor` 之后提起的注意力（与
-  `GET /memory/attention` 相同的条目）和新游标；不调用模型，不写任何东西。`mode: "resume"`
-  在作用域简报上附带这一页（最小 resume：尚未维护 WorkingState）。
+  `GET /memory/attention` 相同的条目）和新游标；不调用模型，不写任何东西。
+- `mode: "resume"` 在作用域简报上附带这一页。省略 `query` 和 `target_ref` 时同样不调用模型：
+  宿主读取作用域内最新的 WorkingState（4 条）、SelfModel（3 条）和一般 Insight（8 条），再读取
+  至多三个核心对象各自的至多 12 条主张——先是人物，其次是本 Space 自有类型的概念，最后是 Agent
+  自身。因这些上限漏掉状态、Insight 或主张时，`evidence` 为 `incomplete`，响应为 `partial`；对象的
+  选取不计入。带 `query` 时与 `answer` 一样运行一次 Recall。
 - `answer`（默认）与 `action` 针对问题运行一次 Recall；只有当它引用的全部内容都在作用域内时，
   其文字才作为 `summary`。条目由宿主构建：每条被引用的主张都在请求的上下文集、`time.valid_at`
   （`FOR TIME`）与 `time.as_of_seq`（`AS OF SEQ`）下经 `BELIEF` 重新读取，因此 `epistemic_status`
@@ -277,7 +288,7 @@ Space 序号。如果实时召回期间序号发生变化，宿主会重做这�
 摘要检查包含 Evidence 读取与已失效的抽取，但不会把来源记录加入记忆使用计数。
 
 已知限制：`memory_experience` 需要达到 KIP-CognitiveMemory 级的 Nexus（GradingState 与血缘字段的
-计算视图、选择依赖尚未实现），因此不声明；`resume` 没有 WorkingState；被关闭打断的 Formation 以
+计算视图、选择依赖尚未实现），因此不声明；被关闭打断的 Formation 以
 结果未知报告为 `failed`，不会重跑；只有来源字节以内联方式保存的抽取才能做 recording repair；
 conformance 适配器的真实模型运行未作为证据记录。
 

@@ -1702,56 +1702,56 @@ impl Space {
         self.scheduled_maintenance_scope(now_ms).is_some()
     }
 
-    /// Selects the scheduled maintenance scope due for this Space right now,
-    /// combining the 24h clock floor with optional `AutoSleepConfig`
-    /// unmaintained-formation and idle-window sleep consolidation triggers.
+    /// The maintenance scope due for this Space right now, whether or not
+    /// anything is being formed: the auto-sleep threshold, then the idle
+    /// window, then the 24h clock floor.
     fn scheduled_maintenance_scope(&self, now_ms: u64) -> Option<MaintenanceScope> {
         let formation_id = self.formation.get_processed().unwrap_or(0);
-        if formation_id == 0 {
-            return None;
-        }
         let at = self.maintenance.get_processed_at();
-        let maintained_id = at.full.max(at.quick).max(at.daydream);
-        let max_attempted = [
-            MaintenanceScope::Full,
-            MaintenanceScope::Quick,
-            MaintenanceScope::Daydream,
-        ]
-        .into_iter()
-        .map(|s| self.maintenance.get_attempted_at(s))
-        .max()
-        .unwrap_or(0);
+        let attempted = |scope| self.maintenance.get_attempted_at(scope);
+        // The same rule as the Formation hook, so a tick catches a cycle the
+        // hook could not start and waits out the same backoff after a failure.
+        if self.auto_sleep.formations_threshold.is_some_and(|n| n > 0)
+            && let Some(scope) =
+                hooks::due_scope_for(formation_id, &at, &self.auto_sleep, attempted)
+        {
+            return Some(scope);
+        }
 
-        if formation_id > maintained_id && max_attempted < formation_id {
-            if let Some(threshold) = self.auto_sleep.formations_threshold.filter(|&n| n > 0)
-                && formation_id >= maintained_id + threshold
+        let idle_window = self.auto_sleep.idle_window.filter(|d| !d.is_zero());
+        if let Some(idle) = idle_window {
+            // Once per burst of Formation, completed or not.
+            let handled = [
+                MaintenanceScope::Full,
+                MaintenanceScope::Quick,
+                MaintenanceScope::Daydream,
+            ]
+            .into_iter()
+            .map(attempted)
+            .chain([at.full, at.quick, at.daydream])
+            .max()
+            .unwrap_or(0);
+            let idle_ms = u64::try_from(idle.as_millis()).unwrap_or(u64::MAX);
+            let last_form_ms = self.last_formation_at_ms.load(Ordering::Acquire);
+            if formation_id > handled
+                && last_form_ms > 0
+                && now_ms.saturating_sub(last_form_ms) >= idle_ms
             {
-                let full_every = threshold.saturating_mul(3).max(threshold);
-                return Some(if formation_id >= at.full + full_every {
+                return Some(if formation_id >= at.full + 24 {
                     MaintenanceScope::Full
                 } else {
                     MaintenanceScope::Quick
                 });
             }
-            if let Some(idle) = self.auto_sleep.idle_window.filter(|d| !d.is_zero()) {
-                let idle_ms = u64::try_from(idle.as_millis()).unwrap_or(u64::MAX);
-                let last_form_ms = self.last_formation_at_ms.load(Ordering::Acquire);
-                if last_form_ms > 0 && now_ms.saturating_sub(last_form_ms) >= idle_ms {
-                    return Some(if formation_id >= at.full + 24 {
-                        MaintenanceScope::Full
-                    } else {
-                        MaintenanceScope::Quick
-                    });
-                }
-            }
         }
 
         if at.start_at == 0 {
-            if self.auto_sleep.idle_window.is_some_and(|d| !d.is_zero()) {
-                return None;
-            }
-            return Some(MaintenanceScope::Full);
+            // Never maintained. Due only once something has been formed, and
+            // an idle window decides when.
+            return (formation_id > 0 && idle_window.is_none()).then_some(MaintenanceScope::Full);
         }
+        // `Full` on purpose: retention expiry and the schema census, which a
+        // quiet Space is missing, belong to that scope alone.
         (now_ms.saturating_sub(at.start_at) >= MAINTENANCE_MAX_INTERVAL_MS)
             .then_some(MaintenanceScope::Full)
     }

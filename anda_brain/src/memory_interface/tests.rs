@@ -3253,3 +3253,287 @@ async fn fulfilled_commitments_are_excluded_and_verbose_summary_compacts_before_
     );
     f.space.close().await.unwrap();
 }
+
+/// Compacting the prose makes room for structured items. An answer that cites
+/// none has nothing to make room for, so only the output budget may cut it.
+#[tokio::test]
+async fn an_answer_that_cites_no_memory_keeps_its_prose() {
+    let f = fixture("mi_uncited_prose").await;
+    let answer = format!(
+        "{}THE_END",
+        "The runbook explains the rollout step by step. ".repeat(40)
+    );
+    f.script.push(Step::Final(answer.clone()));
+    let brief = briefing(
+        &f.space
+            .memory_request(
+                NS,
+                false,
+                request(
+                    "recall",
+                    None,
+                    None,
+                    json!({"query": "How do we roll out?"}),
+                ),
+            )
+            .await,
+    );
+    assert!(brief.items.is_empty(), "{brief:?}");
+    assert_eq!(brief.summary, answer);
+
+    // A budget the prose does not fit still compacts it.
+    f.script.push(Step::Final(answer.clone()));
+    let mut tight = request(
+        "recall",
+        None,
+        None,
+        json!({"query": "How do we roll out?"}),
+    );
+    tight.budget = Some(wire::Budget {
+        max_output_tokens: Some(400),
+        deadline_ms: Some(10_000),
+        tokenizer: None,
+    });
+    let compacted = briefing(&f.space.memory_request(NS, false, tight).await);
+    assert!(
+        !compacted.summary.is_empty() && compacted.summary.len() < answer.len(),
+        "{compacted:?}"
+    );
+    f.space.close().await.unwrap();
+}
+
+/// First-hand means extracted from intact Evidence. An Insight that names no
+/// source at all has no producing basis to check (Spec §57.6).
+#[tokio::test]
+async fn an_insight_without_any_source_is_not_action_eligible() {
+    let f = fixture("mi_unsourced_insight").await;
+    let created = anda_kip::execute_request(
+        f.space.memory.nexus().as_ref(),
+        &crate::kip::request(
+            r#"CREATE CONCEPT ?rule {
+                TYPE "Insight" NAME "Unsourced rule"
+                SET ATTRIBUTES {insight_class: "constraint", summary: "Never deploy on Fridays"}
+            }"#,
+        ),
+    )
+    .await;
+    assert!(crate::kip::succeeded(&created), "{created:?}");
+    f.script.push(Step::Final("Check the rule first.".into()));
+    let brief = briefing(
+        &f.space
+            .memory_request(
+                NS,
+                false,
+                request(
+                    "recall",
+                    None,
+                    None,
+                    json!({"mode": "action", "query": "Can we deploy?"}),
+                ),
+            )
+            .await,
+    );
+    assert_eq!(constraints(&brief), 1, "{brief:?}");
+    assert!(!brief.coverage.action_eligible, "{brief:?}");
+    assert!(
+        brief
+            .coverage
+            .unverified_preconditions
+            .iter()
+            .any(|u| u.contains("unverifiable")),
+        "{brief:?}"
+    );
+    assert!(brief.items.iter().all(|item| !item.action_eligible));
+    f.space.close().await.unwrap();
+}
+
+/// `source_actor` names who spoke, so only a user turn may take it.
+#[test]
+fn a_source_actor_names_only_the_user_turns_of_a_conversation() {
+    let messages = stage_messages_from_content(
+        json!([
+            {"role": "user", "content": "I prefer dark mode"},
+            {"role": "assistant", "content": "Noted, switching now"},
+            {"role": "tool", "content": {"theme": "dark"}},
+            {"role": "user", "name": "bob", "content": "Me too"},
+            "And larger fonts"
+        ]),
+        Some("alice"),
+    );
+    let speakers: Vec<_> = messages
+        .iter()
+        .map(|m| (m.role.as_str(), m.name.as_deref()))
+        .collect();
+    assert_eq!(
+        speakers,
+        [
+            ("user", Some("alice")),
+            ("assistant", None),
+            ("tool", None),
+            ("user", Some("bob")),
+            ("user", Some("alice")),
+        ]
+    );
+}
+
+/// A counterparty is a Person key. An element id names an existing Concept,
+/// which a key of the same text would only shadow.
+#[test]
+fn an_element_id_is_not_a_counterparty_key() {
+    let spoken_by = |name: &str| {
+        intake::inferred_source_counterparty(&stage_messages_from_content(
+            json!("I prefer dark mode"),
+            Some(name),
+        ))
+    };
+    assert_eq!(spoken_by("alice").as_deref(), Some("alice"));
+    assert_eq!(spoken_by("C-1"), None);
+}
+
+/// Resume serves the task it was asked for, whatever other tasks wrote since.
+#[tokio::test]
+async fn a_scoped_resume_finds_its_own_state_behind_newer_foreign_ones() {
+    let f = fixture("mi_resume_scope").await;
+    let nexus = f.space.memory.nexus();
+    let working_state = async |task: &str| {
+        let handle = f
+            .space
+            .resolve_scope(
+                Some(&serde_json::from_value(json!({"task_ref": task})).unwrap()),
+                true,
+            )
+            .await
+            .unwrap();
+        let written = anda_kip::execute_request(
+            nexus.as_ref(),
+            &crate::kip::request_with(
+                r#"CREATE CONCEPT ?state {
+                    TYPE "WorkingState" NAME :name
+                    SET ATTRIBUTES {summary: :summary, basis_seq: 1}
+                    SET FACET "MemoryScope" {task_ref: :scope_task, context_refs: :contexts}
+                }"#,
+                serde_json::Map::from_iter([
+                    ("name".into(), json!(format!("state of {task}"))),
+                    ("summary".into(), json!(format!("Next step of {task}"))),
+                    ("scope_task".into(), json!(handle.task)),
+                    ("contexts".into(), json!(handle.contexts)),
+                ]),
+            ),
+        )
+        .await;
+        assert!(crate::kip::succeeded(&written), "{written:?}");
+    };
+    working_state("release").await;
+    for other in 0..6 {
+        working_state(&format!("other-{other}")).await;
+    }
+
+    let resume = |scope: Json| request("recall", None, Some(scope), json!({"mode": "resume"}));
+    let response = f
+        .space
+        .memory_request(NS, false, resume(json!({"task_ref": "release"})))
+        .await;
+    let brief = briefing(&response);
+    let texts: Vec<_> = brief.items.iter().map(|item| item.text.as_str()).collect();
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("Next step of release")),
+        "{brief:?}"
+    );
+    assert!(
+        texts.iter().all(|text| !text.contains("other-")),
+        "{brief:?}"
+    );
+    assert!(brief.coverage.complete, "{brief:?}");
+    assert_eq!(response.status, Status::Succeeded);
+    f.space.close().await.unwrap();
+}
+
+/// A hold on the source blocks the whole deletion before anything is erased:
+/// the claim cannot go, so neither may the memory formed beside it.
+#[tokio::test]
+async fn a_held_source_blocks_semantic_forget_before_any_write() {
+    let f = fixture("mi_forget_held_source").await;
+    let source = stage(
+        &f.space,
+        "held",
+        "I prefer the dark scheme",
+        "2026-09-01T00:00:00.000Z",
+    )
+    .await;
+    f.script.write(
+        r#"MUTATE {
+            UPSERT CONCEPT ?user { MATCH {type: "Person", key: "user"} SET FIELDS {name: "User"} }
+            UPSERT CONCEPT ?dark { MATCH {type: "ColorScheme", key: "dark"} SET FIELDS {name: "dark"} }
+            ASSERT ?a (?user, "prefers", ?dark) { by: ?user, mode: "stated", evidence: :msg1, at: "2026-09-01T00:00:00.000Z" }
+            CREATE CONCEPT ?note { TYPE "Event" NAME "Scheme note" SET ATTRIBUTES {event_class: "statement", summary: "Chose dark"} }
+            CREATE ACTIVITY ?act {
+                SET FIELDS {activity_class: "extraction", status: "completed"}
+                SET STRUCTURAL {("inputs", :msg1) ("outputs", ?note) ("outputs", ?a)}
+            }
+        }"#,
+    );
+    f.script.done();
+    let observed = f
+        .space
+        .memory_request(
+            NS,
+            true,
+            request(
+                "observe",
+                Some("observe:held"),
+                None,
+                json!({"source_ref": source}),
+            ),
+        )
+        .await;
+    let progress = wait_available(&f.space, &observed.receipt.unwrap().receipt_ref).await;
+    assert_eq!(progress.disposition, Some(wire::Disposition::Formed));
+    let claim = claims(&f.space, "dark").await.remove(0);
+    let evidence = claim["evidence"][0]["id"]
+        .as_str()
+        .or_else(|| claim["evidence"][0].as_str())
+        .unwrap();
+    let held = f
+        .space
+        .run_kip_settlement(crate::kip::request_with(
+            "SET RETENTION :id {legal_hold: true}",
+            crate::kip::param("id", evidence),
+        ))
+        .await
+        .unwrap();
+    assert!(crate::kip::succeeded(&held), "{held:?}");
+
+    let forgot = f
+        .space
+        .memory_request(
+            NS,
+            true,
+            request(
+                "forget",
+                Some("forget:held"),
+                None,
+                json!({"target_ref": claim["id"], "mode": "semantic"}),
+            ),
+        )
+        .await;
+    assert_eq!(
+        forgot.error.as_ref().map(|error| error.code.as_str()),
+        Some("LegalHoldConflict"),
+        "{forgot:?}"
+    );
+    let notes = f
+        .space
+        .execute_kip_readonly(crate::kip::request(
+            r#"FIND(?c.name) WHERE { ?c CONCEPT {type: "Event"} FILTER(?c.name == "Scheme note") }"#,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        crate::kip::ok_result(&notes).unwrap(),
+        &json!(["Scheme note"])
+    );
+    assert_eq!(claims(&f.space, "dark").await.len(), 1);
+    f.space.close().await.unwrap();
+}
