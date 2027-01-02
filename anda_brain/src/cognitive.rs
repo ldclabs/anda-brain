@@ -96,7 +96,18 @@ impl MemoryRuntimeTool {
             }
         }
         if args.operation == "content_digest" {
-            let content = args.content.ok_or("content is required")?;
+            let raw_content = args.content.ok_or("content is required")?;
+            let content = match &raw_content {
+                Json::String(s)
+                    if s.trim_start().starts_with('{') || s.trim_start().starts_with('[') =>
+                {
+                    match serde_json::from_str::<Json>(s) {
+                        Ok(parsed @ (Json::Object(_) | Json::Array(_))) => parsed,
+                        _ => raw_content,
+                    }
+                }
+                _ => raw_content,
+            };
             if serde_json::to_vec(&content)?.len() > 65_536 {
                 return Err("content exceeds 64 KiB".into());
             }
@@ -166,7 +177,7 @@ static DEFINITION: LazyLock<FunctionDefinition> = LazyLock::new(|| {
             "operation":{"type":"string","enum":["syntax","status","content_digest","arm_watch","lease_task"]},
             "target_ref":{"type":["string","null"]},
             "expected_version":{"type":["integer","null"]},
-            "content":{"description":"Canonical JSON to digest; for a SkillRevision, all attributes except behavior_digest. Null for other operations."}
+            "content":{"type":["object","array","string","number","boolean","null"],"description":"Canonical JSON value to digest (pass a JSON object directly for SkillRevision attributes, excluding behavior_digest). Null for other operations."}
         },
         "required":["operation","target_ref","expected_version","content"]
     }
@@ -212,5 +223,31 @@ impl Tool<BaseCtx> for MemoryRuntimeTool {
             .execute(args, ctx.agent == crate::agents::MaintenanceAgent::NAME)
             .await?;
         Ok(ToolOutput::new(result))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_digest_normalizes_json_encoded_object_strings_identically_to_objects() {
+        let obj_a = json!({
+            "procedure": "1. Check fence; 2. Run replay test",
+            "task_family": "async-queue/duplicate-delivery"
+        });
+        let obj_b_str = r#"{"task_family":"async-queue/duplicate-delivery","procedure":"1. Check fence; 2. Run replay test"}"#;
+        let parsed = match Json::String(obj_b_str.to_string()) {
+            Json::String(ref s)
+                if s.trim_start().starts_with('{') || s.trim_start().starts_with('[') =>
+            {
+                serde_json::from_str::<Json>(s).unwrap()
+            }
+            other => other,
+        };
+        assert_eq!(
+            anda_cognitive_nexus::content_digest(&obj_a).unwrap(),
+            anda_cognitive_nexus::content_digest(&parsed).unwrap()
+        );
     }
 }

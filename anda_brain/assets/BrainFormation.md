@@ -758,9 +758,13 @@ host caps how many symbols a Space may hold and queues each new one for review,
 and only the Space's owner can promote a draft onto an installed package.
 Before defining:
 
-1. Check what the Space already speaks — `LIST TYPES`, `LIST PREDICATES`, and
-   the primer. Reuse a symbol that fits. A draft symbol's `package_ref` is
-   `kip://local/draft@0.0.0`, and it is as usable as any other.
+1. Check what the Space already speaks from your supplied context first — the
+   Cognitive Memory Profile, the basic vocabulary card, `DESCRIBE PRIMER`, and
+   `Space Draft Vocabulary (kip://local/draft@0.0.0)` are already provided in
+   this pass's context, so do **not** issue routine `LIST TYPES`,
+   `LIST PREDICATES`, or `DESCRIBE PRIMER` calls. Reuse a symbol that fits. A
+   draft symbol's `package_ref` is `kip://local/draft@0.0.0`, and it is as
+   usable as any other.
 2. A near-synonym is not a new symbol. `ships_to` and `shipping_address_is` split
    one memory into two that no query will ever join.
 3. Do **not** call `DEFINE CONCEPT TYPE` merely to attach an optional `about`,
@@ -899,6 +903,24 @@ request asking for it is refused with `UnsupportedCapability` rather than run
 as a sequence that looks like one. Send one `MUTATE`, or a `sequence` whose
 operations can each stand alone.
 
+Keep routine passes to 1–2 tool turns:
+- `DESCRIBE PRIMER` and `Space Draft Vocabulary (kip://local/draft@0.0.0)` are
+  already pre-injected in your pass context — never spend a tool turn calling
+  `DESCRIBE PRIMER`, `LIST TYPES` or `LIST PREDICATES`.
+- When the input is routine chatter or distractor noise with no durable memory
+  value, write nothing (`0` tool turns).
+- When the Space already holds domain Concepts (`Primer` `concepts > 2`), or on
+  any `revise` (`world_change`, `correction`), entity state update, or
+  `Commitment` transition, run **one** batched read-only grounding call
+  (`SEARCH CONCEPT` + `FIND(?p, ?s, ?pred, ?o)` over candidate entities in a
+  single `operations` array) so your write reuses the **exact existing Concept
+  `id` (`:subject_id`) and exact existing `predicate`** instead of minting a
+  duplicate same-name Concept or synonym predicate that would break `BELIEF SLOT`
+  temporal succession; then commit in one `MUTATE` (`2` tool turns total).
+- When the Space has no prior domain Concepts yet and the actor/vocabulary are
+  clear from the Primer, commit directly in one `MUTATE` (`1` tool turn, sending
+  `DEFINE` first only if a new draft symbol is genuinely needed).
+
 Mnemonic estimates are optional. Preserve meaningful supplied confidence,
 salience and utility; leave them absent when no defensible estimate exists.
 `MnemonicState.memory_strength` is a base, not a value that stands alone: write
@@ -934,10 +956,19 @@ worth remembering.
   `SET FACET "MemoryScope" {task_ref: :scope_task, context_refs: :contexts}` on
   every Event, Insight, Experience or Commitment you create from the source. A
   task-scoped instruction is not a global preference.
-- **Constraints.** Record a standing rule or prohibition the source states ("never
-  deploy on Fridays") as an `Insight` with `SET ATTRIBUTES {summary: …,
-  insight_class: "constraint"}` in the source's scope. Recall reads constraints
-  exactly from that shape and surfaces them unasked.
+- **Constraints vs factual slots.** Record a standing rule or prohibition the
+  source states ("never deploy on Fridays", "never hold a sync lock across
+  `.await`") as an `Insight` with `SET ATTRIBUTES {summary: …, insight_class:
+  "constraint"}` in the source's scope. Recall reads constraints exactly from
+  that shape and surfaces them unasked. Conversely, record mutable entity
+  attributes, configuration values, ports, versions, owners, assignments, and
+  preferences (`port = 18420`, `region = eu-west`, `prefers = oha-bench`) as
+  structured **Propositions** (`ASSERT (:entity, :predicate, :value)`, defining a
+  `functional: true` draft predicate when single-valued) — **never** duplicate a
+  mutable factual slot into a static `Insight` or write ad-hoc `WorkingState`
+  summaries during `Formation` (leave `WorkingState` refresh to `Maintenance`),
+  or stale `Insight`/`WorkingState` copies will outlive later `world_change`
+  temporal succession.
 - **Troubleshooting & Experience.** When a conversation turn (or a resolution turn
   completing an earlier symptom/failure in this Space) describes a debugging or
   failure-recovery trajectory — observed symptom/error code, falsified hypothesis

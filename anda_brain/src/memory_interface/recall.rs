@@ -1400,7 +1400,7 @@ impl Space {
                 if !scope.admits(task.as_deref(), &contexts) {
                     return Some(None);
                 }
-                concept_item(&row, false, false).map(Some)
+                concept_item(&row, false, false, self.serves_learning_standing()).map(Some)
             }
             anda_kip::ElementKind::Evidence => {
                 let (task, contexts) = concept_scope(&row);
@@ -1447,6 +1447,7 @@ impl Space {
         };
         let truncated = rows.len() > CHANNEL_LIMIT;
         let mut items = Vec::new();
+        let learning_standing = self.serves_learning_standing();
         for row in rows.into_iter().take(CHANNEL_LIMIT) {
             // The dependency check reads these same rows at this snapshot.
             if let Some(id) = row["id"].as_str() {
@@ -1459,7 +1460,7 @@ impl Space {
             if !scope.admits(task.as_deref(), &contexts) {
                 continue;
             }
-            if let Some(candidate) = concept_item(&row, true, false) {
+            if let Some(candidate) = concept_item(&row, true, false, learning_standing) {
                 items.push(candidate);
             }
         }
@@ -1504,6 +1505,7 @@ impl Space {
         };
         let mut failures = Vec::new();
         let mut experiences = Vec::new();
+        let learning_standing = self.serves_learning_standing();
         for row in rows {
             if let Some(id) = row["id"].as_str() {
                 cache
@@ -1522,12 +1524,12 @@ impl Space {
                 continue;
             }
             if is_failure && failures.len() < SEARCH_LIMIT {
-                if let Some(candidate) = concept_item(&row, false, false) {
+                if let Some(candidate) = concept_item(&row, false, false, learning_standing) {
                     failures.push(candidate);
                 }
             } else if is_experience
                 && experiences.len() < SEARCH_LIMIT
-                && let Some(candidate) = concept_item(&row, false, false)
+                && let Some(candidate) = concept_item(&row, false, false, learning_standing)
             {
                 experiences.push(candidate);
             }
@@ -1603,6 +1605,7 @@ impl Space {
             Plan::approximate(true)
         };
         let mut items = Vec::new();
+        let learning_standing = self.serves_learning_standing();
         for row in rows.into_iter().take(SEARCH_LIMIT) {
             // `FIND(?c)` already returned the full Concept row at this
             // snapshot; populate `cache.rows` directly instead of issuing an
@@ -1617,7 +1620,7 @@ impl Space {
             if !scope.admits(task.as_deref(), &contexts) {
                 continue;
             }
-            if let Some(candidate) = concept_item(&row, false, false) {
+            if let Some(candidate) = concept_item(&row, false, false, learning_standing) {
                 items.push(candidate);
             }
         }
@@ -1984,7 +1987,12 @@ impl Space {
 /// `include_resume_views` admits consolidated `WorkingState` and `SelfModel`
 /// items on `mode: "resume"` without turning derived views that a `RecallAgent`
 /// merely inspected for staleness into `accepted` claims on `answer`/`action` passes.
-fn concept_item(row: &Json, required: bool, include_resume_views: bool) -> Option<Candidate> {
+fn concept_item(
+    row: &Json,
+    required: bool,
+    include_resume_views: bool,
+    learning_standing: bool,
+) -> Option<Candidate> {
     let id = row["id"].as_str()?;
     let type_name = row["schema_ref"].as_str().map(local).unwrap_or("");
     let attributes = &row["attributes"];
@@ -2078,17 +2086,59 @@ fn concept_item(row: &Json, required: bool, include_resume_views: bool) -> Optio
             } else {
                 name.to_string()
             };
+            let (skill_standing, label) = if revoked {
+                (
+                    Standing::Revoked,
+                    format!("Procedure (revoked, grants no permission): {detail}"),
+                )
+            } else if learning_standing && attributes["status"] == "adopted" {
+                let cur_rev = row["structural"].as_object().and_then(|st| {
+                    st.iter()
+                        .find(|(k, _)| local(k) == "current_revision")
+                        .and_then(|(_, v)| v.as_array()?.first())
+                        .and_then(reference_id)
+                });
+                let cur_eval = row["structural"].as_object().and_then(|st| {
+                    st.iter()
+                        .find(|(k, _)| local(k) == "current_evaluation")
+                        .and_then(|(_, v)| v.as_array()?.first())
+                        .and_then(reference_id)
+                });
+                let grading = row["facets"].as_object().and_then(|facets| {
+                    facets
+                        .iter()
+                        .find(|(k, _)| local(k) == "GradingState")
+                        .map(|(_, v)| v)
+                });
+                let verified = match (cur_rev, cur_eval, grading) {
+                    (Some(rev), Some(ev), Some(g)) => {
+                        g["revision_ref"].as_str() == Some(rev)
+                            && g["evaluation_ref"].as_str() == Some(ev)
+                    }
+                    _ => false,
+                };
+                if verified {
+                    (
+                        Standing::Validated,
+                        format!("Procedure (validated, grants no permission): {detail}"),
+                    )
+                } else {
+                    (
+                        Standing::Unverifiable,
+                        format!("Procedure (unverifiable, grants no permission): {detail}"),
+                    )
+                }
+            } else {
+                (
+                    Standing::Unproven,
+                    format!("Procedure candidate (unproven, grants no permission): {detail}"),
+                )
+            };
             (
                 ItemRole::Procedure,
                 EpistemicStatus::NotApplicable,
-                // Only the learning level serves validated standing; here a
-                // procedure is an unproven candidate, or a revoked warning.
-                Some(if revoked {
-                    Standing::Revoked
-                } else {
-                    Standing::Unproven
-                }),
-                format!("Procedure candidate (unproven, grants no permission): {detail}"),
+                Some(skill_standing),
+                label,
                 required,
             )
         }

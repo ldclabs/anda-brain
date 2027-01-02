@@ -860,6 +860,7 @@ impl Space {
             learning,
         });
         this.recover_product_change().await?;
+        this.restore_persisted_capabilities().await?;
         hooks.bind_space(Arc::downgrade(&this));
         #[cfg(feature = "autonomous")]
         this.trust.bind_space(Arc::downgrade(&this));

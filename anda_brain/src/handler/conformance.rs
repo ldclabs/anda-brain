@@ -361,6 +361,53 @@ enum HostControlInput {
         namespace: String,
         input: crate::memory_interface::StageSourceInput,
     },
+    ConfigureCapabilities {
+        bundles: Vec<String>,
+        #[serde(default)]
+        durable_brain_runtime: bool,
+        #[serde(default)]
+        receiver_fencing: bool,
+    },
+    SetEvaluationPolicy {
+        #[serde(default)]
+        expected_version: u64,
+        policy: anda_kip::cognitive::EvaluationPolicy,
+    },
+    LeaseTask {
+        #[serde(default)]
+        principal: Option<String>,
+        task_ref: String,
+        expected_version: u64,
+        expires_at: String,
+    },
+    RegisterFencedReceiver {
+        resource: String,
+        #[serde(default = "default_fence_one")]
+        initial_fence: u64,
+    },
+    AdmitFencedDispatch {
+        principal: String,
+        task_ref: String,
+        attempt_ref: String,
+        fencing_token: u64,
+        request: crate::memory_interface::FencedActionRequest,
+    },
+    AdvanceReceiverEpoch {
+        resource: String,
+        fence: u64,
+    },
+    DeliverFencedDispatch {
+        permit: crate::memory_interface::FencedPermit,
+        request: crate::memory_interface::FencedActionRequest,
+        now: String,
+    },
+    InspectFencedReceiver {
+        resource: String,
+    },
+}
+
+fn default_fence_one() -> u64 {
+    1
 }
 
 /// POST /admin/{space_id}/conformance/host_control
@@ -459,6 +506,120 @@ pub async fn post_conformance_host_control(
         HostControlInput::StageAs { namespace, input } => {
             match space.stage_memory_source(&namespace, input).await {
                 Ok(staged) => json!({ "status": "succeeded", "result": staged }),
+                Err(err) => json!({
+                    "status": "failed",
+                    "error": anda_kip::ErrorObject::from(err),
+                }),
+            }
+        }
+        HostControlInput::ConfigureCapabilities {
+            bundles,
+            durable_brain_runtime,
+            receiver_fencing,
+        } => match space
+            .configure_memory_runtime(bundles, durable_brain_runtime, receiver_fencing)
+            .await
+        {
+            Ok(desc) => json!({ "status": "succeeded", "descriptor": desc }),
+            Err(err) => json!({
+                "status": "failed",
+                "error": anda_kip::ErrorObject::from(err),
+            }),
+        },
+        HostControlInput::SetEvaluationPolicy {
+            expected_version,
+            policy,
+        } => match space
+            .memory
+            .nexus()
+            .system_session()
+            .set_evaluation_policy(DEFAULT_SPACE, expected_version, policy)
+            .await
+        {
+            Ok(row) => json!({
+                "status": "succeeded",
+                "version": row.version,
+                "policy": row.value,
+            }),
+            Err(err) => json!({
+                "status": "failed",
+                "error": anda_kip::ErrorObject::from(err),
+            }),
+        },
+        HostControlInput::LeaseTask {
+            principal,
+            task_ref,
+            expected_version,
+            expires_at,
+        } => {
+            let nexus = space.memory.nexus();
+            let session = match principal {
+                Some(p) => nexus.session(AuthContext::principal(p)),
+                None => nexus.system_session(),
+            };
+            match session
+                .lease_task(DEFAULT_SPACE, &task_ref, expected_version, &expires_at)
+                .await
+            {
+                Ok(res) => json!({ "status": "succeeded", "result": res }),
+                Err(err) => json!({
+                    "status": "failed",
+                    "error": anda_kip::ErrorObject::from(err),
+                }),
+            }
+        }
+        HostControlInput::RegisterFencedReceiver {
+            resource,
+            initial_fence,
+        } => match space
+            .register_fenced_receiver(resource, initial_fence)
+            .await
+        {
+            Ok(res) => json!({ "status": "succeeded", "result": res }),
+            Err(err) => json!({
+                "status": "failed",
+                "error": anda_kip::ErrorObject::from(err),
+            }),
+        },
+        HostControlInput::AdmitFencedDispatch {
+            principal,
+            task_ref,
+            attempt_ref,
+            fencing_token,
+            request,
+        } => match space
+            .admit_fenced_dispatch(principal, task_ref, attempt_ref, fencing_token, request)
+            .await
+        {
+            Ok(res) => json!({ "status": "succeeded", "result": res }),
+            Err(err) => json!({
+                "status": "failed",
+                "error": anda_kip::ErrorObject::from(err),
+            }),
+        },
+        HostControlInput::AdvanceReceiverEpoch { resource, fence } => {
+            match space.advance_fenced_receiver_epoch(resource, fence).await {
+                Ok(res) => json!({ "status": "succeeded", "result": res }),
+                Err(err) => json!({
+                    "status": "failed",
+                    "error": anda_kip::ErrorObject::from(err),
+                }),
+            }
+        }
+        HostControlInput::DeliverFencedDispatch {
+            permit,
+            request,
+            now,
+        } => match space.deliver_fenced_dispatch(permit, request, now).await {
+            Ok(res) => json!({ "status": "succeeded", "result": res }),
+            Err(err) => json!({
+                "status": "failed",
+                "error": anda_kip::ErrorObject::from(err),
+            }),
+        },
+        HostControlInput::InspectFencedReceiver { resource } => {
+            match space.inspect_fenced_receiver(&resource).await {
+                Ok(res) => json!({ "status": "succeeded", "result": res }),
                 Err(err) => json!({
                     "status": "failed",
                     "error": anda_kip::ErrorObject::from(err),

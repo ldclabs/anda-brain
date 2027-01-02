@@ -41,6 +41,7 @@ pub use recall::*;
 #[derive(Default)]
 pub(crate) struct PrimerCache {
     cached: RwLock<Option<(PrimerKey, Json)>>,
+    cached_vocab: RwLock<Option<(u64, String)>>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -121,6 +122,40 @@ impl PrimerCache {
             }
         }
         Ok(primer)
+    }
+
+    pub(crate) async fn get_or_refresh_draft_vocabulary(
+        &self,
+        memory: &MemoryManagement,
+        primer: &Json,
+    ) -> String {
+        let schema_ver = primer["space"]["schema_environment_version"].as_u64();
+        if let Some(ver) = schema_ver
+            && let Some((cached_ver, ref text)) = *self.cached_vocab.read()
+            && cached_ver == ver
+        {
+            return text.clone();
+        }
+        let nexus = memory.nexus();
+        let Ok(vocab) = crate::vocabulary::MemoryVocabulary::load(&nexus).await else {
+            return r#"{"draft_types":[],"draft_predicates":[]}"#.to_string();
+        };
+        let mut obj = serde_json::json!({
+            "draft_types": vocab.draft_types,
+            "draft_predicates": vocab.draft_predicates,
+        });
+        if !vocab.types.is_empty() || !vocab.predicates.is_empty() {
+            obj["host_types"] = serde_json::json!(vocab.types);
+            obj["host_predicates"] = serde_json::json!(vocab.predicates);
+        }
+        let rendered = obj.to_string();
+        if let Some(ver) = schema_ver {
+            let mut slot = self.cached_vocab.write();
+            if slot.as_ref().is_none_or(|(old_ver, _)| ver >= *old_ver) {
+                *slot = Some((ver, rendered.clone()));
+            }
+        }
+        rendered
     }
 }
 

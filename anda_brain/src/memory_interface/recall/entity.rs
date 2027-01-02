@@ -84,6 +84,11 @@ impl Space {
         };
         let mut truncated = claims.len() > CHANNEL_LIMIT;
         let mut items = Vec::new();
+        if let Some(self_item) =
+            super::concept_item(&entity, false, false, self.serves_learning_standing())
+        {
+            items.push(self_item);
+        }
         let mut cited = BTreeSet::new();
         for parts in claims.into_iter().take(CHANNEL_LIMIT) {
             let (p, belief) = (&parts[0], &parts[1]);
@@ -239,12 +244,13 @@ impl Space {
 
         let mut truncated = false;
         let mut candidates: Vec<Candidate> = Vec::new();
+        let learning_standing = self.serves_learning_standing();
         for page in [working_states, self_models, insights] {
             let (rows, left_out) = page?;
             truncated |= left_out;
             candidates.extend(
                 rows.iter()
-                    .filter_map(|row| super::concept_item(row, false, true)),
+                    .filter_map(|row| super::concept_item(row, false, true, learning_standing)),
             );
         }
 

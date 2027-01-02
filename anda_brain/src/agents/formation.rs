@@ -1,6 +1,6 @@
 use anda_core::{
-    Agent, AgentContext, AgentOutput, BoxError, CompletionRequest, Document, Message, Resource,
-    StateFeatures, Tool, estimate_tokens,
+    Agent, AgentContext, AgentOutput, BoxError, CompletionRequest, Document, Message, ModelEffort,
+    Resource, StateFeatures, Tool, estimate_tokens,
 };
 use anda_db::{
     collection::Collection,
@@ -104,6 +104,7 @@ pub struct FormationAgent {
     clock: Arc<crate::runtime::BusinessClock>,
     tasks: crate::runtime::RuntimeTasks,
     primer_cache: Arc<super::PrimerCache>,
+    effort: Option<ModelEffort>,
 }
 
 impl FormationAgent {
@@ -127,6 +128,7 @@ impl FormationAgent {
             clock: Arc::new(crate::runtime::BusinessClock::default()),
             tasks: crate::runtime::RuntimeTasks::default(),
             primer_cache: Arc::new(super::PrimerCache::default()),
+            effort: Some(ModelEffort::Low),
             max_input_tokens,
             memory,
             conversations,
@@ -154,6 +156,11 @@ impl FormationAgent {
 
     pub(crate) fn with_primer_cache(mut self, cache: Arc<super::PrimerCache>) -> Self {
         self.primer_cache = cache;
+        self
+    }
+
+    pub fn with_effort(mut self, effort: Option<ModelEffort>) -> Self {
+        self.effort = effort;
         self
     }
 
@@ -690,6 +697,11 @@ impl FormationAgent {
             },
         );
 
+        let draft_vocab = self
+            .primer_cache
+            .get_or_refresh_draft_vocabulary(&self.memory, &primer)
+            .await;
+
         // The observation this pass was called on, for the runtime to mint as
         // Evidence (Spec §71.1). Set unconditionally — see [`Observation`] —
         // and before the completion, so every `execute_kip` the model makes
@@ -733,6 +745,10 @@ impl FormationAgent {
             &[
                 ("`DESCRIBE PRIMER` Result", &primer.to_string()),
                 (
+                    "Space Draft Vocabulary (`kip://local/draft@0.0.0`)",
+                    &draft_vocab,
+                ),
+                (
                     "Counterparty Profile",
                     &serde_json::to_string(&counterparty_info).unwrap_or_default(),
                 ),
@@ -764,6 +780,7 @@ impl FormationAgent {
                 chat_history,
                 tools: ctx.tool_definitions(Some(&self.tool_dependencies())),
                 tool_choice_required: false,
+                effort: self.effort,
                 ..Default::default()
             },
             vec![],

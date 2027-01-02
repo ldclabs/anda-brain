@@ -1367,6 +1367,29 @@ impl MibMemoryBackendHost {
 
         // 2. High-signal Concepts (Insights, Commitments, Skills, Experiences, Notes, Domain Attributes).
         let rev_field = format!("{PROFILE}current_revision");
+        let has_step_field = format!("{PROFILE}has_step");
+        let mut linked_step_ids: BTreeSet<String> = BTreeSet::new();
+        for c in &concept_rows {
+            if c["_system"]["state"] != "active" {
+                continue;
+            }
+            let type_local = c["schema_ref"]
+                .as_str()
+                .unwrap_or("")
+                .rsplit('/')
+                .next()
+                .unwrap_or("");
+            if type_local == "Experience"
+                && let Some(steps) = c["structural"][&has_step_field].as_array()
+            {
+                for step in steps {
+                    if let Some(sid) = step.as_str().or_else(|| step["id"].as_str()) {
+                        linked_step_ids.insert(sid.to_string());
+                    }
+                }
+            }
+        }
+
         for c in &concept_rows {
             if c["_system"]["state"] != "active" || c["attributes"]["event_class"] == "memory_scope"
             {
@@ -1382,7 +1405,9 @@ impl MibMemoryBackendHost {
                 .rsplit('/')
                 .next()
                 .unwrap_or("");
-            if type_local == "SkillRevision" {
+            if matches!(type_local, "SkillRevision" | "SleepTask")
+                || (type_local == "ExperienceStep" && linked_step_ids.contains(cid))
+            {
                 continue;
             }
             let name = c["name"].as_str().unwrap_or("");
@@ -1392,19 +1417,41 @@ impl MibMemoryBackendHost {
                 .or_else(|| attrs["goal"].as_str())
                 .unwrap_or("");
 
-            let (kind_prio, content) = match type_local {
+            let (kind_prio, zero_overlap_bonus, matched_bonus, content) = match type_local {
                 "Insight" => {
                     let raw_text = if summary.is_empty() { name } else { summary };
                     if raw_text.trim().is_empty() {
                         continue;
                     }
-                    let text: String = raw_text.chars().take(240).collect();
-                    let role = if attrs["insight_class"] == "constraint" {
+                    let is_constraint = attrs["insight_class"] == "constraint";
+                    let task_family = attrs["task_family"].as_str().unwrap_or("").trim();
+                    let is_procedural = !task_family.is_empty()
+                        || matches!(
+                            attrs["insight_class"].as_str(),
+                            Some("procedural" | "lesson" | "counterexample" | "causal_rule")
+                        );
+                    let max_chars = if is_procedural { 720 } else { 240 };
+                    let text: String = raw_text.chars().take(max_chars).collect();
+                    let role = if is_constraint {
                         "constraint"
                     } else {
                         "insight"
                     };
-                    (0u8, format!("[{role}|accepted] {text}"))
+                    let z_bonus = if is_constraint || task_family == "skill" {
+                        6
+                    } else if is_procedural {
+                        5
+                    } else {
+                        3
+                    };
+                    let m_bonus = if is_constraint {
+                        5
+                    } else if is_procedural {
+                        4
+                    } else {
+                        3
+                    };
+                    (0u8, z_bonus, m_bonus, format!("[{role}|accepted] {text}"))
                 }
                 "Commitment" => {
                     let st = attrs["status"].as_str().unwrap_or("pending");
@@ -1422,7 +1469,7 @@ impl MibMemoryBackendHost {
                         .filter(|s| !s.is_empty())
                         .map(|t| format!(" trigger={t}"))
                         .unwrap_or_default();
-                    (0u8, format!("[commitment|{st}] {text}{due}{trig}"))
+                    (0u8, 3, 4, format!("[commitment|{st}] {text}{due}{trig}"))
                 }
                 "Skill" => {
                     if attrs["status"] == "revoked"
@@ -1431,12 +1478,14 @@ impl MibMemoryBackendHost {
                         continue;
                     }
                     let mut proc_txt = String::new();
+                    let mut has_revision = false;
                     if let Some(rev_id) = c["structural"][&rev_field]
                         .as_array()
                         .and_then(|a| a.first())
                         .and_then(|v| v.as_str().or_else(|| v["id"].as_str()))
                         && let Some(rev) = concepts_by_id.get(rev_id)
                     {
+                        has_revision = true;
                         state
                             .expand_pins
                             .insert(cid.to_string(), vec![rev_id.to_string()]);
@@ -1457,9 +1506,75 @@ impl MibMemoryBackendHost {
                     } else {
                         name.to_string()
                     };
-                    (1u8, format!("[skill] {head}{proc_txt}"))
+                    let z_bonus = if has_revision || !summary.is_empty() {
+                        6
+                    } else {
+                        4
+                    };
+                    (1u8, z_bonus, 4, format!("[skill] {head}{proc_txt}"))
                 }
-                "Experience" | "ExperienceStep" | "Event" => {
+                "Experience" => {
+                    let outcome = attrs["outcome_status"].as_str().unwrap_or("recorded");
+                    let extra = compact_json_attrs(attrs, 180);
+                    let mut step_ids: Vec<String> = Vec::new();
+                    let mut step_snippets: Vec<String> = Vec::new();
+                    if let Some(steps) = c["structural"][&has_step_field].as_array() {
+                        for (s_idx, step_ref) in steps.iter().enumerate() {
+                            if let Some(sid) = step_ref.as_str().or_else(|| step_ref["id"].as_str())
+                            {
+                                step_ids.push(sid.to_string());
+                                if let Some(step_c) = concepts_by_id.get(sid) {
+                                    let sname = step_c["name"].as_str().unwrap_or(sid);
+                                    let (line, _) = format_experience_step(
+                                        s_idx + 1,
+                                        sname,
+                                        &step_c["attributes"],
+                                    );
+                                    step_snippets.push(line);
+                                }
+                            }
+                        }
+                    }
+                    if !step_ids.is_empty() {
+                        state.expand_pins.insert(cid.to_string(), step_ids.clone());
+                    }
+                    let steps_txt = if step_snippets.is_empty() {
+                        String::new()
+                    } else {
+                        let joined = step_snippets.join(" -> ");
+                        let capped: String = joined.chars().take(260).collect();
+                        format!(" | steps: {capped}")
+                    };
+                    let base_body = if !summary.is_empty() {
+                        format!("{summary} {extra}")
+                    } else {
+                        format!("{name} {extra}")
+                    };
+                    let body = format!("{}{steps_txt}", base_body.trim());
+                    if body.trim().is_empty() {
+                        continue;
+                    }
+                    let has_procedural_structure = !step_ids.is_empty()
+                        || has_procedural_experience_attrs(attrs)
+                        || matches!(outcome, "failure" | "aborted");
+                    let z_bonus = if has_procedural_structure { 5 } else { 1 };
+                    let m_bonus = if has_procedural_structure { 3 } else { 1 };
+                    (
+                        2u8,
+                        z_bonus,
+                        m_bonus,
+                        format!("[experience|{outcome}] {}", body.trim()),
+                    )
+                }
+                "ExperienceStep" => {
+                    let (step_line, _) = format_experience_step(1, name, attrs);
+                    if step_line.trim().is_empty() {
+                        continue;
+                    }
+                    let z_bonus = if !summary.is_empty() { 4 } else { 1 };
+                    (2u8, z_bonus, 2, format!("[experience_step] {step_line}"))
+                }
+                "Event" => {
                     let outcome = attrs["outcome_status"].as_str().unwrap_or("recorded");
                     let extra = compact_json_attrs(attrs, 200);
                     let body = if !summary.is_empty() {
@@ -1470,7 +1585,7 @@ impl MibMemoryBackendHost {
                     if body.trim().is_empty() {
                         continue;
                     }
-                    (2u8, format!("[experience|{outcome}] {}", body.trim()))
+                    (2u8, 1, 1, format!("[experience|{outcome}] {}", body.trim()))
                 }
                 "WorkingState" | "SelfModel" | "Note" => {
                     let extra = compact_json_attrs(attrs, 220);
@@ -1481,7 +1596,7 @@ impl MibMemoryBackendHost {
                     } else {
                         continue;
                     };
-                    (2u8, format!("[{type_local}] {text}"))
+                    (2u8, 1, 1, format!("[{type_local}] {text}"))
                 }
                 "Person" => continue,
                 _ => {
@@ -1489,18 +1604,16 @@ impl MibMemoryBackendHost {
                     if extra.is_empty() {
                         continue;
                     }
-                    (2u8, format!("[concept|{type_local}] {name}: {extra}"))
+                    (2u8, 1, 1, format!("[concept|{type_local}] {name}: {extra}"))
                 }
             };
             let overlap = score_query_overlap(&q_tokens, &content);
-            let base_bonus = if kind_prio == 0 { 3 } else { 1 };
-            scored.push((
-                (overlap as i64) * 10 + base_bonus,
-                kind_prio,
-                seq,
-                cid.to_string(),
-                content,
-            ));
+            let score = if overlap > 0 {
+                (overlap as i64) * 10 + matched_bonus
+            } else {
+                zero_overlap_bonus
+            };
+            scored.push((score, kind_prio, seq, cid.to_string(), content));
         }
 
         // 3. Verbatim active Evidence fallback when query tokens match raw evidence details.
@@ -1966,10 +2079,89 @@ impl MibMemoryBackendHost {
             }));
         }
 
-        // 2. Experiences, Insights, and active Commitments
+        // 2. Experiences (with ordered `has_step` ExperienceStep chains), SkillRevisions, Insights, and active Commitments
+        let experiences = read_rows(
+            run,
+            KipRequest::single(
+                r#"FIND(?c.id, ?c.name, ?c.attributes, ?c.structural) WHERE {
+                    ?c CONCEPT {type: "Experience"}
+                } ORDER BY ?c.id ASC LIMIT 128"#,
+            ),
+        )
+        .await?;
+        let has_step_field = format!("{PROFILE}has_step");
+        for row in experiences {
+            let Some(cols) = row.as_array() else { continue };
+            let Some(cid) = cols.first().and_then(Value::as_str) else {
+                continue;
+            };
+            let name = cols.get(1).and_then(Value::as_str).unwrap_or_default();
+            let attrs = cols.get(2).cloned().unwrap_or(Value::Null);
+            let structural = cols.get(3).cloned().unwrap_or(Value::Null);
+            let mut step_lines = Vec::new();
+            let mut step_meta = Vec::new();
+            if let Some(steps) = structural[&has_step_field].as_array() {
+                for (idx, step_ref) in steps.iter().enumerate() {
+                    let Some(step_id) = step_ref.as_str().or_else(|| step_ref["id"].as_str())
+                    else {
+                        continue;
+                    };
+                    let step_rows = read_rows(
+                        run,
+                        kip::request_with(
+                            "FIND(?s.name, ?s.attributes) WHERE { ?s CONCEPT {id: :id} } LIMIT 1",
+                            kip::param("id", step_id),
+                        ),
+                    )
+                    .await?;
+                    if let Some(scols) = step_rows.first().and_then(Value::as_array) {
+                        let sname = scols.first().and_then(Value::as_str).unwrap_or(step_id);
+                        let sattrs = scols.get(1).cloned().unwrap_or(Value::Null);
+                        let (line, mut meta) = format_experience_step(idx + 1, sname, &sattrs);
+                        if let Some(obj) = meta.as_object_mut() {
+                            obj.insert("step_id".into(), json!(step_id));
+                        }
+                        step_lines.push(line);
+                        step_meta.push(meta);
+                    }
+                }
+            }
+            let joined = step_lines.join(" -> ");
+            let goal = attrs["goal"].as_str().unwrap_or_default();
+            let outcome = attrs["outcome_status"].as_str().unwrap_or("recorded");
+            let outcome_sum = attrs["outcome_summary"]
+                .as_str()
+                .or_else(|| attrs["summary"].as_str())
+                .unwrap_or_default();
+            let extra = compact_json_attrs(&attrs, 200);
+            let mut parts = vec![format!("Experience: {name} ({outcome})")];
+            if !goal.is_empty() {
+                parts.push(format!("goal={goal}"));
+            }
+            if !outcome_sum.is_empty() && outcome_sum != goal {
+                parts.push(format!("outcome={outcome_sum}"));
+            }
+            if !extra.is_empty() {
+                parts.push(extra);
+            }
+            if !joined.is_empty() {
+                parts.push(format!("steps: [{joined}]"));
+            }
+            let content = parts.join(" | ");
+            let mut metadata = json!({ "name": name, "attributes": attrs });
+            if !step_meta.is_empty() {
+                metadata["steps"] = Value::Array(step_meta);
+            }
+            artifacts.push(json!({
+                "artifact_id": cid,
+                "artifact_type": "experience",
+                "content": content,
+                "metadata": metadata,
+            }));
+        }
+
         for (ctype, atype) in [
             ("SkillRevision", "skill_revision"),
-            ("Experience", "experience"),
             ("Insight", "insight"),
             ("Commitment", "commitment"),
         ] {
@@ -2545,6 +2737,118 @@ fn resolve_endpoint_label(
         return (label, cid);
     }
     (ep.to_string(), None)
+}
+
+fn has_procedural_experience_attrs(attrs: &Value) -> bool {
+    [
+        "avoid",
+        "lesson",
+        "lessons",
+        "failure_modes",
+        "preconditions",
+        "recovery",
+        "counterexamples",
+        "outcome_summary",
+    ]
+    .iter()
+    .any(|key| match attrs.get(*key) {
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(o)) => !o.is_empty(),
+        _ => false,
+    })
+}
+
+fn format_experience_step(index: usize, name: &str, attrs: &Value) -> (String, Value) {
+    let step_kind = attrs["step_kind"].as_str().unwrap_or("step");
+    let action = attrs["summary"]
+        .as_str()
+        .or_else(|| attrs["action"].as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(name);
+    let tool = attrs["tool"].as_str().filter(|s| !s.trim().is_empty());
+    let result_status = attrs["result_status"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty());
+    let feedback = attrs["actual_observation"]
+        .as_str()
+        .or_else(|| attrs["feedback"].as_str())
+        .or_else(|| attrs["outcome"].as_str())
+        .or_else(|| attrs["error"].as_str())
+        .filter(|s| !s.trim().is_empty());
+    let expected = attrs["expected_observation"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty());
+    let decision = attrs["decision_summary"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty());
+
+    let mut details = Vec::new();
+    if let Some(t) = tool {
+        details.push(format!("tool={t}"));
+    }
+    if let Some(st) = result_status {
+        details.push(format!("result={st}"));
+    }
+    if let Some(fb) = feedback
+        && !action.contains(fb)
+    {
+        details.push(format!("feedback={fb}"));
+    }
+    if let Some(exp) = expected {
+        details.push(format!("expected={exp}"));
+    }
+    if let Some(dec) = decision {
+        details.push(format!("rationale={dec}"));
+    }
+    if let Some(map) = attrs.as_object() {
+        for (k, v) in map {
+            if matches!(
+                k.as_str(),
+                "step_kind"
+                    | "summary"
+                    | "action"
+                    | "tool"
+                    | "result_status"
+                    | "actual_observation"
+                    | "feedback"
+                    | "outcome"
+                    | "error"
+                    | "expected_observation"
+                    | "decision_summary"
+                    | "timestamp"
+            ) || v.is_null()
+            {
+                continue;
+            }
+            let val_str = match v {
+                Value::String(s) if !s.trim().is_empty() => s.trim().to_string(),
+                Value::String(_) => continue,
+                Value::Array(a) if a.is_empty() => continue,
+                Value::Object(o) if o.is_empty() => continue,
+                other => other.to_string(),
+            };
+            details.push(format!("{k}={val_str}"));
+        }
+    }
+
+    let line = if details.is_empty() {
+        format!("{index}.[{step_kind}] {action}")
+    } else {
+        format!("{index}.[{step_kind}] {action} ({})", details.join(", "))
+    };
+    let meta = json!({
+        "index": index,
+        "step_kind": step_kind,
+        "action": action,
+        "tool": tool,
+        "result_status": result_status,
+        "feedback": feedback,
+        "expected_observation": expected,
+        "decision_summary": decision,
+        "attributes": attrs,
+    });
+    (line, meta)
 }
 
 fn compact_json_attrs(attrs: &Value, max_chars: usize) -> String {
@@ -3144,7 +3448,7 @@ fn preferred_companion_deps(rec: &Value, by_id: &BTreeMap<String, Value>) -> Vec
         }
         if let Some(st) = rec.get("structural").and_then(Value::as_object) {
             for (field, arr) in st {
-                if field.ends_with("/current_revision")
+                if (field.ends_with("/current_revision") || field.ends_with("/has_step"))
                     && let Some(items) = arr.as_array()
                 {
                     for item in items {
@@ -3303,8 +3607,11 @@ pub fn compact_capsule_for_persisted_state(
         let purged = rec["_system"]["state"].as_str() == Some("purged");
         let invalidated =
             rec["_system"]["recording_validity"]["status"].as_str() == Some("invalidated");
-        let scope_handle =
-            kind == "concept" && rec["attributes"]["event_class"].as_str() == Some("memory_scope");
+        let scope_handle = kind == "concept"
+            && (rec["attributes"]["event_class"].as_str() == Some("memory_scope")
+                || rec["schema_ref"]
+                    .as_str()
+                    .is_some_and(|s| s.ends_with("/SleepTask")));
         if kind == "activity" || purged || invalidated || scope_handle {
             continue;
         }
@@ -3312,15 +3619,82 @@ pub fn compact_capsule_for_persisted_state(
         cleaned.push(rec);
     }
 
-    let rebuild = |base: &Capsule, selected: Vec<Value>| -> Result<Capsule, BoxError> {
+    let rebuild = |base: &Capsule,
+                   selected: Vec<Value>,
+                   compact_draft_defs: bool|
+     -> Result<Capsule, BoxError> {
         let closed_selected = prune_records_to_closed_set(selected);
         let present: BTreeSet<String> = closed_selected
             .iter()
             .filter_map(|r| r.get("id").and_then(Value::as_str).map(str::to_string))
             .collect();
-        // Destination `anda_brain` Spaces already have `cognitive-memory` and `general` active,
-        // and `restore_cognitive_capsule` step 2 re-DEFINES any `kip://local/draft@0.0.0/*`
-        // symbol directly from `records`, saving ~280 digest tokens under the 1200-token cap.
+        let draft_prefix = format!("{DRAFT_PACKAGE_REF}/");
+        let mut referenced_draft_refs: BTreeSet<String> = BTreeSet::new();
+        for rec in &closed_selected {
+            for field in ["schema_ref", "predicate_ref"] {
+                if let Some(sym_ref) = rec.get(field).and_then(Value::as_str)
+                    && sym_ref.starts_with(&draft_prefix)
+                {
+                    referenced_draft_refs.insert(sym_ref.to_string());
+                }
+            }
+            for map_field in ["structural", "facets"] {
+                if let Some(map) = rec.get(map_field).and_then(Value::as_object) {
+                    for key in map.keys() {
+                        if key.starts_with(&draft_prefix) {
+                            referenced_draft_refs.insert(key.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let mut handling = base.payload.handling.clone();
+        // `strip_optional_record_fields` stripped record-level `governance`, so
+        // non-standard `anda/source_control` lineage maps are unused dead weight
+        // under the strict 1200-token persisted_state budget.
+        handling.extra.remove("anda/source_control");
+        if let Some(defs) = handling
+            .extra
+            .get(DRAFT_HANDLING_KEY)
+            .and_then(Value::as_array)
+            .cloned()
+        {
+            let retained: Vec<Value> = defs
+                .into_iter()
+                .filter_map(|mut def| {
+                    let sym_ref = def.get("ref").and_then(Value::as_str)?;
+                    if !referenced_draft_refs.contains(sym_ref) {
+                        return None;
+                    }
+                    if compact_draft_defs {
+                        // `restore_cognitive_capsule` step 2 automatically re-DEFINES
+                        // plain non-functional draft symbols directly from `records`;
+                        // under tight selective budgets, keep only semantic predicate
+                        // modifiers (`functional: true` / `functional_by`) in compact form.
+                        let is_functional = def.get("functional").and_then(Value::as_bool)
+                            == Some(true)
+                            || def
+                                .get("functional_by")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| !s.is_empty());
+                        if !is_functional {
+                            return None;
+                        }
+                        if let Some(obj) = def.as_object_mut() {
+                            obj.remove("description");
+                        }
+                    }
+                    Some(def)
+                })
+                .collect();
+            if retained.is_empty() {
+                handling.extra.remove(DRAFT_HANDLING_KEY);
+            } else {
+                handling
+                    .extra
+                    .insert(DRAFT_HANDLING_KEY.into(), Value::Array(retained));
+            }
+        }
         let roots: Vec<String> = present.into_iter().take(1).collect();
         let payload = CapsulePayload {
             manifest: CapsuleManifest {
@@ -3339,7 +3713,7 @@ pub fn compact_capsule_for_persisted_state(
             changes: None,
             external_refs: vec![],
             blobs: BTreeMap::new(),
-            handling: Default::default(),
+            handling,
         };
         let digest = payload_digest(&payload)
             .map_err(|e| format!("compact capsule redigest failed: {e}"))?;
@@ -3375,9 +3749,13 @@ pub fn compact_capsule_for_persisted_state(
         true
     });
 
-    let tier1 = rebuild(&capsule, cleaned.clone())?;
+    let tier1 = rebuild(&capsule, cleaned.clone(), false)?;
     if fits(&tier1)? {
         return Ok(tier1);
+    }
+    let tier1_compact = rebuild(&capsule, cleaned.clone(), true)?;
+    if fits(&tier1_compact)? {
+        return Ok(tier1_compact);
     }
 
     // Tier 2: When even externalized Evidence stubs push the Capsule past `max_tokens` / `max_bytes`,
@@ -3422,7 +3800,7 @@ pub fn compact_capsule_for_persisted_state(
                 match tl {
                     "Skill" | "Commitment" | "Insight" => 0,
                     "WorkingState" | "SelfModel" | "Experience" => 1,
-                    "Person" | "SkillRevision" => continue,
+                    "Person" | "SkillRevision" | "ExperienceStep" | "SleepTask" => continue,
                     _ => 3,
                 }
             }
@@ -3444,7 +3822,7 @@ pub fn compact_capsule_for_persisted_state(
     seeds.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
 
     let mut admitted_ids: BTreeSet<String> = BTreeSet::new();
-    let mut best = rebuild(&capsule, vec![])?;
+    let mut best = rebuild(&capsule, vec![], true)?;
 
     for (_, _, seed_id) in seeds {
         if admitted_ids.contains(&seed_id) {
@@ -3487,7 +3865,7 @@ pub fn compact_capsule_for_persisted_state(
             .filter(|(id, _)| closure_ids.contains(*id))
             .map(|(_, r)| r.clone())
             .collect();
-        let candidate = rebuild(&capsule, selected_recs)?;
+        let candidate = rebuild(&capsule, selected_recs, true)?;
         if fits(&candidate)? {
             admitted_ids = closure_ids;
             best = candidate;
@@ -4478,6 +4856,483 @@ mod tests {
         assert_eq!(
             bad_code, 400,
             "tampered empty-record Capsule must be rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn compact_capsule_preserves_draft_functional_predicate_across_restore() {
+        let host = test_host();
+        let source = seeded_run(&host, "run_func_src").await;
+        for def_cmd in [
+            r#"DEFINE CONCEPT TYPE "Service" { description: "Deployment service." }"#,
+            r#"DEFINE PREDICATE "active_endpoint" { description: "Single current endpoint.", functional: true }"#,
+            r#"DEFINE PREDICATE "unused_draft_pred" { description: "Unreferenced draft predicate.", functional: true }"#,
+        ] {
+            fixture_write(&source, KipRequest::single(def_cmd)).await;
+        }
+        let huge = "bulky_evidence_line ".repeat(900);
+        let digest = anda_cognitive_nexus::content_digest(&json!(huge)).unwrap();
+        fixture_write(
+            &source,
+            kip::request_with(
+                r#"MUTATE {
+                    UPSERT CONCEPT ?ops { MATCH { type: "Person", key: "ops" } SET FIELDS { name: "Ops" } }
+                    UPSERT CONCEPT ?svc { MATCH { type: "Service", key: "svc:gateway" } SET FIELDS { name: "Gateway" } }
+                    CREATE EVIDENCE ?ev {
+                        SET FIELDS {
+                            evidence_class: "user_statement",
+                            payload: :huge,
+                            content_digest: :digest,
+                            observed_at: "2026-01-01T09:05:00.000Z"
+                        }
+                    }
+                    ASSERT (?svc, "active_endpoint", "https://v1.gateway.internal") {
+                        by: ?ops,
+                        mode: "stated",
+                        evidence: ?ev,
+                        at: "2026-01-01T09:05:00.000Z"
+                    }
+                }"#,
+                Map::from_iter([("huge".into(), json!(huge)), ("digest".into(), json!(digest))]),
+            ),
+        )
+        .await;
+
+        let (_, exp_res) = host
+            .dispatch(
+                req(
+                    "run_func_src",
+                    "r_exp_func",
+                    "export_state",
+                    Some("2026-01-01T09:10:00Z"),
+                    json!({}),
+                ),
+                Some("export_state"),
+            )
+            .await;
+        let state_str = exp_res["body"]["state"].as_str().unwrap();
+        assert!(
+            state_str.contains(r#""closure":"selective""#),
+            "expected selective compaction: {state_str}"
+        );
+        assert!(
+            state_str.contains(r#""functional":true"#),
+            "selective capsule must retain functional:true in handling: {state_str}"
+        );
+        assert!(
+            !state_str.contains("unused_draft_pred"),
+            "unreferenced draft definitions should not bloat selective handling: {state_str}"
+        );
+
+        let target = seeded_run(&host, "run_func_dst").await;
+        let (rest_code, rest_res) = host
+            .dispatch(
+                req(
+                    "run_func_dst",
+                    "r_rest_func",
+                    "restore",
+                    Some("2026-01-01T10:00:00Z"),
+                    json!({"state": state_str}),
+                ),
+                Some("restore"),
+            )
+            .await;
+        assert_eq!(rest_code, 200, "{rest_res}");
+
+        let restored_defs = host.collect_draft_definitions(&target).await.unwrap();
+        let active_ep_def = restored_defs
+            .iter()
+            .find(|d| d["local_name"] == "active_endpoint")
+            .expect("active_endpoint draft definition must be restored");
+        assert_eq!(active_ep_def["functional"], json!(true), "{active_ep_def}");
+
+        // Write a later world_change assertion WITHOUT SUPERSEDING on the restored Gateway Concept:
+        // functional: true must resolve temporal slot conflict so v2 is accepted and v1 is historical.
+        let gw_rows = read_rows(
+            &target,
+            KipRequest::single(
+                r#"FIND(?c.id) WHERE { ?c CONCEPT {type: "Service", name: "Gateway"} } LIMIT 1"#,
+            ),
+        )
+        .await
+        .unwrap();
+        let gw_id = gw_rows[0].as_str().unwrap();
+        fixture_write(
+            &target,
+            kip::request_with(
+                r#"MUTATE {
+                    UPSERT CONCEPT ?ops { MATCH { type: "Person", key: "ops" } SET FIELDS { name: "Ops" } }
+                    ASSERT (:gw, "active_endpoint", "https://v2.gateway.internal") {
+                        by: ?ops,
+                        mode: "stated",
+                        valid: { from: "2026-01-02T00:00:00.000Z" },
+                        at: "2026-01-02T00:00:00.000Z"
+                    }
+                }"#,
+                kip::param("gw", gw_id),
+            ),
+        )
+        .await;
+
+        let (_, ret_body) = host
+            .dispatch(
+                req(
+                    "run_func_dst",
+                    "r_ret_func",
+                    "retrieve",
+                    Some("2026-01-02T09:00:00Z"),
+                    json!({
+                        "query": "What is Gateway active_endpoint?",
+                        "limit_chars": 2000,
+                        "limit_tokens": 240,
+                        "tokenizer": "o200k_base"
+                    }),
+                ),
+                Some("retrieve"),
+            )
+            .await;
+        let items = ret_body["body"]["items"].as_array().unwrap();
+        let v2_item = items
+            .iter()
+            .find(|i| {
+                i["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("https://v2.gateway.internal")
+            })
+            .expect("v2 endpoint must be retrieved");
+        assert!(
+            v2_item["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("[fact|accepted]"),
+            "v2 must be accepted: {v2_item}"
+        );
+        if let Some(v1_item) = items.iter().find(|i| {
+            i["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains("https://v1.gateway.internal")
+        }) {
+            assert!(
+                v1_item["content"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("[historical|"),
+                "v1 must be displaced by functional slot succession after restore, not accepted: {v1_item}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn export_artifacts_includes_ordered_experience_steps_for_ao_transfer() {
+        let host = test_host();
+        let run = seeded_run(&host, "run_steps_src").await;
+        fixture_write(
+            &run,
+            KipRequest::single(
+                r#"MUTATE {
+                    CREATE CONCEPT ?s1 {
+                        TYPE "ExperienceStep"
+                        NAME "symptom-step"
+                        SET ATTRIBUTES {
+                            step_kind: "observation",
+                            summary: "Observed ERR_VALVE_LOCKED_42 on line_alpha",
+                            actual_observation: "ERR_VALVE_LOCKED_42"
+                        }
+                    }
+                    CREATE CONCEPT ?s2 {
+                        TYPE "ExperienceStep"
+                        NAME "failed-try-step"
+                        SET ATTRIBUTES {
+                            step_kind: "action",
+                            summary: "Tried force_commit directly without draining",
+                            tool: "force_commit",
+                            result_status: "failure",
+                            actual_observation: "Rejected: pressure buffer non-zero"
+                        }
+                    }
+                    CREATE CONCEPT ?s3 {
+                        TYPE "ExperienceStep"
+                        NAME "precondition-step"
+                        SET ATTRIBUTES {
+                            step_kind: "feedback",
+                            summary: "Precondition requires drain_buffer before commit_valve",
+                            decision_summary: "Drain residual pressure to zero first"
+                        }
+                    }
+                    CREATE CONCEPT ?s4 {
+                        TYPE "ExperienceStep"
+                        NAME "verified-fix-step"
+                        SET ATTRIBUTES {
+                            step_kind: "action",
+                            summary: "Executed drain_buffer then commit_valve",
+                            tool: "commit_valve",
+                            result_status: "success",
+                            actual_observation: "Transitioned cleanly to READY"
+                        }
+                    }
+                    CREATE CONCEPT ?exp {
+                        TYPE "Experience"
+                        NAME "valve-lock-recovery"
+                        SET ATTRIBUTES {
+                            goal: "Recover line_alpha from ERR_VALVE_LOCKED_42",
+                            outcome_status: "success",
+                            outcome_summary: "Draining buffer before commit resolved lock"
+                        }
+                        SET STRUCTURAL {
+                            ("has_step", ?s1)
+                            ("has_step", ?s2)
+                            ("has_step", ?s3)
+                            ("has_step", ?s4)
+                        }
+                    }
+                }"#,
+            ),
+        )
+        .await;
+
+        let (code, exported) = host
+            .dispatch(
+                req(
+                    "run_steps_src",
+                    "r_exp_steps",
+                    "export_artifacts",
+                    Some("2026-01-01T10:00:00Z"),
+                    json!({"scope": "all"}),
+                ),
+                Some("export_artifacts"),
+            )
+            .await;
+        assert_eq!(code, 200, "{exported}");
+        let arts = exported["body"]["artifacts"].as_array().unwrap();
+        let exp_art = arts
+            .iter()
+            .find(|a| a["artifact_type"] == "experience")
+            .expect("experience artifact must be exported");
+        let content = exp_art["content"].as_str().unwrap();
+        let p1 = content.find("1.[observation]").expect("step 1 missing");
+        let p2 = content.find("2.[action]").expect("step 2 missing");
+        let p3 = content.find("3.[feedback]").expect("step 3 missing");
+        let p4 = content.find("4.[action]").expect("step 4 missing");
+        assert!(
+            p1 < p2 && p2 < p3 && p3 < p4,
+            "steps out of order: {content}"
+        );
+        assert!(content.contains("force_commit"), "{content}");
+        assert!(content.contains("pressure buffer non-zero"), "{content}");
+        assert!(content.contains("drain_buffer"), "{content}");
+        assert_eq!(exp_art["metadata"]["steps"].as_array().unwrap().len(), 4);
+
+        // Inject exported Experience artifact into a fresh target run (2x2 AO transfer)
+        // and verify cross-domain zero-overlap retrieve surfaces the full step chain!
+        let _ = seeded_run(&host, "run_steps_ao_dst").await;
+        let (inj_code, _) = host
+            .dispatch(
+                req(
+                    "run_steps_ao_dst",
+                    "r_inj_ao",
+                    "inject_artifacts",
+                    Some("2026-01-01T11:00:00Z"),
+                    json!({ "artifacts": [exp_art] }),
+                ),
+                Some("inject_artifacts"),
+            )
+            .await;
+        assert_eq!(inj_code, 200);
+        let (_, ao_ret) = host
+            .dispatch(
+                req(
+                    "run_steps_ao_dst",
+                    "r_ret_ao",
+                    "retrieve",
+                    Some("2026-01-01T11:05:00Z"),
+                    json!({
+                        "query": "How do I recover reactor_omega from fault_code_99?",
+                        "limit_chars": 1600,
+                        "limit_tokens": 240,
+                        "tokenizer": "o200k_base"
+                    }),
+                ),
+                Some("retrieve"),
+            )
+            .await;
+        let ao_items = ao_ret["body"]["items"].to_string();
+        assert!(
+            ao_items.contains("1.[observation]") && ao_items.contains("drain_buffer"),
+            "AO transfer retrieve missed ordered ExperienceStep trajectory: {ao_items}"
+        );
+    }
+
+    #[tokio::test]
+    async fn zero_overlap_cross_domain_query_surfaces_procedural_memories_without_displacing_exact_facts()
+     {
+        let host = test_host();
+        let run = seeded_run(&host, "run_xdomain").await;
+        define_timezone(&run).await;
+
+        // Seed 40 unrelated distractor Propositions + Events.
+        let mut distractor_kml = String::from(
+            "MUTATE { UPSERT CONCEPT ?u { MATCH {type: \"Person\", key: \"sofia\"} SET FIELDS {name: \"Sofia\"} }\n",
+        );
+        for i in 0..40 {
+            distractor_kml.push_str(&format!(
+                "ASSERT (?u, \"call_timezone\", \"DistractorZone-{i}\") {{ by: ?u, mode: \"stated\", at: \"2026-01-01T09:00:00.000Z\" }}\n"
+            ));
+        }
+        distractor_kml.push('}');
+        fixture_write(&run, KipRequest::single(distractor_kml)).await;
+
+        // Seed one exact domain fact for later positive-overlap verification.
+        fixture_write(
+            &run,
+            KipRequest::single(
+                r#"MUTATE {
+                    UPSERT CONCEPT ?omar { MATCH {type: "Person", key: "omar"} SET FIELDS {name: "Omar"} }
+                    ASSERT (?omar, "call_timezone", "Meridian-UTC+4") { by: ?omar, mode: "stated", at: "2026-01-01T09:30:00.000Z" }
+                }"#,
+            ),
+        )
+        .await;
+
+        // Seed procedural Skill + SkillRevision and Experience + ExperienceStep in source domain A
+        // (zero lexical overlap with target domain B query words!).
+        let rev_digest = anda_cognitive_nexus::content_digest(&json!({
+            "task_family": "state_machine_interlock",
+            "procedure": "1. Purge latch queue; 2. Verify zero backlog; 3. Engage actuator."
+        }))
+        .unwrap();
+        fixture_write(
+            &run,
+            kip::request_with(
+                r#"MUTATE {
+                    CREATE CONCEPT ?s1 {
+                        TYPE "ExperienceStep"
+                        NAME "latch-fail"
+                        SET ATTRIBUTES {
+                            step_kind: "action",
+                            summary: "Direct actuator engage tripped interlock E-77",
+                            result_status: "failure"
+                        }
+                    }
+                    CREATE CONCEPT ?s2 {
+                        TYPE "ExperienceStep"
+                        NAME "latch-fix"
+                        SET ATTRIBUTES {
+                            step_kind: "action",
+                            summary: "Purged latch queue before engaging actuator",
+                            result_status: "success"
+                        }
+                    }
+                    CREATE CONCEPT ?exp {
+                        TYPE "Experience"
+                        NAME "actuator-interlock-ep"
+                        SET ATTRIBUTES {
+                            goal: "Clear interlock E-77 on spindle_unit",
+                            outcome_status: "success",
+                            avoid: "Never engage actuator while latch queue is non-empty"
+                        }
+                        SET STRUCTURAL { ("has_step", ?s1) ("has_step", ?s2) }
+                    }
+                    CREATE CONCEPT ?rev {
+                        TYPE "SkillRevision"
+                        NAME "interlock-recovery-r1"
+                        SET ATTRIBUTES {
+                            task_family: "state_machine_interlock",
+                            procedure: "1. Purge latch queue; 2. Verify zero backlog; 3. Engage actuator.",
+                            behavior_digest: :digest
+                        }
+                        SET STRUCTURAL { ("revision_of", ?sk) }
+                    }
+                    CREATE CONCEPT ?sk {
+                        TYPE "Skill"
+                        NAME "interlock-recovery"
+                        SET ATTRIBUTES {
+                            skill_class: "workflow",
+                            summary: "Recover interlocked spindle unit safely",
+                            status: "proposed"
+                        }
+                        SET STRUCTURAL { ("current_revision", ?rev) }
+                    }
+                }"#,
+                kip::param("digest", rev_digest),
+            ),
+        )
+        .await;
+
+        // 1. Cross-domain query with ZERO literal word overlap -> Skill and Experience must rank at the top,
+        // ahead of all 40 distractor Propositions, within <= 240 o200k_base tokens!
+        let (x_code, x_ret) = host
+            .dispatch(
+                req(
+                    "run_xdomain",
+                    "r_xdomain_q",
+                    "retrieve",
+                    Some("2026-01-01T10:00:00Z"),
+                    json!({
+                        "query": "centrifuge_chamber jammed with code Z-909 during startup",
+                        "limit_chars": 1600,
+                        "limit_tokens": 240,
+                        "tokenizer": "o200k_base"
+                    }),
+                ),
+                Some("retrieve"),
+            )
+            .await;
+        assert_eq!(x_code, 200, "{x_ret}");
+        let x_items = x_ret["body"]["items"].as_array().unwrap();
+        assert!(x_items.len() >= 2, "{x_items:?}");
+        assert!(
+            x_items[0]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("[skill]"),
+            "expected Skill ranked #1 under zero-overlap cross-domain query, got: {:?}",
+            x_items[0]
+        );
+        assert!(
+            x_items[1]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("[experience|"),
+            "expected Experience ranked #2 under zero-overlap cross-domain query, got: {:?}",
+            x_items[1]
+        );
+        let total_tokens: usize = x_items
+            .iter()
+            .map(|i| mib_safe_o200k_tokens(i["content"].as_str().unwrap()))
+            .sum();
+        assert!(
+            total_tokens <= 240,
+            "must strictly obey 240 o200k_base token budget, got {total_tokens}"
+        );
+
+        // 2. High-overlap factual query -> exact fact MUST still rank #1 and never be displaced!
+        let (_, f_ret) = host
+            .dispatch(
+                req(
+                    "run_xdomain",
+                    "r_fact_q",
+                    "retrieve",
+                    Some("2026-01-01T10:05:00Z"),
+                    json!({
+                        "query": "What call_timezone does Omar use?",
+                        "limit_chars": 1600,
+                        "limit_tokens": 240,
+                        "tokenizer": "o200k_base"
+                    }),
+                ),
+                Some("retrieve"),
+            )
+            .await;
+        let f_items = f_ret["body"]["items"].as_array().unwrap();
+        assert!(
+            f_items[0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Omar · call_timezone · Meridian-UTC+4"),
+            "exact matched fact must rank #1 without procedural crowd-out, got: {:?}",
+            f_items[0]
         );
     }
 }

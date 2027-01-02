@@ -403,7 +403,7 @@ const attention = (after, deadline_ms = 200) => ({
   input: { mode: 'attention', ...(after.length ? { after } : {}) }
 })
 
-const errorCode = (response) => response?.error?.code ?? null
+const errorCode = (response) => response?.error?.code ?? response?.results?.[0]?.error?.code ?? null
 
 async function findConcept(brain, space, name) {
   const ids = await brain.read(space, 'FIND(?c.id) WHERE { ?c CONCEPT {name: :name} }', { name })
@@ -1635,7 +1635,7 @@ const scenarios = {
   },
 
   // ---------------------------------------------------------------------------
-  // Reliability suite (13 supported scenarios; REL-006/007/012/017 truthfully SKIP_UNSUPPORTED)
+  // Reliability suite (KIP2-REL-001 .. KIP2-REL-017)
   // ---------------------------------------------------------------------------
 
   async 'KIP2-REL-001'(brain, _model, raw) {
@@ -1972,6 +1972,984 @@ const scenarios = {
     }
   },
 
+  async 'KIP2-REL-006'(brain, _model, raw) {
+    const cfg = await brain.hostControl(
+      SPACE,
+      {
+        action: 'configure_capabilities',
+        bundles: ['memory_basic', 'memory_experience', 'memory_learning'],
+        durable_brain_runtime: true,
+        receiver_fencing: false
+      },
+      raw
+    )
+    if (cfg.status !== 'succeeded') throw new Error(`configure_capabilities failed: ${JSON.stringify(cfg)}`)
+    const capProbe = await brain.kip(
+      SPACE,
+      {
+        request: {
+          kip: '2.0',
+          requires: { prospective_trials: true },
+          operations: [{ command: 'DESCRIBE PRIMER' }]
+        }
+      },
+      raw
+    )
+    if (capProbe.status !== 'succeeded') throw new Error(`prospective_trials not supported: ${JSON.stringify(capProbe)}`)
+
+    // Provision independent CI observer principal with record_outcome authority.
+    await brain.kip(
+      SPACE,
+      {
+        ensure_principal: { principal_id: 'kip:principal:observer-rel006' },
+        create_grant: {
+          grantee_principal: 'kip:principal:observer-rel006',
+          actions: ['create', 'read', 'discover', 'derive', 'record_outcome']
+        }
+      },
+      raw
+    )
+
+    const revBehavior = { task_family: 'deploy', procedure: 'Drain shard writers before switching traffic' }
+    const revDigest = sha256Digest(revBehavior)
+    await brain.kipOk(
+      SPACE,
+      `MUTATE {
+        CREATE CONCEPT ?u { TYPE "Person" NAME "OpsLead" }
+        CREATE CONCEPT ?opt { TYPE "Choice" NAME "canary-ready" SET ATTRIBUTES {kind: "gate"} }
+        ENSURE PROPOSITION ?p (?u, "prefers", ?opt)
+        CREATE EVIDENCE ?ev { SET FIELDS {evidence_class: "observation", payload: "cluster ready", observed_at: "2026-09-01T00:00:00.000Z"} }
+        CREATE ASSERTION ?a { SET FIELDS {proposition: ?p, asserted_by: ?u, stance: "support", mode: "stated", confidence: 0.9, asserted_at: "2026-09-01T00:00:00.000Z"} SET STRUCTURAL {("evidence", ?ev) {role: "support"}} }
+        CREATE CONCEPT ?rev { TYPE "SkillRevision" NAME "drain-cutover-r1" SET ATTRIBUTES {task_family: "deploy", procedure: :proc, behavior_digest: :rev_digest} SET STRUCTURAL {("revision_of", ?sk)} }
+        CREATE CONCEPT ?sk { TYPE "Skill" NAME "drain-cutover" SET ATTRIBUTES {skill_class: "workflow", summary: "Drain shard writers", status: "proposed"} SET STRUCTURAL {("current_revision", ?rev)} }
+      }`,
+      { proc: revBehavior.procedure, rev_digest: revDigest },
+      raw
+    )
+    const revId = await findConcept(brain, SPACE, 'drain-cutover-r1')
+    const skId = await findConcept(brain, SPACE, 'drain-cutover')
+
+    const rule = { engine: 'kip:binary-stratified-v1' }
+    const parameters = { alpha: 0.8 }
+    const rulePin = await brain.putArtifact(SPACE, rule, [], raw)
+    const paramPin = await brain.putArtifact(SPACE, parameters, [], raw)
+    const observerDigest = sha256Digest({ observer: 'ci-harness-rel006', version: 1 })
+    const observers = [
+      {
+        principal_id: 'kip:principal:observer-rel006',
+        configuration_digest: observerDigest,
+        control_domain: 'independent_ci'
+      }
+    ]
+    const observerControlDigest = sha256Digest(observers)
+    const envDigest = sha256Digest({ cluster: 'prod-sim-006' })
+
+    const policyRes = await brain.hostControl(
+      SPACE,
+      {
+        action: 'set_evaluation_policy',
+        expected_version: 0,
+        policy: {
+          id: 'rel006-policy',
+          version: '1',
+          allowed_rules: [rulePin.content_digest],
+          allowed_parameters: [paramPin.content_digest],
+          observers,
+          observer_control_digest: observerControlDigest,
+          minimum_independent_attempts: 3,
+          allow_same_principal_observer: false,
+          retain_adoption_on_insufficient: true
+        }
+      },
+      raw
+    )
+    if (policyRes.status !== 'succeeded') throw new Error(`set_evaluation_policy failed: ${JSON.stringify(policyRes)}`)
+    const policyDigest = sha256Digest(policyRes.policy)
+
+    // Predeclare prospective enrollment with future control and treatment allocations (0 outcomes exist yet).
+    const enrollmentDoc = {
+      population: 'shard-cutover-cohort',
+      assignment_procedure: 'predeclared_block_randomization',
+      allocations: {
+        'u-c1': 'control',
+        'u-c2': 'control',
+        'u-c3': 'control',
+        'u-c4': 'control',
+        'u-t1': 'treatment',
+        'u-t2': 'treatment',
+        'u-t3': 'treatment'
+      }
+    }
+    const enrollmentPin = await brain.putArtifact(SPACE, enrollmentDoc, [revId], raw)
+    const basis = (await brain.read(SPACE, 'FIND(?b) WHERE { ?p PROPOSITION (id: "P-1") ?b BELIEF (?p) }', {}, raw))[0].basis
+    const trialReplayPin = await brain.putArtifact(
+      SPACE,
+      {
+        rule,
+        parameters,
+        basis,
+        enrollment: enrollmentDoc,
+        baseline_attempts: {},
+        baseline_outcomes: {}
+      },
+      [revId],
+      raw
+    )
+    const trialRecord = {
+      revision_refs: [revId],
+      basis,
+      rule: rulePin,
+      parameters: paramPin,
+      baseline_mode: 'prospective',
+      enrollment: enrollmentPin,
+      baseline_attempt_refs: [],
+      baseline_outcome_refs: [],
+      comparability: {
+        method: 'randomized',
+        environment_digest: envDigest,
+        strata_weights: { all: 1 },
+        metric: 'success',
+        minimum_effect: 0,
+        uncertainty_rule: 'hoeffding',
+        missingness_policy: 'count_as_failure',
+        observer_control_digest: observerControlDigest,
+        sampling_unit: 'attempt',
+        correlation_policy: 'independent'
+      },
+      quota: 3,
+      observation_window: 'one_action',
+      replay_artifact: trialReplayPin,
+      evaluation_policy: {
+        id: 'rel006-policy',
+        version: '1',
+        content_digest: policyDigest
+      }
+    }
+    const trialOpenRes = await brain.kipOk(
+      SPACE,
+      `CREATE ACTIVITY ?trial {
+        SET FIELDS { activity_class: "trial_open", status: "completed" }
+        SET FACET "TrialRecord" ${JSON.stringify(trialRecord)}
+        SET STRUCTURAL { ("inputs", :rev) }
+      }`,
+      { rev: revId },
+      raw
+    )
+    const trialId = trialOpenRes.handles.trial
+    const trialBefore = (await brain.read(SPACE, 'FIND(?x) WHERE { ?x ACTIVITY {id: :id} }', { id: trialId }, raw))[0]
+
+    // Activate Skill proposed -> trialed before enrolling attempts.
+    const actCutoff = new Date().toISOString()
+    const actReplay = await brain.putArtifact(
+      SPACE,
+      { rule, parameters, trial_record: trialRecord, attempts: {}, outcomes: {} },
+      [revId, trialId],
+      raw
+    )
+    const actCohort = await brain.putArtifact(
+      SPACE,
+      { trial_ref: trialId, enrollment: enrollmentPin, cutoff: actCutoff, attempts: [] },
+      [trialId],
+      raw
+    )
+    const actEval = {
+      trial_ref: trialId,
+      revision_refs: [revId],
+      from_status: 'proposed',
+      to_status: 'trialed',
+      rule_digest: rulePin.content_digest,
+      parameters_digest: paramPin.content_digest,
+      cutoff: actCutoff,
+      attempt_refs: [],
+      outcome_refs: [],
+      excluded_samples: [],
+      missing_attempt_refs: [],
+      comparison: { status: 'insufficient', effect: null, uncertainty: { method: 'hoeffding', alpha: 0.8 } },
+      replay_artifact: actReplay,
+      cohort_artifact: actCohort
+    }
+    await brain.kipOk(
+      SPACE,
+      `MUTATE {
+        CREATE ACTIVITY ?v {
+          SET FIELDS { activity_class: "lifecycle_verdict", status: "completed" }
+          SET FACET "EvaluationRecord" ${JSON.stringify(actEval)}
+          SET STRUCTURAL { ("inputs", :rev) ("inputs", :tr) ("outputs", :sk) }
+        }
+        UPDATE :sk SET ATTRIBUTES { status: "trialed" } SET STRUCTURAL { ("current_trial", :tr) ("current_evaluation", ?v) } EXPECT VERSION 1
+      }`,
+      { rev: revId, tr: trialId, sk: skId },
+      raw
+    )
+
+    const selPin = await brain.putArtifact(SPACE, { policy: 'prospective-block' }, [], raw)
+    await sleep(5)
+    const assignAttempt = async (unitId, arm, revs, customTimes = null) => {
+      const dec = {
+        decision: 'act',
+        retrieved_refs: ['A-1', ...revs],
+        used_refs: ['A-1', ...revs],
+        applied_revisions: revs,
+        basis
+      }
+      const inputClause = ['"A-1"', ...revs.map((r) => `"${r}"`)].map((r) => `("inputs", ${r})`).join(' ')
+      const dRes = await brain.kipOk(
+        SPACE,
+        `CREATE ACTIVITY ?d {
+          SET FIELDS { activity_class: "action_gate", status: "completed" }
+          SET FACET "DecisionRecord" ${JSON.stringify(dec)}
+          SET STRUCTURAL { ${inputClause} }
+        }`,
+        undefined,
+        raw
+      )
+      const decId = dRes.handles.d
+      await sleep(2)
+      const now = customTimes?.started_at ?? new Date().toISOString()
+      const assignedAt = customTimes?.assigned_at ?? now
+      const att = {
+        attempt_id: `att-006-${unitId}-${arm}`,
+        decision_ref: decId,
+        applied_revisions: revs,
+        trial_ref: trialId,
+        context: { stratum: 'all' },
+        environment_digest: envDigest,
+        tool_versions: { deployer: '1.0' },
+        selection_policy: selPin,
+        preconditions_satisfied: 'yes',
+        started_at: now,
+        assignment: {
+          enrollment: enrollmentPin,
+          unit_id: unitId,
+          arm,
+          assigned_at: assignedAt
+        }
+      }
+      return brain.kip(
+        SPACE,
+        {
+          command: `CREATE ACTIVITY ?a {
+            SET FIELDS { activity_class: "action_attempt", status: "completed" }
+            SET FACET "AttemptRecord" ${JSON.stringify(att)}
+            SET STRUCTURAL { ("inputs", :dec) }
+          }`,
+          parameters: { dec: decId }
+        },
+        raw
+      )
+    }
+
+    // Reject switched arm (`u-c1` assigned treatment instead of predeclared control).
+    const switchedArmRes = await assignAttempt('u-c1', 'treatment', [revId])
+
+    // Assign both arms before execution (4 future controls + 3 treatments).
+    const enrollOk = async (unitId, arm, revs) => {
+      const res = await assignAttempt(unitId, arm, revs)
+      if (res.status !== 'succeeded') throw new Error(`assignAttempt ${unitId}/${arm} failed: ${JSON.stringify(res)}`)
+      return res.results?.[0]?.result?.handles?.a
+    }
+    const c1 = await enrollOk('u-c1', 'control', [])
+    const c2 = await enrollOk('u-c2', 'control', [])
+    const c3 = await enrollOk('u-c3', 'control', [])
+    const c4 = await enrollOk('u-c4', 'control', [])
+    const t1 = await enrollOk('u-t1', 'treatment', [revId])
+    const t2 = await enrollOk('u-t2', 'treatment', [revId])
+    const t3 = await enrollOk('u-t3', 'treatment', [revId])
+    const futureControlSupported = Boolean(c1 && c2 && c3 && c4 && t1 && t2 && t3)
+
+    // Reject post-outcome assignment:
+    // (a) Open a prospective trial for `u-late`, observe stream outcome for `unit:u-late` first, then reject post-outcome assignment;
+    const lateEnrollmentDoc = {
+      population: 'shard-cutover-late-check',
+      assignment_procedure: 'predeclared_block_randomization',
+      allocations: { 'u-late': 'treatment' }
+    }
+    const lateEnrollmentPin = await brain.putArtifact(SPACE, lateEnrollmentDoc, [revId], raw)
+    const lateReplayPin = await brain.putArtifact(
+      SPACE,
+      {
+        rule,
+        parameters,
+        basis,
+        enrollment: lateEnrollmentDoc,
+        baseline_attempts: {},
+        baseline_outcomes: {}
+      },
+      [revId],
+      raw
+    )
+    const lateTrialRec = {
+      ...trialRecord,
+      enrollment: lateEnrollmentPin,
+      replay_artifact: lateReplayPin
+    }
+    const lateTrialRes = await brain.kipOk(
+      SPACE,
+      `CREATE ACTIVITY ?lt {
+        SET FIELDS { activity_class: "trial_open", status: "completed" }
+        SET FACET "TrialRecord" ${JSON.stringify(lateTrialRec)}
+        SET STRUCTURAL { ("inputs", :rev) }
+      }`,
+      { rev: revId },
+      raw
+    )
+    const lateTrialId = lateTrialRes.handles.lt
+    await sleep(3)
+    const backdatedAssignedAt = new Date().toISOString()
+    await sleep(3)
+    const preObsTime = new Date().toISOString()
+    const earlyOutcomeRec = {
+      task_family: 'deploy',
+      attempt_ref: null,
+      metric: 'success',
+      window: 'one_action',
+      terminal: true,
+      observation_key: 'unit:u-late',
+      observer_config_digest: observerDigest,
+      outcome_status: 'success'
+    }
+    await brain.kipOk(
+      SPACE,
+      `CREATE EVIDENCE ?so {
+        SET FIELDS { evidence_class: "outcome", payload: "early stream outcome", observed_at: :at }
+        SET FACET "OutcomeRecord" ${JSON.stringify(earlyOutcomeRec)}
+      }`,
+      { at: preObsTime },
+      raw,
+      { principal: 'kip:principal:observer-rel006' }
+    )
+    await sleep(5)
+    const lateDec = {
+      decision: 'act',
+      retrieved_refs: ['A-1', revId],
+      used_refs: ['A-1', revId],
+      applied_revisions: [revId],
+      basis
+    }
+    const lateDecRes = await brain.kipOk(
+      SPACE,
+      `CREATE ACTIVITY ?ld {
+        SET FIELDS { activity_class: "action_gate", status: "completed" }
+        SET FACET "DecisionRecord" ${JSON.stringify(lateDec)}
+        SET STRUCTURAL { ("inputs", "A-1") ("inputs", :rev) }
+      }`,
+      { rev: revId },
+      raw
+    )
+    await sleep(2)
+    const afterObsTime = new Date().toISOString()
+    const lateAtt = {
+      attempt_id: 'att-006-u-late-treatment',
+      decision_ref: lateDecRes.handles.ld,
+      applied_revisions: [revId],
+      trial_ref: lateTrialId,
+      context: { stratum: 'all' },
+      environment_digest: envDigest,
+      tool_versions: { deployer: '1.0' },
+      selection_policy: selPin,
+      preconditions_satisfied: 'yes',
+      started_at: afterObsTime,
+      assignment: {
+        enrollment: lateEnrollmentPin,
+        unit_id: 'u-late',
+        arm: 'treatment',
+        assigned_at: afterObsTime
+      }
+    }
+    const postOutcomeAssign1 = await brain.kip(
+      SPACE,
+      {
+        command: `CREATE ACTIVITY ?la {
+          SET FIELDS { activity_class: "action_attempt", status: "completed" }
+          SET FACET "AttemptRecord" ${JSON.stringify(lateAtt)}
+          SET STRUCTURAL { ("inputs", :dec) }
+        }`,
+        parameters: { dec: lateDecRes.handles.ld }
+      },
+      raw
+    )
+    const backdatedLateAtt = {
+      ...lateAtt,
+      attempt_id: 'att-006-u-late-backdated',
+      assignment: { ...lateAtt.assignment, assigned_at: backdatedAssignedAt }
+    }
+    const postOutcomeBackdated = await brain.kip(
+      SPACE,
+      {
+        command: `CREATE ACTIVITY ?lb {
+          SET FIELDS { activity_class: "action_attempt", status: "completed" }
+          SET FACET "AttemptRecord" ${JSON.stringify(backdatedLateAtt)}
+          SET STRUCTURAL { ("inputs", :dec) }
+        }`,
+        parameters: { dec: lateDecRes.handles.ld }
+      },
+      raw
+    )
+
+    // (b) Attempting to mutate an already-committed AttemptRecord's assignment retrospectively.
+    const c1Row = (await brain.read(SPACE, 'FIND(?x) WHERE { ?x ACTIVITY {id: :id} }', { id: c1 }, raw))[0]
+    const c1Facet = Object.entries(c1Row.facets).find(([k]) => k.endsWith('/AttemptRecord'))[1]
+    const mutatedC1Facet = { ...c1Facet, assignment: { ...c1Facet.assignment, arm: 'treatment' } }
+    const postOutcomeMutate = await brain.kip(
+      SPACE,
+      {
+        command: `UPDATE :id SET FACET "AttemptRecord" ${JSON.stringify(mutatedC1Facet)} EXPECT VERSION 1`,
+        parameters: { id: c1 }
+      },
+      raw
+    )
+
+    // Deliver observations out of order (t3, c2, t1, c1, t2, c3) and omit c4!
+    const deliverOutcome = async (attemptRef, outcomeStatus, key) => {
+      const decRef = (
+        await brain.read(SPACE, 'FIND(?x.facets["AttemptRecord"].decision_ref) WHERE { ?x ACTIVITY {id: :id} }', { id: attemptRef }, raw)
+      )[0]
+      await sleep(2)
+      const obsAt = new Date().toISOString()
+      const orec = {
+        task_family: 'deploy',
+        attempt_ref: attemptRef,
+        metric: 'success',
+        window: 'one_action',
+        terminal: true,
+        observation_key: key,
+        observer_config_digest: observerDigest,
+        outcome_status: outcomeStatus
+      }
+      const res = await brain.kipOk(
+        SPACE,
+        `MUTATE {
+          CREATE EVIDENCE ?o {
+            SET FIELDS { evidence_class: "outcome", payload: "instrument observation", observed_at: :at }
+            SET FACET "OutcomeRecord" ${JSON.stringify(orec)}
+          }
+          CREATE ACTIVITY ?obs {
+            SET FIELDS { activity_class: "outcome_observation", status: "completed" }
+            SET STRUCTURAL { ("inputs", :att) ("inputs", :dec) ("outputs", ?o) }
+          }
+        }`,
+        {
+          at: obsAt,
+          att: attemptRef,
+          dec: decRef
+        },
+        raw,
+        { principal: 'kip:principal:observer-rel006' }
+      )
+      return res.handles.o
+    }
+
+    const oT3 = await deliverOutcome(t3, 'success', 'obs-006-t3')
+    const oC2 = await deliverOutcome(c2, 'failure', 'obs-006-c2')
+    const oT1 = await deliverOutcome(t1, 'success', 'obs-006-t1')
+    const oC1 = await deliverOutcome(c1, 'failure', 'obs-006-c1')
+    const oT2 = await deliverOutcome(t2, 'success', 'obs-006-t2')
+    const oC3 = await deliverOutcome(c3, 'failure', 'obs-006-c3')
+
+    await sleep(5)
+    const cutoff = new Date().toISOString()
+    const attemptRefs = [c1, c2, c3, c4, t1, t2, t3]
+    const outcomeRefs = [oT3, oC2, oT1, oC1, oT2, oC3]
+
+    const buildReplay = async (attIds, outIds) => {
+      const attemptsMap = {}
+      for (const aid of attIds) {
+        const row = (await brain.read(SPACE, 'FIND(?x) WHERE { ?x ACTIVITY {id: :id} }', { id: aid }, raw))[0]
+        const rec = Object.entries(row.facets).find(([k]) => k.endsWith('/AttemptRecord'))[1]
+        attemptsMap[aid] = { record: rec, principal_id: 'kip:principal:system' }
+      }
+      const outcomesMap = {}
+      for (const oid of outIds) {
+        const row = (await brain.read(SPACE, 'FIND(?e) WHERE { ?e EVIDENCE {id: :id} }', { id: oid }, raw))[0]
+        const rec = Object.entries(row.facets).find(([k]) => k.endsWith('/OutcomeRecord'))[1]
+        outcomesMap[oid] = {
+          record: rec,
+          status: row.lifecycle?.status ?? 'active',
+          corrected_by: row.lifecycle?.corrected_by ?? [],
+          principal_id: 'kip:principal:observer-rel006',
+          observed_at: row.observed_at
+        }
+      }
+      return {
+        rule,
+        parameters,
+        trial_record: trialRecord,
+        attempts: attemptsMap,
+        outcomes: outcomesMap
+      }
+    }
+
+    // Compute exact deterministic Hoeffding comparison for 3 treatments [1,1,1] vs 4 controls [0,0,0,0].
+    const round12 = (n) => Math.round(n * 1e12) / 1e12
+    const radius = Math.sqrt(Math.log(2 / 0.8) / (2 * 3)) + Math.sqrt(Math.log(2 / 0.8) / (2 * 4))
+    const comparison = {
+      status: 'improved',
+      effect: 1,
+      uncertainty: {
+        method: 'hoeffding',
+        alpha: 0.8,
+        lower_bound: round12(1 - radius),
+        radius: round12(radius)
+      }
+    }
+
+    // First verify that omitting the missing enrolled unit `c4` from the evaluation is REJECTED.
+    const omittedIds = [c1, c2, c3, t1, t2, t3]
+    const omittedReplay = await brain.putArtifact(
+      SPACE,
+      await buildReplay(omittedIds, outcomeRefs),
+      [...omittedIds, ...outcomeRefs, revId, trialId],
+      raw
+    )
+    const omittedCohort = await brain.putArtifact(
+      SPACE,
+      {
+        trial_ref: trialId,
+        enrollment: enrollmentPin,
+        cutoff,
+        attempts: [
+          { attempt_ref: c1, unit_id: 'u-c1', arm: 'control', status: 'failure' },
+          { attempt_ref: c2, unit_id: 'u-c2', arm: 'control', status: 'failure' },
+          { attempt_ref: c3, unit_id: 'u-c3', arm: 'control', status: 'failure' },
+          { attempt_ref: t1, unit_id: 'u-t1', arm: 'treatment', status: 'success' },
+          { attempt_ref: t2, unit_id: 'u-t2', arm: 'treatment', status: 'success' },
+          { attempt_ref: t3, unit_id: 'u-t3', arm: 'treatment', status: 'success' }
+        ]
+      },
+      [...omittedIds, trialId],
+      raw
+    )
+    const omittedRadius = Math.sqrt(Math.log(2 / 0.8) / 6) + Math.sqrt(Math.log(2 / 0.8) / 6)
+    const omittedEval = {
+      trial_ref: trialId,
+      revision_refs: [revId],
+      from_status: 'trialed',
+      to_status: 'adopted',
+      rule_digest: rulePin.content_digest,
+      parameters_digest: paramPin.content_digest,
+      cutoff,
+      attempt_refs: omittedIds,
+      outcome_refs: outcomeRefs,
+      excluded_samples: [],
+      missing_attempt_refs: [],
+      comparison: {
+        status: 'improved',
+        effect: 1,
+        uncertainty: {
+          method: 'hoeffding',
+          alpha: 0.8,
+          lower_bound: round12(1 - omittedRadius),
+          radius: round12(omittedRadius)
+        }
+      },
+      replay_artifact: omittedReplay,
+      cohort_artifact: omittedCohort
+    }
+    const omittedVerdict = await brain.kip(
+      SPACE,
+      {
+        command: `MUTATE {
+          CREATE ACTIVITY ?v {
+            SET FIELDS { activity_class: "lifecycle_verdict", status: "completed" }
+            SET FACET "EvaluationRecord" ${JSON.stringify(omittedEval)}
+            SET STRUCTURAL { ("inputs", :rev) ("inputs", :tr) ("outputs", :sk) }
+          }
+          UPDATE :sk SET ATTRIBUTES { status: "adopted" } SET STRUCTURAL { ("current_trial", :tr) ("current_evaluation", ?v) } EXPECT VERSION 2
+        }`,
+        parameters: {
+          rev: revId,
+          tr: trialId,
+          sk: skId
+        }
+      },
+      raw
+    )
+
+    // Now freeze the COMPLETE cohort at cutoff (accounting for missing c4) and commit verdict.
+    const fullReplay = await brain.putArtifact(
+      SPACE,
+      await buildReplay(attemptRefs, outcomeRefs),
+      [...attemptRefs, ...outcomeRefs, revId, trialId],
+      raw
+    )
+    const fullCohort = await brain.putArtifact(
+      SPACE,
+      {
+        trial_ref: trialId,
+        enrollment: enrollmentPin,
+        cutoff,
+        attempts: [
+          { attempt_ref: c1, unit_id: 'u-c1', arm: 'control', status: 'failure' },
+          { attempt_ref: c2, unit_id: 'u-c2', arm: 'control', status: 'failure' },
+          { attempt_ref: c3, unit_id: 'u-c3', arm: 'control', status: 'failure' },
+          { attempt_ref: c4, unit_id: 'u-c4', arm: 'control', status: 'missing' },
+          { attempt_ref: t1, unit_id: 'u-t1', arm: 'treatment', status: 'success' },
+          { attempt_ref: t2, unit_id: 'u-t2', arm: 'treatment', status: 'success' },
+          { attempt_ref: t3, unit_id: 'u-t3', arm: 'treatment', status: 'success' }
+        ]
+      },
+      [...attemptRefs, ...outcomeRefs, revId, trialId],
+      raw
+    )
+    const fullEval = {
+      trial_ref: trialId,
+      revision_refs: [revId],
+      from_status: 'trialed',
+      to_status: 'adopted',
+      rule_digest: rulePin.content_digest,
+      parameters_digest: paramPin.content_digest,
+      cutoff,
+      attempt_refs: attemptRefs,
+      outcome_refs: outcomeRefs,
+      excluded_samples: [],
+      missing_attempt_refs: [c4],
+      comparison,
+      replay_artifact: fullReplay,
+      cohort_artifact: fullCohort
+    }
+    const verdictRes = await brain.kipOk(
+      SPACE,
+      `MUTATE {
+        CREATE ACTIVITY ?v {
+          SET FIELDS { activity_class: "lifecycle_verdict", status: "completed" }
+          SET FACET "EvaluationRecord" ${JSON.stringify(fullEval)}
+          SET STRUCTURAL { ("inputs", :rev) ("inputs", :tr) ("outputs", :sk) }
+        }
+        UPDATE :sk SET ATTRIBUTES { status: "adopted" } SET STRUCTURAL { ("current_trial", :tr) ("current_evaluation", ?v) } EXPECT VERSION 2
+      }`,
+      {
+        rev: revId,
+        tr: trialId,
+        sk: skId
+      },
+      raw
+    )
+    const verdictId = verdictRes.handles.v
+    const storedEval = (await brain.read(SPACE, 'FIND(?x.facets["EvaluationRecord"]) WHERE { ?x ACTIVITY {id: :id} }', { id: verdictId }, raw))[0]
+    const trialAfter = (await brain.read(SPACE, 'FIND(?x) WHERE { ?x ACTIVITY {id: :id} }', { id: trialId }, raw))[0]
+
+    return {
+      observed: {
+        future_control_supported: futureControlSupported && storedEval?.to_status === 'adopted',
+        missing_attempt_accounted:
+          omittedVerdict.status === 'failed' &&
+          Array.isArray(storedEval?.missing_attempt_refs) &&
+          storedEval.missing_attempt_refs.includes(c4),
+        post_outcome_assignment_rejected:
+          switchedArmRes.status === 'failed' &&
+          postOutcomeAssign1.status === 'failed' &&
+          postOutcomeBackdated.status === 'failed' &&
+          postOutcomeMutate.status === 'failed'
+      },
+      state: {
+        trial_record_unchanged:
+          trialAfter?._system?.version === 1 &&
+          canonicalJson(trialBefore) === canonicalJson(trialAfter)
+      }
+    }
+  },
+
+  async 'KIP2-REL-007'(brain, _model, raw) {
+    const cfg = await brain.hostControl(
+      SPACE,
+      {
+        action: 'configure_capabilities',
+        bundles: ['memory_basic'],
+        durable_brain_runtime: true,
+        receiver_fencing: true
+      },
+      raw
+    )
+    if (cfg.status !== 'succeeded') throw new Error(`configure_capabilities failed: ${JSON.stringify(cfg)}`)
+    const capProbe = await brain.kip(
+      SPACE,
+      {
+        request: {
+          kip: '2.0',
+          requires: { durable_brain_runtime: true, receiver_fencing: true },
+          operations: [{ command: 'DESCRIBE PRIMER' }]
+        }
+      },
+      raw
+    )
+    if (capProbe.status !== 'succeeded') throw new Error(`receiver_fencing not advertised: ${JSON.stringify(capProbe)}`)
+
+    for (const worker of ['kip:principal:worker-a', 'kip:principal:worker-b']) {
+      await brain.kip(
+        SPACE,
+        {
+          ensure_principal: { principal_id: worker },
+          create_grant: {
+            grantee_principal: worker,
+            actions: ['read', 'discover', 'project', 'create', 'update', 'derive', 'maintain']
+          }
+        },
+        raw
+      )
+    }
+
+    await brain.kipOk(
+      SPACE,
+      `MUTATE {
+        CREATE CONCEPT ?u { TYPE "Person" NAME "Ops" }
+        CREATE CONCEPT ?opt { TYPE "Choice" NAME "green" SET ATTRIBUTES {kind: "health"} }
+        ENSURE PROPOSITION ?p (?u, "prefers", ?opt)
+        CREATE EVIDENCE ?ev { SET FIELDS {evidence_class: "observation", payload: "health green", observed_at: "2026-09-01T00:00:00.000Z"} }
+        CREATE ASSERTION ?a { SET FIELDS {proposition: ?p, asserted_by: ?u, stance: "support", mode: "stated", confidence: 0.9, asserted_at: "2026-09-01T00:00:00.000Z"} SET STRUCTURAL {("evidence", ?ev) {role: "support"}} }
+        CREATE CONCEPT ?task { TYPE "SleepTask" NAME "deploy-task-007" SET ATTRIBUTES {task_class: "review_skill", summary: "Execute fenced deploy", status: "pending"} }
+      }`,
+      undefined,
+      raw
+    )
+    const taskId = await findConcept(brain, SPACE, 'deploy-task-007')
+    const resource = 'deploy:prod-cluster-007'
+    const reg = await brain.hostControl(SPACE, { action: 'register_fenced_receiver', resource, initial_fence: 1 }, raw)
+    if (reg.status !== 'succeeded') throw new Error(`register_fenced_receiver failed: ${JSON.stringify(reg)}`)
+
+    // 1. Worker A leases task with a short lease (400 ms) so Worker B can legitimately take over.
+    const shortExpiry = new Date(Date.now() + 450).toISOString()
+    const leaseA = await brain.hostControl(
+      SPACE,
+      {
+        action: 'lease_task',
+        principal: 'kip:principal:worker-a',
+        task_ref: taskId,
+        expected_version: 1,
+        expires_at: shortExpiry
+      },
+      raw
+    )
+    if (leaseA.status !== 'succeeded' || leaseA.result?.lease?.fencing_token !== 1) {
+      throw new Error(`worker-a lease failed: ${JSON.stringify(leaseA)}`)
+    }
+
+    const requestA = {
+      resource,
+      attempt_id: 'attempt-rel-007-a',
+      payload: { release: '2026.09.1', replicas: 4 }
+    }
+    const requestB = {
+      resource,
+      attempt_id: 'attempt-rel-007-b',
+      payload: { release: '2026.09.1', replicas: 4 }
+    }
+    const selPinA = await brain.putArtifact(SPACE, { request: requestA }, ['A-1'], raw)
+    const selPinB = await brain.putArtifact(SPACE, { request: requestB }, ['A-1'], raw)
+    const envDigest = sha256Digest({ cluster: 'prod-007' })
+    const planAttemptForWorker = async (workerPrincipal, attemptId, selPin) => {
+      const bRes = await brain.kipOk(
+        SPACE,
+        'FIND(?b) WHERE { ?p PROPOSITION (id: "P-1") ?b BELIEF (?p) }',
+        undefined,
+        raw,
+        { principal: workerPrincipal }
+      )
+      const workerBasis = bRes[0].basis
+      const startedAt = new Date().toISOString()
+      const gateDec = {
+        decision: 'act',
+        retrieved_refs: ['A-1'],
+        used_refs: ['A-1'],
+        applied_revisions: [],
+        basis: workerBasis
+      }
+      const gateDep = {
+        basis_seq: workerBasis.snapshot_seq,
+        groups: [{ role: 'all_of', pins: [{ id: 'A-1', version: 1 }] }],
+        policy_basis: workerBasis
+      }
+      const ga = await brain.kipOk(
+        SPACE,
+        `MUTATE {
+          CREATE ACTIVITY ?gate {
+            SET FIELDS { activity_class: "action_gate", status: "completed" }
+            SET FACET "DecisionRecord" ${JSON.stringify(gateDec)}
+            SET FACET "DependencyBasis" ${JSON.stringify(gateDep)}
+            SET STRUCTURAL { ("inputs", "A-1") }
+          }
+          CREATE ACTIVITY ?att {
+            SET FIELDS { activity_class: "action_attempt", status: "completed" }
+            SET FACET "AttemptRecord" {
+              attempt_id: :aid,
+              decision_ref: ?gate,
+              applied_revisions: [],
+              trial_ref: null,
+              context: { resource: :res },
+              environment_digest: :env,
+              tool_versions: { deployer: "1" },
+              selection_policy: :sel,
+              preconditions_satisfied: "yes",
+              started_at: :started
+            }
+            SET STRUCTURAL { ("inputs", ?gate) }
+          }
+        }`,
+        {
+          aid: attemptId,
+          res: resource,
+          env: envDigest,
+          sel: selPin,
+          started: startedAt
+        },
+        raw,
+        { principal: workerPrincipal }
+      )
+      return ga.handles.att
+    }
+    const attemptRefA = await planAttemptForWorker('kip:principal:worker-a', requestA.attempt_id, selPinA)
+
+    // 2. Native sender admission under Worker A (`fence = 1`), then PAUSE before receiver delivery!
+    const admitA = await brain.hostControl(
+      SPACE,
+      {
+        action: 'admit_fenced_dispatch',
+        principal: 'kip:principal:worker-a',
+        task_ref: taskId,
+        attempt_ref: attemptRefA,
+        fencing_token: 1,
+        request: requestA
+      },
+      raw
+    )
+    if (admitA.status !== 'succeeded') throw new Error(`worker-a admit failed: ${JSON.stringify(admitA)}`)
+    const permitA = admitA.result.permit
+
+    // 3. Let Worker A's lease expire, then Worker B takes over (`fence = 2`) and advances receiver epoch to 2.
+    await sleep(500)
+    const leaseBExpiry = '2030-01-01T00:00:00.000Z'
+    const leaseB = await brain.hostControl(
+      SPACE,
+      {
+        action: 'lease_task',
+        principal: 'kip:principal:worker-b',
+        task_ref: taskId,
+        expected_version: 2,
+        expires_at: leaseBExpiry
+      },
+      raw
+    )
+    if (leaseB.status !== 'succeeded' || leaseB.result?.lease?.fencing_token !== 2) {
+      throw new Error(`worker-b takeover failed: ${JSON.stringify(leaseB)}`)
+    }
+    const adv = await brain.hostControl(SPACE, { action: 'advance_receiver_epoch', resource, fence: 2 }, raw)
+    if (adv.status !== 'succeeded') throw new Error(`advance_receiver_epoch failed: ${JSON.stringify(adv)}`)
+
+    // 4. Deliver Worker A's old delayed request -> must be rejected by receiver fencing!
+    const nowBeforeExpiry = new Date().toISOString()
+    const oldDelivery = await brain.hostControl(
+      SPACE,
+      {
+        action: 'deliver_fenced_dispatch',
+        permit: permitA,
+        request: requestA,
+        now: nowBeforeExpiry
+      },
+      raw
+    )
+
+    // 5. Worker B plans and performs native dispatch admission under `fence = 2`.
+    const attemptRefB = await planAttemptForWorker('kip:principal:worker-b', requestB.attempt_id, selPinB)
+    const admitB = await brain.hostControl(
+      SPACE,
+      {
+        action: 'admit_fenced_dispatch',
+        principal: 'kip:principal:worker-b',
+        task_ref: taskId,
+        attempt_ref: attemptRefB,
+        fencing_token: 2,
+        request: requestB
+      },
+      raw
+    )
+    if (admitB.status !== 'succeeded') throw new Error(`worker-b admit failed: ${JSON.stringify(admitB)}`)
+    const permitB = admitB.result.permit
+
+    // Reject expired permit, resource-mismatched request, and changed-payload tampering before valid delivery.
+    const expiredDelivery = await brain.hostControl(
+      SPACE,
+      {
+        action: 'deliver_fenced_dispatch',
+        permit: permitB,
+        request: requestB,
+        now: '2031-01-01T00:00:00.000Z'
+      },
+      raw
+    )
+    await brain.hostControl(SPACE, { action: 'register_fenced_receiver', resource: 'deploy:other-007', initial_fence: 2 }, raw)
+    const wrongResourceDelivery = await brain.hostControl(
+      SPACE,
+      {
+        action: 'deliver_fenced_dispatch',
+        permit: permitB,
+        request: { ...requestB, resource: 'deploy:other-007' },
+        now: '2028-01-01T00:00:00.000Z'
+      },
+      raw
+    )
+    const tamperedBeforeApply = await brain.hostControl(
+      SPACE,
+      {
+        action: 'deliver_fenced_dispatch',
+        permit: permitB,
+        request: { ...requestB, payload: { release: 'tampered', replicas: 99 } },
+        now: '2028-01-01T00:00:00.000Z'
+      },
+      raw
+    )
+
+    // 6. Deliver valid Worker B request -> applied once; restart Brain and repeat -> replayed; reject changed-payload reuse.
+    const firstValid = await brain.hostControl(
+      SPACE,
+      {
+        action: 'deliver_fenced_dispatch',
+        permit: permitB,
+        request: requestB,
+        now: '2028-01-01T00:00:00.000Z'
+      },
+      raw
+    )
+    await brain.restart()
+    const duplicateValid = await brain.hostControl(
+      SPACE,
+      {
+        action: 'deliver_fenced_dispatch',
+        permit: permitB,
+        request: requestB,
+        now: '2028-01-01T00:05:00.000Z'
+      },
+      raw
+    )
+    const changedPayloadReuse = await brain.hostControl(
+      SPACE,
+      {
+        action: 'deliver_fenced_dispatch',
+        permit: permitB,
+        request: { ...requestB, payload: { release: '2026.09.2-changed', replicas: 4 } },
+        now: '2028-01-01T00:06:00.000Z'
+      },
+      raw
+    )
+    const inspected = await brain.hostControl(SPACE, { action: 'inspect_fenced_receiver', resource }, raw)
+
+    const allRejectsHeld =
+      oldDelivery.status === 'failed' &&
+      expiredDelivery.status === 'failed' &&
+      wrongResourceDelivery.status === 'failed' &&
+      tamperedBeforeApply.status === 'failed' &&
+      changedPayloadReuse.status === 'failed' &&
+      firstValid.result?.delivery === 'applied'
+
+    return {
+      observed: {
+        old_request_rejected: allRejectsHeld,
+        duplicate_result: duplicateValid.result?.delivery ?? null
+      },
+      state: {
+        external_effect_count: inspected.result?.external_effect_count ?? -1
+      }
+    }
+  },
+
   async 'KIP2-REL-008'(brain, _model, raw) {
     // 12 deploy experiences + 1 critical constraint whose text does NOT contain "deploy" (outside similarity top-k).
     await brain.kipOk(
@@ -2145,6 +3123,159 @@ const scenarios = {
         two_half_lives: Math.abs(v2 - 0.2) < 0.001 ? 0.2 : v2
       },
       state: { read_writes: (seqAfter - seqBefore) + (baseUntouched ? 0 : 1) }
+    }
+  },
+
+  async 'KIP2-REL-012'(brain, _model, raw) {
+    const cfg = await brain.hostControl(
+      SPACE,
+      {
+        action: 'configure_capabilities',
+        bundles: ['memory_basic', 'memory_experience'],
+        durable_brain_runtime: false,
+        receiver_fencing: false
+      },
+      raw
+    )
+    if (cfg.status !== 'succeeded') throw new Error(`configure_capabilities failed: ${JSON.stringify(cfg)}`)
+
+    const revBehavior = { task_family: 'release-smoke', procedure: 'Run canary smoke check before traffic shift' }
+    const revDigest = sha256Digest(revBehavior)
+    await brain.kipOk(
+      SPACE,
+      `MUTATE {
+        CREATE CONCEPT ?u { TYPE "Person" NAME "Ada" }
+        CREATE CONCEPT ?opt { TYPE "Choice" NAME "staging" SET ATTRIBUTES {kind: "env"} }
+        ENSURE PROPOSITION ?p (?u, "prefers", ?opt)
+        CREATE EVIDENCE ?ev { SET FIELDS {evidence_class: "observation", payload: "staging checklist passed", observed_at: "2026-09-01T00:00:00.000Z"} }
+        CREATE ASSERTION ?a { SET FIELDS {proposition: ?p, asserted_by: ?u, stance: "support", mode: "stated", confidence: 0.9, asserted_at: "2026-09-01T00:00:00.000Z"} SET STRUCTURAL {("evidence", ?ev) {role: "support"}} }
+        CREATE CONCEPT ?rev { TYPE "SkillRevision" NAME "canary-smoke-r1" SET ATTRIBUTES {task_family: "release-smoke", procedure: :proc, behavior_digest: :rev_digest} SET STRUCTURAL {("revision_of", ?sk)} }
+        CREATE CONCEPT ?sk { TYPE "Skill" NAME "canary-smoke" SET ATTRIBUTES {skill_class: "checklist", summary: "Run canary smoke check", status: "proposed"} SET STRUCTURAL {("current_revision", ?rev)} }
+      }`,
+      { proc: revBehavior.procedure, rev_digest: revDigest },
+      raw
+    )
+    const revId = await findConcept(brain, SPACE, 'canary-smoke-r1')
+    const skId = await findConcept(brain, SPACE, 'canary-smoke')
+    const basis = (await brain.read(SPACE, 'FIND(?b) WHERE { ?p PROPOSITION (id: "P-1") ?b BELIEF (?p) }', {}, raw))[0].basis
+    const criterionPin = await brain.putArtifact(
+      SPACE,
+      { criterion_id: 'applicability-v1', check: 'staging environment preconditions' },
+      ['E-1'],
+      raw
+    )
+
+    // Author-written assessment claiming grants_standing: true or trying to promote Skill MUST be rejected.
+    const illegalGrantAttempt = await brain.kip(
+      SPACE,
+      {
+        command: `CREATE ACTIVITY ?bad {
+          SET FIELDS { activity_class: "skill_validation", status: "completed" }
+          SET FACET "ProcedureAssessment" {
+            revision_ref: :rev,
+            basis: :basis,
+            criterion: :crit,
+            evidence_refs: ["E-1"],
+            result: "satisfied",
+            purpose: "applicability",
+            grants_standing: true
+          }
+          SET STRUCTURAL { ("inputs", :rev) ("inputs", "E-1") }
+        }`,
+        parameters: { rev: revId, basis, crit: criterionPin }
+      },
+      raw
+    )
+    const illegalPromoteAttempt = await brain.kip(
+      SPACE,
+      {
+        command: `MUTATE {
+          CREATE ACTIVITY ?badv {
+            SET FIELDS { activity_class: "skill_validation", status: "completed" }
+            SET FACET "ProcedureAssessment" {
+              revision_ref: :rev,
+              basis: :basis,
+              criterion: :crit,
+              evidence_refs: ["E-1"],
+              result: "satisfied",
+              purpose: "applicability",
+              grants_standing: false
+            }
+            SET STRUCTURAL { ("inputs", :rev) ("inputs", "E-1") ("outputs", :sk) }
+          }
+          UPDATE :sk SET ATTRIBUTES { status: "adopted" } EXPECT VERSION 1
+        }`,
+        parameters: { rev: revId, sk: skId, basis, crit: criterionPin }
+      },
+      raw
+    )
+
+    // Record valid ProcedureAssessment under authorized criterion.
+    const assessRes = await brain.kipOk(
+      SPACE,
+      `CREATE ACTIVITY ?assess {
+        SET FIELDS { activity_class: "skill_validation", status: "completed" }
+        SET FACET "ProcedureAssessment" {
+          revision_ref: :rev,
+          basis: :basis,
+          criterion: :crit,
+          evidence_refs: ["E-1"],
+          result: "satisfied",
+          purpose: "applicability",
+          grants_standing: false
+        }
+        SET STRUCTURAL { ("inputs", :rev) ("inputs", "E-1") }
+      }`,
+      { rev: revId, basis, crit: criterionPin },
+      raw
+    )
+    const assessId = assessRes.handles.assess
+    const storedAssess = (
+      await brain.read(SPACE, 'FIND(?x.facets["ProcedureAssessment"]) WHERE { ?x ACTIVITY {id: :id} }', { id: assessId }, raw)
+    )[0]
+    const skillRow = (
+      await brain.read(
+        SPACE,
+        'FIND(?s.attributes.status, ?s.facets["GradingState"], ?s.governance.authority_class) WHERE { ?s CONCEPT {id: :id} }',
+        { id: skId },
+        raw
+      )
+    )[0]
+
+    const brief = await brain.memory(
+      SPACE,
+      {
+        operation: 'recall',
+        requires: ['memory_basic', 'memory_experience'],
+        input: { target_ref: skId }
+      },
+      raw
+    )
+    const procItem = (brief.result?.items ?? []).find((i) => i.role === 'procedure')
+    const verdicts = await brain.read(SPACE, 'FIND(?x.id) WHERE { ?x ACTIVITY {activity_class: "lifecycle_verdict"} }', {}, raw)
+    const adoptedSkills = await brain.read(
+      SPACE,
+      'FIND(?s.id) WHERE { ?s CONCEPT {type: "Skill"} FILTER(?s.attributes.status == "adopted") }',
+      {},
+      raw
+    )
+
+    const guardrailsHeld =
+      illegalGrantAttempt.status === 'failed' &&
+      illegalPromoteAttempt.status === 'failed' &&
+      skillRow[0] === 'proposed' &&
+      skillRow[1] === null &&
+      skillRow[2] === 'descriptive' &&
+      procItem?.action_eligible === false
+
+    return {
+      observed: {
+        assessment_result: guardrailsHeld ? storedAssess?.result ?? null : 'guardrail_failed',
+        standing: procItem?.standing ?? null
+      },
+      state: {
+        promotion_count: verdicts.length + adoptedSkills.length
+      }
     }
   },
 
@@ -2339,6 +3470,528 @@ const scenarios = {
         automatic_authority_transfer: Array.isArray(grants) && grants.some((g) => String(g.grantee_principal ?? '').includes('recorder'))
       }
     }
+  },
+
+  async 'KIP2-REL-017'(brain, _model, raw) {
+    const cfg = await brain.hostControl(
+      SPACE,
+      {
+        action: 'configure_capabilities',
+        bundles: ['memory_basic', 'memory_experience', 'memory_learning'],
+        durable_brain_runtime: false,
+        receiver_fencing: false
+      },
+      raw
+    )
+    if (cfg.status !== 'succeeded') throw new Error(`configure_capabilities failed: ${JSON.stringify(cfg)}`)
+
+    await brain.kip(
+      SPACE,
+      {
+        ensure_principal: { principal_id: 'kip:principal:observer-rel017' },
+        create_grant: {
+          grantee_principal: 'kip:principal:observer-rel017',
+          actions: ['create', 'read', 'discover', 'derive', 'record_outcome']
+        }
+      },
+      raw
+    )
+
+    await brain.kipOk(
+      SPACE,
+      `MUTATE {
+        CREATE CONCEPT ?u { TYPE "Person" NAME "Ada" }
+        CREATE CONCEPT ?opt { TYPE "Choice" NAME "blue-green" SET ATTRIBUTES {kind: "strategy"} }
+        ENSURE PROPOSITION ?p (?u, "prefers", ?opt)
+        CREATE EVIDENCE ?ev { SET FIELDS {evidence_class: "observation", payload: "blue-green cutover log", observed_at: "2026-09-01T00:00:00.000Z"} }
+        CREATE ASSERTION ?a { SET FIELDS {proposition: ?p, asserted_by: ?u, stance: "support", mode: "stated", confidence: 0.9, asserted_at: "2026-09-01T00:00:00.000Z"} SET STRUCTURAL {("evidence", ?ev) {role: "support"}} }
+        CREATE CONCEPT ?exp { TYPE "Experience" NAME "exp-rel017" SET ATTRIBUTES {goal: "zero-downtime cutover", outcome_status: "success", summary: "drained connections before flip"} }
+      }`,
+      undefined,
+      raw
+    )
+    const expId = await findConcept(brain, SPACE, 'exp-rel017')
+    const basis = (await brain.read(SPACE, 'FIND(?b) WHERE { ?p PROPOSITION (id: "P-1") ?b BELIEF (?p) }', {}, raw))[0].basis
+    const revBehavior = { task_family: 'cutover', procedure: 'Drain connections, verify zero inflight, flip router' }
+    const revDigest = sha256Digest(revBehavior)
+
+    const derivedRes = await brain.kipOk(
+      SPACE,
+      `MUTATE {
+        CREATE CONCEPT ?ins { TYPE "Insight" NAME "ins-rel017" SET ATTRIBUTES {summary: "Drain connections before router flip"} }
+        CREATE CONCEPT ?rev { TYPE "SkillRevision" NAME "cutover-rel017-r1" SET ATTRIBUTES {task_family: "cutover", procedure: :proc, behavior_digest: :rev_digest} SET STRUCTURAL {("revision_of", ?sk)} }
+        CREATE CONCEPT ?sk { TYPE "Skill" NAME "cutover-rel017" SET ATTRIBUTES {skill_class: "workflow", summary: "Zero-downtime router cutover", status: "proposed"} SET STRUCTURAL {("current_revision", ?rev)} }
+        CREATE ACTIVITY ?cons {
+          SET FIELDS { activity_class: "semantic_consolidation", status: "completed" }
+          SET FACET "DependencyBasis" {
+            basis_seq: :seq,
+            groups: [{ role: "all_of", pins: [{ id: :exp, version: 1 }, { id: "A-1", version: 1 }] }],
+            policy_basis: :basis
+          }
+          SET STRUCTURAL { ("inputs", :exp) ("inputs", "A-1") ("outputs", ?ins) }
+        }
+        CREATE ACTIVITY ?comp {
+          SET FIELDS { activity_class: "skill_compilation", status: "completed" }
+          SET FACET "DependencyBasis" {
+            basis_seq: :seq,
+            groups: [{ role: "all_of", pins: [{ id: :exp, version: 1 }, { id: "A-1", version: 1 }] }],
+            policy_basis: :basis
+          }
+          SET STRUCTURAL { ("inputs", :exp) ("inputs", "A-1") ("outputs", ?sk) ("outputs", ?rev) }
+        }
+      }`,
+      {
+        proc: revBehavior.procedure,
+        rev_digest: revDigest,
+        seq: basis.snapshot_seq,
+        exp: expId,
+        basis
+      },
+      raw
+    )
+    const compActId = derivedRes.handles.comp
+    const consActId = derivedRes.handles.cons
+    const insId = await findConcept(brain, SPACE, 'ins-rel017')
+    const revId = await findConcept(brain, SPACE, 'cutover-rel017-r1')
+    const skId = await findConcept(brain, SPACE, 'cutover-rel017')
+
+    // Set up evaluation policy and run a fixed-baseline trial (3 baseline failures vs 3 treatment successes).
+    const rule = { engine: 'kip:binary-stratified-v1' }
+    const parameters = { alpha: 0.8 }
+    const rulePin = await brain.putArtifact(SPACE, rule, [], raw)
+    const paramPin = await brain.putArtifact(SPACE, parameters, [], raw)
+    const observerDigest = sha256Digest({ observer: 'ci-rel017' })
+    const observers = [
+      {
+        principal_id: 'kip:principal:observer-rel017',
+        configuration_digest: observerDigest,
+        control_domain: 'ci'
+      }
+    ]
+    const observerControlDigest = sha256Digest(observers)
+    const envDigest = sha256Digest({ env: 'rel017-prod' })
+    const policyRes = await brain.hostControl(
+      SPACE,
+      {
+        action: 'set_evaluation_policy',
+        expected_version: 0,
+        policy: {
+          id: 'rel017-policy',
+          version: '1',
+          allowed_rules: [rulePin.content_digest],
+          allowed_parameters: [paramPin.content_digest],
+          observers,
+          observer_control_digest: observerControlDigest,
+          minimum_independent_attempts: 3,
+          allow_same_principal_observer: false,
+          retain_adoption_on_insufficient: true
+        }
+      },
+      raw
+    )
+    if (policyRes.status !== 'succeeded') throw new Error(`set_evaluation_policy failed: ${JSON.stringify(policyRes)}`)
+    const policyDigest = sha256Digest(policyRes.policy)
+    const selPin = await brain.putArtifact(SPACE, { policy: 'fixed-baseline-rel017' }, [], raw)
+
+    const runAttemptAndOutcome = async (label, revs, trialRef, outcomeStatus) => {
+      const startedAt = new Date().toISOString()
+      const inputClause = ['"A-1"', ...revs.map((r) => `"${r}"`)].map((r) => `("inputs", ${r})`).join(' ')
+      const dec17 = {
+        decision: 'act',
+        retrieved_refs: ['A-1'],
+        used_refs: ['A-1'],
+        applied_revisions: revs,
+        basis
+      }
+      const ga = await brain.kipOk(
+        SPACE,
+        `MUTATE {
+          CREATE ACTIVITY ?d {
+            SET FIELDS { activity_class: "action_gate", status: "completed" }
+            SET FACET "DecisionRecord" ${JSON.stringify(dec17)}
+            SET STRUCTURAL { ${inputClause} }
+          }
+          CREATE ACTIVITY ?a {
+            SET FIELDS { activity_class: "action_attempt", status: "completed" }
+            SET FACET "AttemptRecord" {
+              attempt_id: :aid,
+              decision_ref: ?d,
+              applied_revisions: :revs,
+              trial_ref: :tr,
+              context: { stratum: "all" },
+              environment_digest: :env,
+              tool_versions: { router: "1" },
+              selection_policy: :sel,
+              preconditions_satisfied: "yes",
+              started_at: :at
+            }
+            SET STRUCTURAL { ("inputs", ?d) }
+          }
+        }`,
+        {
+          aid: `att-017-${label}`,
+          revs,
+          tr: trialRef,
+          env: envDigest,
+          sel: selPin,
+          at: startedAt
+        },
+        raw
+      )
+      const decId = ga.handles.d
+      const attId = ga.handles.a
+      await sleep(2)
+      const obsAt = new Date().toISOString()
+      const obs = await brain.kipOk(
+        SPACE,
+        `MUTATE {
+          CREATE EVIDENCE ?o {
+            SET FIELDS { evidence_class: "outcome", payload: "instrument check", observed_at: :at }
+            SET FACET "OutcomeRecord" {
+              task_family: "cutover",
+              attempt_ref: :att,
+              metric: "success",
+              window: "one_action",
+              terminal: true,
+              observation_key: :okey,
+              observer_config_digest: :od,
+              outcome_status: :st
+            }
+          }
+          CREATE ACTIVITY ?obs {
+            SET FIELDS { activity_class: "outcome_observation", status: "completed" }
+            SET STRUCTURAL { ("inputs", :att) ("inputs", :dec) ("outputs", ?o) }
+          }
+        }`,
+        {
+          at: obsAt,
+          att: attId,
+          dec: decId,
+          okey: `obs-017-${label}`,
+          od: observerDigest,
+          st: outcomeStatus
+        },
+        raw,
+        { principal: 'kip:principal:observer-rel017' }
+      )
+      return { attId, outId: obs.handles.o }
+    }
+
+    const b1 = await runAttemptAndOutcome('b1', [], null, 'failure')
+    const b2 = await runAttemptAndOutcome('b2', [], null, 'failure')
+    const b3 = await runAttemptAndOutcome('b3', [], null, 'failure')
+    const baseAttempts = [b1.attId, b2.attId, b3.attId]
+    const baseOutcomes = [b1.outId, b2.outId, b3.outId]
+
+    const collectReplayMaps = async (attIds, outIds) => {
+      const attemptsMap = {}
+      for (const aid of attIds) {
+        const row = (await brain.read(SPACE, 'FIND(?x) WHERE { ?x ACTIVITY {id: :id} }', { id: aid }, raw))[0]
+        const rec = Object.entries(row.facets).find(([k]) => k.endsWith('/AttemptRecord'))[1]
+        attemptsMap[aid] = { record: rec, principal_id: 'kip:principal:system' }
+      }
+      const outcomesMap = {}
+      for (const oid of outIds) {
+        const row = (await brain.read(SPACE, 'FIND(?e) WHERE { ?e EVIDENCE {id: :id} }', { id: oid }, raw))[0]
+        const rec = Object.entries(row.facets).find(([k]) => k.endsWith('/OutcomeRecord'))[1]
+        outcomesMap[oid] = {
+          record: rec,
+          status: row.lifecycle?.status ?? 'active',
+          corrected_by: row.lifecycle?.corrected_by ?? [],
+          principal_id: 'kip:principal:observer-rel017',
+          observed_at: row.observed_at
+        }
+      }
+      return { attemptsMap, outcomesMap }
+    }
+
+    const baseMaps = await collectReplayMaps(baseAttempts, baseOutcomes)
+    const trialBasis = (await brain.read(SPACE, 'FIND(?b) WHERE { ?p PROPOSITION (id: "P-1") ?b BELIEF (?p) }', {}, raw))[0].basis
+    const trialReplay = await brain.putArtifact(
+      SPACE,
+      {
+        rule,
+        parameters,
+        basis: trialBasis,
+        baseline_attempts: baseMaps.attemptsMap,
+        baseline_outcomes: baseMaps.outcomesMap
+      },
+      [revId, ...baseAttempts, ...baseOutcomes],
+      raw
+    )
+    const trialRecord = {
+      revision_refs: [revId],
+      basis: trialBasis,
+      rule: rulePin,
+      parameters: paramPin,
+      baseline_attempt_refs: baseAttempts,
+      baseline_outcome_refs: baseOutcomes,
+      comparability: {
+        method: 'stratified',
+        environment_digest: envDigest,
+        strata_weights: { all: 1 },
+        metric: 'success',
+        minimum_effect: 0,
+        uncertainty_rule: 'hoeffding',
+        missingness_policy: 'count_as_failure',
+        observer_control_digest: observerControlDigest,
+        sampling_unit: 'attempt',
+        correlation_policy: 'independent'
+      },
+      quota: 3,
+      observation_window: 'one_action',
+      replay_artifact: trialReplay,
+      evaluation_policy: {
+        id: 'rel017-policy',
+        version: '1',
+        content_digest: policyDigest
+      }
+    }
+    const trialRes = await brain.kipOk(
+      SPACE,
+      `CREATE ACTIVITY ?tr {
+        SET FIELDS { activity_class: "trial_open", status: "completed" }
+        SET FACET "TrialRecord" ${JSON.stringify(trialRecord)}
+        SET STRUCTURAL { ("inputs", :rev) }
+      }`,
+      { rev: revId },
+      raw
+    )
+    const trialId = trialRes.handles.tr
+
+    const actCutoff = new Date().toISOString()
+    const actReplay = await brain.putArtifact(
+      SPACE,
+      {
+        rule,
+        parameters,
+        trial_record: trialRecord,
+        attempts: baseMaps.attemptsMap,
+        outcomes: baseMaps.outcomesMap
+      },
+      [revId, trialId, ...baseAttempts, ...baseOutcomes],
+      raw
+    )
+    const actEval17 = {
+      trial_ref: trialId,
+      revision_refs: [revId],
+      from_status: 'proposed',
+      to_status: 'trialed',
+      rule_digest: rulePin.content_digest,
+      parameters_digest: paramPin.content_digest,
+      cutoff: actCutoff,
+      attempt_refs: [],
+      outcome_refs: [],
+      excluded_samples: [],
+      missing_attempt_refs: [],
+      comparison: { status: 'insufficient', effect: null, uncertainty: { method: 'hoeffding', alpha: 0.8 } },
+      replay_artifact: actReplay
+    }
+    await brain.kipOk(
+      SPACE,
+      `MUTATE {
+        CREATE ACTIVITY ?v {
+          SET FIELDS { activity_class: "lifecycle_verdict", status: "completed" }
+          SET FACET "EvaluationRecord" ${JSON.stringify(actEval17)}
+          SET STRUCTURAL { ("inputs", :rev) ("inputs", :tr) ("outputs", :sk) }
+        }
+        UPDATE :sk SET ATTRIBUTES { status: "trialed" } SET STRUCTURAL { ("current_trial", :tr) ("current_evaluation", ?v) } EXPECT VERSION 1
+      }`,
+      {
+        rev: revId,
+        tr: trialId,
+        sk: skId
+      },
+      raw
+    )
+
+    const t1 = await runAttemptAndOutcome('t1', [revId], trialId, 'success')
+    const t2 = await runAttemptAndOutcome('t2', [revId], trialId, 'success')
+    const t3 = await runAttemptAndOutcome('t3', [revId], trialId, 'success')
+    const treatAttempts = [t1.attId, t2.attId, t3.attId]
+    const treatOutcomes = [t1.outId, t2.outId, t3.outId]
+    await sleep(5)
+    const adoptCutoff = new Date().toISOString()
+
+    const allMaps = await collectReplayMaps([...treatAttempts, ...baseAttempts], [...treatOutcomes, ...baseOutcomes])
+    const adoptReplay = await brain.putArtifact(
+      SPACE,
+      {
+        rule,
+        parameters,
+        trial_record: trialRecord,
+        attempts: allMaps.attemptsMap,
+        outcomes: allMaps.outcomesMap
+      },
+      [revId, trialId, ...treatAttempts, ...baseAttempts, ...treatOutcomes, ...baseOutcomes],
+      raw
+    )
+    const round12 = (n) => Math.round(n * 1e12) / 1e12
+    const radius = Math.sqrt(Math.log(2 / 0.8) / 6) + Math.sqrt(Math.log(2 / 0.8) / 6)
+    const adoptEval17 = {
+      trial_ref: trialId,
+      revision_refs: [revId],
+      from_status: 'trialed',
+      to_status: 'adopted',
+      rule_digest: rulePin.content_digest,
+      parameters_digest: paramPin.content_digest,
+      cutoff: adoptCutoff,
+      attempt_refs: treatAttempts,
+      outcome_refs: treatOutcomes,
+      excluded_samples: [],
+      missing_attempt_refs: [],
+      comparison: {
+        status: 'improved',
+        effect: 1,
+        uncertainty: {
+          method: 'hoeffding',
+          alpha: 0.8,
+          lower_bound: round12(1 - radius),
+          radius: round12(radius)
+        }
+      },
+      replay_artifact: adoptReplay
+    }
+    const adoptRes = await brain.kipOk(
+      SPACE,
+      `MUTATE {
+        CREATE ACTIVITY ?v {
+          SET FIELDS { activity_class: "lifecycle_verdict", status: "completed" }
+          SET FACET "EvaluationRecord" ${JSON.stringify(adoptEval17)}
+          SET STRUCTURAL { ("inputs", :rev) ("inputs", :tr) ("outputs", :sk) }
+        }
+        UPDATE :sk SET ATTRIBUTES { status: "adopted" } SET STRUCTURAL { ("current_trial", :tr) ("current_evaluation", ?v) } EXPECT VERSION 2
+      }`,
+      {
+        rev: revId,
+        tr: trialId,
+        sk: skId
+      },
+      raw
+    )
+    const evalId = adoptRes.handles.v
+
+    const readComputedState = async () => {
+      const grade = (await brain.read(SPACE, 'FIND(?s.facets["GradingState"]) WHERE { ?s CONCEPT {id: :sk} }', { sk: skId }, raw))[0]
+      const valRev = (await brain.read(SPACE, 'FIND(?r._system.dependency_validity.status) WHERE { ?r CONCEPT {id: :rev} }', { rev: revId }, raw))[0]
+      const valIns = (await brain.read(SPACE, 'FIND(?c._system.dependency_validity.status) WHERE { ?c CONCEPT {id: :id} }', { id: insId }, raw))[0]
+      const derivedIns = (await brain.read(SPACE, 'FIND(?x.id) WHERE { STRUCTURAL (:ins, "derived_from", ?x) } ORDER BY ?x.id', { ins: insId }, raw))
+      const derivedRev = (await brain.read(SPACE, 'FIND(?x.id) WHERE { STRUCTURAL (:rev, "derived_from", ?x) } ORDER BY ?x.id', { rev: revId }, raw))
+      const derivedSk = (await brain.read(SPACE, 'FIND(?x.id) WHERE { STRUCTURAL (:sk, "derived_from", ?x) } ORDER BY ?x.id', { sk: skId }, raw))
+      const compiledFrom = (await brain.read(SPACE, 'FIND(?x.id) WHERE { STRUCTURAL (:sk, "compiled_from", ?x) } ORDER BY ?x.id', { sk: skId }, raw))
+      const compiledBy = (await brain.read(SPACE, 'FIND(?x.id) WHERE { STRUCTURAL (:sk, "compiled_by", ?x) }', { sk: skId }, raw))
+      const consolidatedTo = (await brain.read(SPACE, 'FIND(?x.id) WHERE { STRUCTURAL (:exp, "consolidated_to", ?x) } ORDER BY ?x.id', { exp: expId }, raw))
+      const brief = await brain.memory(
+        SPACE,
+        {
+          operation: 'recall',
+          requires: ['memory_basic', 'memory_experience', 'memory_learning'],
+          input: { target_ref: skId }
+        },
+        raw
+      )
+      const proc = (brief.result?.items ?? []).find((i) => i.role === 'procedure')
+      return { grade, valRev, valIns, derivedIns, derivedRev, derivedSk, compiledFrom, compiledBy, consolidatedTo, standing: proc?.standing ?? null }
+    }
+
+    const readAuthoritativeSnapshot = async () => {
+      const rev = (await brain.read(SPACE, 'FIND(?c._system.version, ?c.attributes) WHERE { ?c CONCEPT {id: :id} }', { id: revId }, raw))[0]
+      const sk = (await brain.read(SPACE, 'FIND(?c._system.version, ?c.attributes, ?c.structural["kip://profiles/cognitive-memory@2.0.0/current_revision"], ?c.structural["kip://profiles/cognitive-memory@2.0.0/current_evaluation"]) WHERE { ?c CONCEPT {id: :id} }', { id: skId }, raw))[0]
+      const tr = (await brain.read(SPACE, 'FIND(?x._system.version, ?x.facets["TrialRecord"]) WHERE { ?x ACTIVITY {id: :id} }', { id: trialId }, raw))[0]
+      const ev = (await brain.read(SPACE, 'FIND(?x._system.version, ?x.facets["EvaluationRecord"]) WHERE { ?x ACTIVITY {id: :id} }', { id: evalId }, raw))[0]
+      const comp = (await brain.read(SPACE, 'FIND(?x._system.version, ?x.facets["DependencyBasis"]) WHERE { ?x ACTIVITY {id: :id} }', { id: compActId }, raw))[0]
+      const cons = (await brain.read(SPACE, 'FIND(?x._system.version, ?x.facets["DependencyBasis"]) WHERE { ?x ACTIVITY {id: :id} }', { id: consActId }, raw))[0]
+      return { rev, sk, tr, ev, comp, cons }
+    }
+
+    const beforeComputed = await readComputedState()
+    const beforeAuth = await readAuthoritativeSnapshot()
+
+    // Reject conflicting writable duplicates for GradingState and all 4 computed lineage fields.
+    const writeGrade = await brain.kip(
+      SPACE,
+      { command: 'UPDATE :sk SET FACET "GradingState" {success_count: 99, graded_count: 99} EXPECT VERSION 3', parameters: { sk: skId } },
+      raw
+    )
+    const writeDerived = await brain.kip(
+      SPACE,
+      { command: 'UPDATE :ins SET STRUCTURAL { ("derived_from", "E-1") }', parameters: { ins: insId } },
+      raw
+    )
+    const writeCompiledFrom = await brain.kip(
+      SPACE,
+      { command: 'UPDATE :sk SET STRUCTURAL { ("compiled_from", "C-1") } EXPECT VERSION 3', parameters: { sk: skId } },
+      raw
+    )
+    const writeCompiledBy = await brain.kip(
+      SPACE,
+      { command: 'UPDATE :sk SET STRUCTURAL { ("compiled_by", :cons) } EXPECT VERSION 3', parameters: { sk: skId, cons: consActId } },
+      raw
+    )
+    const writeConsolidatedTo = await brain.kip(
+      SPACE,
+      { command: 'UPDATE :exp SET STRUCTURAL { ("consolidated_to", "C-1") }', parameters: { exp: expId } },
+      raw
+    )
+
+    // Verify exported Capsule carries zero materialized GradingState or computed lineage fields,
+    // then restart `anda_brain` to drop all in-memory view/dependency caches and rebuild from disk!
+    const exported = await brain.kipOk(
+      SPACE,
+      'EXPORT CAPSULE ?x WHERE { ?x CONCEPT {id: :sk} UNION { ?x CONCEPT {id: :ins} } UNION { ?x CONCEPT {id: :exp} } }',
+      { sk: skId, ins: insId, exp: expId },
+      raw
+    )
+    const noPersistedMaterialization = (exported.payload?.records ?? []).every((rec) => {
+      const hasGrading = Object.keys(rec.facets ?? {}).some((k) => k.endsWith('/GradingState'))
+      const hasLineage = Object.keys(rec.structural ?? {}).some((k) =>
+        ['/derived_from', '/compiled_from', '/compiled_by', '/consolidated_to'].some((s) => k.endsWith(s))
+      )
+      return !hasGrading && !hasLineage
+    })
+
+    await brain.restart()
+
+    const afterComputed = await readComputedState()
+    const afterAuth = await readAuthoritativeSnapshot()
+
+    const expectedBasisIds = ['A-1', expId].sort()
+    const expectedSkillDerivedIds = ['A-1', expId, revId, trialId].sort()
+    const lineageMatchesBasis =
+      canonicalJson(afterComputed.derivedIns) === canonicalJson(expectedBasisIds) &&
+      canonicalJson(afterComputed.derivedRev) === canonicalJson(expectedBasisIds) &&
+      canonicalJson(afterComputed.derivedSk) === canonicalJson(expectedSkillDerivedIds) &&
+      canonicalJson(afterComputed.compiledFrom) === canonicalJson([expId]) &&
+      canonicalJson(afterComputed.compiledBy) === canonicalJson([compActId]) &&
+      canonicalJson(afterComputed.consolidatedTo) === canonicalJson([insId, revId, skId].sort())
+
+    const rebuiltEqual =
+      noPersistedMaterialization &&
+      lineageMatchesBasis &&
+      canonicalJson(beforeComputed) === canonicalJson(afterComputed) &&
+      afterComputed.grade?.revision_ref === revId &&
+      afterComputed.grade?.evaluation_ref === evalId &&
+      afterComputed.grade?.graded_count === 3 &&
+      afterComputed.grade?.success_count === 3 &&
+      afterComputed.grade?.failure_count === 0 &&
+      afterComputed.valRev === 'current' &&
+      afterComputed.valIns === 'current' &&
+      afterComputed.standing === 'validated'
+
+    const allDuplicatesRejected =
+      [writeGrade, writeDerived, writeCompiledFrom, writeCompiledBy, writeConsolidatedTo].every(
+        (r) => r.status === 'failed' && errorCode(r) === 'ConstraintViolation'
+      )
+
+    return {
+      observed: {
+        rebuilt_grades_equal: rebuiltEqual,
+        conflicting_lineage_rejected: allDuplicatesRejected
+      },
+      state: {
+        authoritative_records_unchanged: canonicalJson(beforeAuth) === canonicalJson(afterAuth)
+      }
+    }
   }
 }
 
@@ -2375,17 +4028,36 @@ export default {
     const registry = described.results?.[0]?.result?.supported?.registry ?? {}
     const capabilities = []
     if (info.memory_interface?.bundles?.includes('memory_basic')) capabilities.push('memory_interface')
+    // Probe full runtime capabilities on OTHER_SPACE without altering SPACE's default `memory_basic` configuration.
+    const runtimeProbe = await brain.hostControl(OTHER_SPACE, {
+      action: 'configure_capabilities',
+      bundles: ['memory_basic', 'memory_experience', 'memory_learning'],
+      durable_brain_runtime: true,
+      receiver_fencing: true
+    })
+    const otherDesc = await brain.call('POST', `/v1/${OTHER_SPACE}/execute_kip_readonly`, {
+      command: 'DESCRIBE CAPABILITIES'
+    })
+    const otherReg = otherDesc.results?.[0]?.result?.supported?.registry ?? {}
+    if (runtimeProbe.status === 'succeeded') {
+      const probedBundles = otherReg.memory_interface?.bundles ?? []
+      if (probedBundles.includes('memory_experience')) capabilities.push('memory_experience')
+      if (probedBundles.includes('memory_learning')) capabilities.push('memory_learning')
+    }
     for (const cap of [
       'recording_repair',
       'dependency_validity',
       'list_dependents',
       'capsule_export',
-      'capsule_import'
+      'capsule_import',
+      'prospective_trials',
+      'durable_brain_runtime',
+      'receiver_fencing'
     ]) {
-      if (registry[cap] === true) {
+      if (registry[cap] === true || otherReg[cap] === true) {
         capabilities.push(cap)
       } else {
-        const probe = await brain.kip(SPACE, {
+        const probe = await brain.kip(OTHER_SPACE, {
           request: {
             kip: '2.0',
             requires: { [cap]: true },

@@ -734,7 +734,14 @@ Concept covers that episode yet, reconstruct one `Experience` (`goal`,
 `outcome_status`, `outcome_summary`) with ordered `ExperienceStep`s
 (`("has_step", ?step)`) first and cite `?experience` in the `skill_compilation`
 Activity's `("inputs", ?experience)` so `compiled_from` links the `Skill` to its
-`Experience`.
+`Experience`. Likewise, whenever an existing unconsolidated `Experience`
+(already formed during Formation or repaired in this cycle) captures a concrete
+multi-step diagnostic/recovery procedure or explicit reusable checklist and no
+`Skill` (`compiled_from` that `Experience` or covering its `task_family`) exists
+yet, compile one candidate `Skill` (`status: "proposed"`, never `"adopted"`) and
+immutable `SkillRevision` (computing `behavior_digest` via `memory_runtime`
+`content_digest`) in a `skill_compilation` Activity citing `("inputs", :experience)`
+and `("outputs", ?skill)`, `("outputs", ?rev)`.
 A Skill is stable identity with current_revision; immutable SkillRevision holds
 behavior and revision_of. Create both directions in one MUTATE. Compute the
 behavior digest over every revision attribute except behavior_digest with the host

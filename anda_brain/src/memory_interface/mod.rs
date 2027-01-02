@@ -40,12 +40,17 @@ use std::sync::{
 
 use crate::space::Space;
 
+mod fenced_receiver;
 mod forget;
 mod intake;
 mod recall;
 mod sources;
 #[cfg(test)]
 mod tests;
+
+pub use fenced_receiver::{
+    FencedActionRequest, FencedPermit, PersistedRuntimeCapabilities, ReceiverInspection,
+};
 
 pub(crate) use intake::{FormationTrace, INTENT_KEY, IntentState, MemoryIntent};
 pub use sources::{
@@ -262,9 +267,18 @@ pub(crate) fn error_object(error: &KipError) -> ErrorObject {
 }
 
 impl Space {
-    /// This Space's Memory Interface descriptor.
+    /// This Space's Memory Interface descriptor, reflecting any configured
+    /// runtime bundles validated on the underlying Nexus.
     pub fn memory_descriptor(&self) -> Descriptor {
-        descriptor(self.id())
+        self.memory
+            .nexus()
+            .host_capabilities()
+            .memory_interface
+            .unwrap_or_else(|| descriptor(self.id()))
+    }
+
+    pub(crate) fn serves_learning_standing(&self) -> bool {
+        self.memory_descriptor().advertises(Bundle::MemoryLearning)
     }
 
     /// Updates opt-in conformance harness flags on this Space (never exposed unless

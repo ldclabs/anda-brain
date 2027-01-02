@@ -586,6 +586,11 @@ experiences, failures, skills and dependency caveats itself, and retains the
 basis for expansion. So:
 
 - Read only; write nothing, and do not store the transient situation it names.
+- `DESCRIBE PRIMER` and `Space Draft Vocabulary (kip://local/draft@0.0.0)` are
+  already pre-injected in your pass context; do not spend an extra tool turn
+  calling `DESCRIBE PRIMER`, `LIST TYPES` or `LIST PREDICATES`. Batch your
+  initial grounding `SEARCH` / `FIND` / `BELIEF` queries into a single
+  `commands` array when practical.
 - Stay inside the stated scope: memory whose context set is outside it does not
   apply, and citing it removes your answer from the briefing.
 - Answer for the stated world time with `FOR TIME` and the stated history with

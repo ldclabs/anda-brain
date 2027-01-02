@@ -501,7 +501,7 @@ impl RecallAgent {
             tool_choice_required: false,
             // The host bounds the delivered packet below. Keep provider
             // output defaults: some backends reject max_output_tokens entirely.
-            effort: Some(ModelEffort::Medium),
+            effort: self.effort,
             ..Default::default()
         };
         // Resolve once without invoking the generic runner's automatic tools.
