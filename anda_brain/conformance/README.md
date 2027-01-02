@@ -14,14 +14,16 @@ model provider or incurring external billing.
 ## Coverage
 
 `describe()` queries `GET /info` and `DESCRIBE CAPABILITIES` from the running
-`anda_brain` process and advertises only the capabilities the engine genuinely
-supports (`memory_interface` with `memory_basic`, `recording_repair`,
-`dependency_validity`, `list_dependents`, `capsule_export`, `capsule_import`).
+`anda_brain` process. Default Spaces stay on minimal `memory_basic`; when a Space
+enables the optional runtime capabilities (`memory_experience`, `memory_learning`,
+`durable_brain_runtime`, `receiver_fencing`), `describe()` verifies and advertises
+them alongside `recording_repair`, `dependency_validity`, `list_dependents`,
+`capsule_export`, `capsule_import`, and `prospective_trials`.
 
 | Suite | Scenarios | Status | Notes |
 | --- | --- | --- | --- |
 | `interface` | 22 (`KIP2-MIF-001` .. `KIP2-MIF-022`) | 22/22 PASS | Full Memory Interface `memory_basic` + `recording_repair` + deterministic entity & resume briefings |
-| `reliability` | 17 (`KIP2-REL-001` .. `KIP2-REL-017`) | 13 PASS, 4 `SKIP_UNSUPPORTED` | `REL-006` (`prospective_trials`), `REL-007` (`receiver_fencing`), `REL-012` (`memory_experience`), and `REL-017` (`memory_learning`) are truthfully skipped as unadvertised |
+| `reliability` | 17 (`KIP2-REL-001` .. `KIP2-REL-017`) | 17/17 PASS | Zero skips, including `REL-006` (`prospective_trials`), `REL-007` (`receiver_fencing`), `REL-012` (`memory_experience`), and `REL-017` (`memory_learning`) |
 
 ## Running
 

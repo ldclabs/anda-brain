@@ -15,7 +15,7 @@
 
 ## KIP 2.0 更新
 
-本 Worker 的参考资料对齐 KIP `3907db7`，SQLite 引擎使用 `@ldclabs/kip-do` 0.16.0。
+本 Worker 的参考资料对齐 KIP `3907db7`，SQLite 引擎使用 `@ldclabs/kip-do` 0.16.1。
 
 已知 Concept ID 时，传入 `input: {"target_ref":"C-1","mode":"answer"}` 并省略 `query`。服务直接读取双向主张、最终信念和可见 Evidence，遵循 `scope`、`time` 和 `after`，无需调用规划模型。
 两端采用的 `kip://profiles/cognitive-memory@2.0.0` 内容摘要均为 `sha256:d28de430…`。用 2.1.0 草案

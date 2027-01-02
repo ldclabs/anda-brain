@@ -1,6 +1,6 @@
 {
   "name": "@ldclabs/anda-brain-worker",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "A compact Anda Brain implementation for Cloudflare Workers and SQLite Durable Objects.",
   "type": "module",
   "private": true,
@@ -17,7 +17,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@ldclabs/kip-do": "^0.16.0"
+    "@ldclabs/kip-do": "^0.16.1"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "^1.10.2",

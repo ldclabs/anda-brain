@@ -2,6 +2,57 @@
 
 All notable changes to the Anda Brain project.
 
+## [0.16.1] — 2027-01-02
+
+The Rust service, Go CLI and integration skill share version 0.16.1. The
+Cloudflare Worker package moves to 0.1.6.
+
+### Added
+
+- **Per-Space runtime capabilities and durable fenced receiver (`KIP-2.0-Brain-Runtime §4`).**
+  Added Space-level runtime capability configuration (`configure_memory_runtime`),
+  durable `FencedReceiver` dispatch admission/delivery enforcing fencing epochs,
+  expiry, payload-bound `FencedPermit`s, and `(resource, attempt_id)` deduplication
+  across restarts, plus `validated` / `unverifiable` `Skill` standing projection
+  when `memory_learning` is active. Unconfigured Spaces stay on minimal `memory_basic`.
+- **Zero-skip KIP 2.0 interface and reliability conformance.** Closed the remaining
+  4 reliability vectors (`KIP2-REL-006` `prospective_trials`, `KIP2-REL-007`
+  `receiver_fencing`, `KIP2-REL-012` `memory_experience`, and `KIP2-REL-017`
+  `memory_learning`), bringing deterministic conformance to `22/22` interface and
+  `17/17` reliability passes with zero skips.
+- **`with_effort` controls and pre-injected draft vocabulary.** `FormationAgent`
+  and `RecallAgent` expose `with_effort(Option<ModelEffort>)` (defaulting to
+  `ModelEffort::Low`) and pre-inject `Space Draft Vocabulary`
+  (`kip://local/draft@0.0.0`) from the cached primer so routine passes avoid extra
+  schema-listing tool turns.
+
+### Changed
+
+- **`anda_brain_mib_backend` (`--features experiments`):** preserves `functional` /
+  `functional_by` draft predicate handling during selective Capsule compaction,
+  exports ordered `ExperienceStep` chains in `export_nexus_artifacts`, and adds
+  zero-overlap procedural retrieval floors within the 240-token `o200k_base` budget.
+- **`memory_runtime` `content_digest`:** parses JSON-encoded object/array strings
+  identically to native JSON values and narrows its parameter schema without
+  schema combinators.
+- Refined deployment contracts (`# A.`) in `BrainFormation.md`, `BrainRecall.md`,
+  and `BrainMaintenance.md` for bounded grounding calls and explicit constraint vs.
+  factual-slot recording.
+
+### Dependencies
+
+- **Rust service:** updated to `anda_cognitive_nexus` 0.18.1 (KIP-CognitiveMemory
+  computed views, native `prospective_trials` enrollment and cohort completeness
+  checks, default `"support"` citation role), `anda_engine` 0.23.1 (Gemini
+  `thoughtSignature` neutral-history replay, orphan thought pruning, and Google
+  RPC `RetryInfo` exponential backoff), `anda_kip` 0.17.1 (`jsonschema` 0.68),
+  `anda_db` 0.15.1, `anda_db_tfs` 0.15.1, and refreshed lockfile crates (`jiff`
+  1.2.0, `jsonschema` 0.68.0). The KIP reference manifest names `anda_kip` 0.17.1;
+  its documents are unchanged.
+- **Cloudflare Worker (`@ldclabs/anda-brain-worker` 0.1.6):** updated
+  `@ldclabs/kip-do` to `0.16.1` and refreshed its generated KIP reference metadata
+  to `anda_kip` 0.17.1.
+
 ## [0.16.0] — 2026-12-30
 
 The Rust service, Go CLI and integration skill share version 0.16.0. The
